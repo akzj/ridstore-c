@@ -1,5 +1,7 @@
 # 06 · Record Header
 
+> 早期讨论记录。当前方案见[首版实现基线](../README.md)。
+
 **提案**　用一个公共前缀和按类型定义的字段组成记录头。先讨论 Put 的读取和扫描需求，再定编码。Go 版 7031981 中，RecordLog 的 RecordHeaderSize 和协议层的 PutHeaderSize 各 32 字节，合计 64 字节，不含值和尾部对齐。
 
 ## 候选 Put 格式
