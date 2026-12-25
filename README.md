@@ -28,7 +28,8 @@ B+ 树的节点和独立存放的变长值都可以是普通记录，共用一�
 | [02 · 共享 WAL 与多个映射](docs/02-wal.md) | 讨论中 | 哪些状态必须一起恢复，哪些可以重建？ |
 | [03 · 变长记录与大对象](docs/03-record.md) | 规则已定 | N 的默认值及不同构建间的兼容策略待定。 |
 | [04 · 提交与恢复](docs/04-commit.md) | 提前追加、保留 BatchID、显式中止及跳过受保护段已定 | 何时写出和同步？ |
-| [05 · Commit 记录与日志布局](docs/05-commit-layout.md) | 统一日志和 CommitSeq 已定 | Commit 变更条数是否独立于业务记录长度限制？ |
+| [05 · Commit 记录与日志布局](docs/05-commit-layout.md) | 统一日志、CommitSeq 和变更条数上限已定 | Commit 变更表如何编码？ |
+| [06 · Record Header](docs/06-record-header.md) | 提案 | 如何在读取值之前验证记录边界和身份？ |
 
 ## 设计边界
 
