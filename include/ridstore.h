@@ -22,11 +22,29 @@ typedef struct {
 } rs_token;
 
 typedef enum {
-    RS_OK, RS_INVALID, RS_NOT_FOUND, RS_SMALL, RS_CONFLICT, RS_BUSY,
-    RS_LIMIT, RS_NOMEM, RS_IO, RS_CORRUPT, RS_INCOMPATIBLE, RS_UNKNOWN
+    RS_OK,
+    RS_INVALID,
+    RS_NOT_FOUND,
+    RS_SMALL,
+    RS_CONFLICT,
+    RS_BUSY,
+    RS_LIMIT,
+    RS_NOMEM,
+    RS_IO,
+    RS_CORRUPT,
+    RS_INCOMPATIBLE,
+    RS_UNKNOWN
 } rs_result;
 
-/* Prototype: serialize calls, including calls on different batches of one store.
+#ifndef RIDSTORE_DELTA_LIMIT
+#define RIDSTORE_DELTA_LIMIT 65536u
+#endif
+#ifndef RIDSTORE_MAX_BATCHES
+#define RIDSTORE_MAX_BATCHES 256u
+#endif
+
+/* Store calls may overlap. A batch belongs to one caller at a time.
+ * Quiesce all callers before close. Do not share handles across fork.
  * Create requires a new directory. Close rejects outstanding batches. */
 rs_result rs_create(const char *path, rs_store **out);
 rs_result rs_open(const char *path, rs_store **out);
@@ -43,4 +61,16 @@ rs_result rs_expect(rs_batch *b, uint64_t id, const rs_token *token);
 /* Both consume the batch even on error. UNKNOWN requires reopening the store. */
 rs_result rs_commit(rs_batch *b, uint64_t *seq);
 rs_result rs_abort(rs_batch *b);
+
+typedef struct {
+    uint64_t commit_seq, covered_seq, live_records, log_bytes, sync_groups;
+    uint32_t active_segment, sealed_segments, pinned_segments;
+    size_t open_batches, delta_entries;
+} rs_stats;
+rs_result rs_status(rs_store *s, rs_stats *stats);
+rs_result rs_checkpoint(rs_store *s);
+/* Reclaim one sealed segment. NOT_FOUND means no eligible candidate. */
+rs_result rs_compact(rs_store *s, uint32_t *retired);
+/* Offline full audit, no repair and no deletion of orphan files. */
+rs_result rs_verify(const char *path);
 #endif
