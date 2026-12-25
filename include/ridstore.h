@@ -1,0 +1,46 @@
+#ifndef RIDSTORE_H
+#define RIDSTORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef RIDSTORE_MAX_RECORD_SIZE
+#define RIDSTORE_MAX_RECORD_SIZE (1024u * 1024u)
+#endif
+#ifndef RIDSTORE_MAX_BATCH_MUTATIONS
+#define RIDSTORE_MAX_BATCH_MUTATIONS 4096u
+#endif
+#ifndef RIDSTORE_SEGMENT_SIZE
+#define RIDSTORE_SEGMENT_SIZE (256u * 1024u * 1024u)
+#endif
+
+typedef struct rs_store rs_store;
+typedef struct rs_batch rs_batch;
+typedef struct {
+    uint8_t store[16];
+    uint64_t addr;
+} rs_token;
+
+typedef enum {
+    RS_OK, RS_INVALID, RS_NOT_FOUND, RS_SMALL, RS_CONFLICT, RS_BUSY,
+    RS_LIMIT, RS_NOMEM, RS_IO, RS_CORRUPT, RS_INCOMPATIBLE, RS_UNKNOWN
+} rs_result;
+
+/* Prototype: serialize calls, including calls on different batches of one store.
+ * Create requires a new directory. Close rejects outstanding batches. */
+rs_result rs_create(const char *path, rs_store **out);
+rs_result rs_open(const char *path, rs_store **out);
+rs_result rs_close(rs_store *s);
+
+/* *size is capacity on entry, required size on OK or SMALL. Token is optional. */
+rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *size, rs_token *token);
+rs_result rs_begin(rs_store *s, rs_batch **out);
+rs_result rs_allocate(rs_batch *b, uint64_t *id);
+rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t len);
+rs_result rs_delete(rs_batch *b, uint64_t id);
+/* Attach a precondition to an existing mutation. NULL means expect absent. */
+rs_result rs_expect(rs_batch *b, uint64_t id, const rs_token *token);
+/* Both consume the batch even on error. UNKNOWN requires reopening the store. */
+rs_result rs_commit(rs_batch *b, uint64_t *seq);
+rs_result rs_abort(rs_batch *b);
+#endif
