@@ -156,7 +156,8 @@ rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first) {
         b->items[b->count++] = (mutation){.allocated = true, .change.id = *first + i};
     return RS_OK;
 }
-static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, bool del) {
+static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, bool del,
+                        space_sample *sample) {
     if (!b || !id || (len && !data))
         return RS_INVALID;
     rs_store *s = b->s;
@@ -180,7 +181,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
     }
     uint64_t a = 0;
     if (!del) {
-        rs_result admission = rsi_admit_put(s, b->relocation, (uint32_t)len);
+        rs_result admission = rsi_admit_put(s, sample, b->relocation, (uint32_t)len);
         if (admission)
             return admission;
         rs_result e = rsi_append(s, (record){PUT, (uint32_t)len, b->id, id}, data, false, &a);
@@ -197,11 +198,12 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
     m->change.addr = a;
     return RS_OK;
 }
-rs_result rsi_batch_put(rs_batch *b, uint64_t id, const void *p, size_t n) {
-    return change(b, id, p, n, false);
+rs_result rsi_batch_put(rs_batch *b, uint64_t id, const void *p, size_t n,
+                        struct space_sample *sample) {
+    return change(b, id, p, n, false, sample);
 }
 rs_result rsi_batch_delete(rs_batch *b, uint64_t id) {
-    return change(b, id, NULL, 0, true);
+    return change(b, id, NULL, 0, true, NULL);
 }
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
     mutation *m = item(b, id);

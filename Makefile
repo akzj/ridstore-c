@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test
+check: test check-modules relocation portable incremental channel-test space-test
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -106,3 +106,15 @@ build/writebench: tests/writebench.c build/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
 writebench: build/writebench
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/writebench",d.name+"/db"],check=True)'
+
+.PHONY: writeprofile
+build/writeprofile: tests/writebench.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
+writeprofile: build/writeprofile
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/writeprofile",d.name+"/db"],check=True)'
+
+.PHONY: space-test
+build/space-test: tests/space.c src/budget.c $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Dfstatvfs=test_statvfs src/budget.c $< -o $@
+space-test: build/space-test
+	./build/space-test

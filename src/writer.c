@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "channel.h"
 #include "batch.h"
+#include "budget.h"
 #include "log.h"
 #include "io.h"
 #include <assert.h>
@@ -46,7 +47,8 @@ static rs_result stage(rs_store *s, commit_group *g, rs_batch *b, reply *ack) {
     return e;
 }
 
-static rs_result execute(rs_store *s, commit_group *g, const request *j, const void *data) {
+static rs_result execute(rs_store *s, commit_group *g, space_sample *sample, const request *j,
+                         const void *data) {
     rs_batch *b = j->batch;
     switch (j->op) {
     case BEGIN:
@@ -73,13 +75,13 @@ static rs_result execute(rs_store *s, commit_group *g, const request *j, const v
     case ALLOCATE:
         return rsi_batch_allocate(b, (uint32_t)j->arg, &j->ack->value);
     case WRITE:
-        return rsi_batch_put(b, j->id, data, j->len);
+        return rsi_batch_put(b, j->id, data, j->len, sample);
     case DELETE_ID:
         return rsi_batch_delete(b, j->id);
     case EXPECT:
         return rsi_batch_expect(b, j->id, j->arg);
     case MOVE:
-        e = rsi_batch_put(b, j->id, data, j->len);
+        e = rsi_batch_put(b, j->id, data, j->len, sample);
         return e ? e : rsi_batch_expect(b, j->id, j->arg);
     case BARRIER:
         return RS_OK;
@@ -90,13 +92,14 @@ static rs_result execute(rs_store *s, commit_group *g, const request *j, const v
 
 static void process(rs_store *s, const channel_view *view) {
     commit_group group = {0};
+    space_sample sample = {0};
     for (unsigned i = 0; i < view->count; i++) {
         const channel_block *block = view->blocks[i];
         const uint8_t *data = (const uint8_t *)block->items + block->top + block->bytes;
         for (size_t k = 0; k < block->count; k++) {
             const request *j = &block->items[k];
             data -= j->len;
-            rs_result e = execute(s, &group, j, data);
+            rs_result e = execute(s, &group, &sample, j, data);
             if (j->ack)
                 j->ack->rc = e;
             else if (e)
@@ -122,12 +125,14 @@ void *rsi_writer_main(void *arg) {
         if (view.count)
             rs_test_point("writer-drained");
         pthread_rwlock_wrlock(&s->lock);
+        rs_test_point("writer-lock-start");
         if (s->log.buffered && expired(s->log.deadline))
             rsi_drain(s, false);
         if (view.count)
             process(s, &view);
         armed = s->log.buffered && !s->failed;
         deadline = s->log.deadline;
+        rs_test_point("writer-lock-end");
         pthread_rwlock_unlock(&s->lock);
         if (view.count)
             rsi_channel_release(s, &view);

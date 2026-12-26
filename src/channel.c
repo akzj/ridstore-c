@@ -98,7 +98,9 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     /* Descriptors grow up, raw bytes grow down. Never retain caller data. */
     if (req.len) {
         b->top -= req.len;
+        rs_test_point("enqueue-copy-start");
         memcpy((uint8_t *)b->items + b->top, payload, req.len);
+        rs_test_point("enqueue-copy-end");
     }
     b->bytes += req.len;
     b->items[b->count++] = req;

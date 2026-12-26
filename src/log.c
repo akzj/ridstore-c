@@ -85,8 +85,11 @@ rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_
     uint64_t a = rsi_address(s->log.seg, s->log.end);
     rsi_encode(p, a, r, data);
     size_t h = rsi_header_size(r.type);
-    if (r.len)
+    if (r.len) {
+        rs_test_point("append-copy-start");
         memcpy(p + h, data, r.len);
+        rs_test_point("append-copy-end");
+    }
     memset(p + h + r.len, 0, n - h - r.len);
     s->log.end += (uint32_t)n;
     s->log.buffered += n;

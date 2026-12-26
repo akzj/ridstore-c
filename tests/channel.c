@@ -9,12 +9,14 @@
 #include <unistd.h>
 
 static atomic_bool hold, paused, fail_sync;
-static atomic_uint writes, syncs;
+static atomic_uint writes, syncs, checks;
 static atomic_bool waiting;
 static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "space-start"))
+        checks++;
     if (!strcmp(where, "queue-wait"))
         waiting = true;
     if (!strcmp(where, "writer-drained") && hold) {
@@ -87,6 +89,7 @@ static uint64_t mixed(rs_store *s) {
     }
     rs_batch *guard = freeze(s);
     rs_stats before = stats(s);
+    checks = 0;
     writes = syncs = 0;
     for (int i = 0; i < 90; i++) {
         uint64_t value = ids[i];
@@ -104,6 +107,7 @@ static uint64_t mixed(rs_store *s) {
         assert(jobs[i].seq == before.commit_seq + i + 1);
     }
     rs_stats after = stats(s);
+    assert(checks == 2); /* Separate guard drain, then all 90 business Puts. */
     assert(after.sync_groups == before.sync_groups + 1 &&
            after.buffer_writes == before.buffer_writes + 1);
     assert(writes == 1 && syncs == 1 && !after.queued_requests && !after.queued_bytes);

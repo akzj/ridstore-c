@@ -52,25 +52,61 @@ void *rsi_grow(rs_store *s, void *old, size_t n) {
 
 /* A conservative admission check, never an assumption that a later write
  * must succeed. Commit and Abort can use the reserved headroom. */
-rs_result rsi_space(rs_store *s, bool maintenance, uint64_t bytes) {
+static rs_result check_space(rs_store *s, bool maintenance, uint64_t need, uint64_t *usable) {
     struct statvfs st;
-    if (fstatvfs(s->dir, &st))
+    rs_test_point("space-start");
+    int rc = fstatvfs(s->dir, &st);
+    rs_test_point("space-end");
+    if (rc)
         return RS_IO;
     uint64_t unit = st.f_frsize ? st.f_frsize : st.f_bsize;
     if (!unit)
         return RS_IO;
     uint64_t available = st.f_bavail > UINT64_MAX / unit ? UINT64_MAX : st.f_bavail * unit;
     uint64_t keep = maintenance ? 0 : s->budget.reserve;
-    if (available < keep || available - keep < bytes)
+    if (available < keep || available - keep < need)
         return RS_NO_SPACE;
+    *usable = available - keep;
     return RS_OK;
 }
 
-rs_result rsi_admit_put(rs_store *s, bool relocation, uint32_t len) {
+rs_result rsi_space(rs_store *s, bool maintenance, uint64_t bytes) {
+    uint64_t unused;
+    return check_space(s, maintenance, bytes, &unused);
+}
+
+rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint32_t len) {
     uint64_t pages =
         s->base.pages +
         (s->index.active.used + s->index.frozen.used + s->format.max_changes + ITEMS - 1) / ITEMS;
-    return rsi_space(s, relocation,
-                     rsi_span(PUT, (uint32_t)len) + s->log.buffered + PAGE * pages +
-                         4ull * s->log.seg + 8192 + 16ull * s->format.max_changes);
+    uint64_t need = rsi_span(PUT, len) + s->log.buffered + PAGE * pages + 4ull * s->log.seg + 8192 +
+                    16ull * s->format.max_changes;
+    if (relocation) {
+        sample->remaining = 0;
+        return rsi_space(s, true, need);
+    }
+
+    /* Buffered bytes are charged on every Put. Any write, rotation or snapshot
+     * installation invalidates the estimate. A concurrent builder can consume
+     * space independently, so sample each Put while it runs. */
+    if (sample->remaining && !s->maintenance.building && sample->writes == s->log.writes &&
+        sample->segment == s->log.seg && sample->generation == s->base.generation &&
+        need <= sample->ceiling) {
+        sample->remaining--;
+        return RS_OK;
+    }
+    sample->remaining = 0;
+    uint64_t usable;
+    rs_result e = check_space(s, false, need, &usable);
+    if (e)
+        return e;
+    /* The margin controls reuse only. Low-space decisions always use a fresh reading. */
+    const uint64_t margin = 1u << 20;
+    if (!s->maintenance.building && usable - need >= margin)
+        *sample = (space_sample){.ceiling = usable - margin,
+                                 .writes = s->log.writes,
+                                 .generation = s->base.generation,
+                                 .segment = s->log.seg,
+                                 .remaining = 127};
+    return RS_OK;
 }
