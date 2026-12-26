@@ -74,6 +74,7 @@ rs_result rsi_snapshot_open(rs_store *s) {
     if (e)
         return e;
     uint64_t prev = 0;
+    segment_entry *segment = NULL;
     for (uint32_t i = 0; i < s->base.pages; i++) {
         uint8_t p[PAGE];
         e = load_page(s->base.fd, s->base.pages, i, p);
@@ -84,9 +85,11 @@ rs_result rsi_snapshot_open(rs_store *s) {
         for (uint32_t j = 0; j < rsi_u32(p + 8); j++) {
             entry v = at(p, j);
             uint32_t seg = (uint32_t)(v.addr >> 32), off = (uint32_t)v.addr;
-            segment_entry *entry = rsi_segment_find(&s->segments, seg);
-            if (!entry || v.id <= prev || v.id > s->ids.rid_high || !seg || v.addr >= s->base.cut ||
-                off < SEG_HEADER || off % 8 || (seg < s->log.seg && off >= entry->end))
+            if (!segment || segment->id != seg)
+                segment = rsi_segment_find(&s->segments, seg);
+            if (!segment || v.id <= prev || v.id > s->ids.rid_high || !seg ||
+                v.addr >= s->base.cut || off < SEG_HEADER || off % 8 ||
+                (seg < s->log.seg && off >= segment->end))
                 return RS_CORRUPT;
             prev = v.id;
             s->base.live++;
@@ -94,27 +97,43 @@ rs_result rsi_snapshot_open(rs_store *s) {
     }
     if (rsi_u64(h + 52) && rsi_u32(h + 56) != rsi_crc(s->base.checksums, 4ull * s->base.pages))
         return RS_CORRUPT;
+    s->base.last_id = prev;
     return s->base.live == rsi_u64(h + 40) ? RS_OK : RS_CORRUPT;
 }
 
 rs_result rsi_snapshot_lookup(const snapshot_state *base, uint64_t id, uint64_t *addr) {
     *addr = 0;
-    uint32_t lo = 0, hi = base->pages;
-    while (lo < hi) {
-        uint32_t m = lo + (hi - lo) / 2;
-        if (base->first[m] <= id)
-            lo = m + 1;
-        else
-            hi = m;
-    }
-    if (!lo)
+    if (!base->pages || id > base->last_id || id < base->first[0])
         return RS_OK;
+    /* A strictly increasing run with exactly this many keys has no gaps.
+     * Arithmetic locates the slot, but the complete page is still verified. */
+    uint64_t offset = id - base->first[0];
+    bool dense = base->last_id - base->first[0] == base->live - 1;
+    uint32_t page = offset / ITEMS;
+    if (!dense) {
+        uint32_t lo = 0, hi = base->pages;
+        while (lo < hi) {
+            uint32_t m = lo + (hi - lo) / 2;
+            if (base->first[m] <= id)
+                lo = m + 1;
+            else
+                hi = m;
+        }
+        page = lo - 1;
+    }
     uint8_t p[PAGE];
-    rs_result e = read_page(base, lo - 1, p);
+    rs_test_point("snapshot-lookup-page");
+    rs_result e = read_page(base, page, p);
     if (e)
         return e;
-    lo = 0;
-    hi = rsi_u32(p + 8);
+    if (dense) {
+        entry v = at(p, offset % ITEMS);
+        if (v.id != id)
+            return RS_CORRUPT;
+        *addr = v.addr;
+        return RS_OK;
+    }
+    uint32_t lo = 0, hi = rsi_u32(p + 8);
     while (lo < hi) {
         uint32_t m = (lo + hi) / 2;
         entry v = at(p, m);
@@ -137,7 +156,7 @@ static int order(const void *x, const void *y) {
 typedef struct {
     int fd;
     uint32_t pages, n;
-    uint64_t *first, total;
+    uint64_t *first, total, last_id;
     uint8_t *buffer, *page, *checksums;
     uint32_t capacity, pending;
     bool cloned;
@@ -160,6 +179,7 @@ static rs_result emit_page(builder *b) {
     rsi_set32(b->page + 8, b->n);
     rsi_set32(b->page + 12, rsi_crc(b->page, PAGE));
     memcpy(b->checksums + 4ull * b->pages, b->page + 12, 4);
+    b->last_id = at(b->page, b->n - 1).id;
     b->first[b->pages] = rsi_u64(b->page + 16);
     rs_test_point("snapshot-page");
     b->pages++;
@@ -188,6 +208,8 @@ static rs_result reuse_pages(const snapshot_state *base, builder *b, const entry
     memcpy(b->checksums + 4ull * b->pages, base->checksums + 4ull * b->pages,
            4ull * (end - b->pages));
     b->total = end == base->pages ? base->live : (uint64_t)end * ITEMS;
+    if (end == base->pages)
+        b->last_id = base->last_id;
     b->pages = end;
     return RS_OK;
 }
@@ -318,6 +340,7 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
     out->fd = b.fd;
     out->pages = b.pages;
     out->live = b.total;
+    out->last_id = b.last_id;
     return e;
 }
 rs_result rsi_snapshot_verify(rs_store *s) {

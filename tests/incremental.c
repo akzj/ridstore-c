@@ -8,13 +8,15 @@
 
 #define OK(call) assert((call) == RS_OK)
 static bool disable_clone, cloned;
-static unsigned pages;
+static unsigned pages, lookups;
 static const char *crash;
 
 bool rs_test_fail(const char *point) {
     return !strcmp(point, "clone-unavailable") && disable_clone;
 }
 void rs_test_point(const char *point) {
+    if (!strcmp(point, "snapshot-lookup-page"))
+        lookups++;
     if (!strcmp(point, "snapshot-cloned"))
         cloned = true;
     if (!strcmp(point, "snapshot-page"))
@@ -32,6 +34,12 @@ static void check(rs_store *s, uint64_t id, uint64_t expected) {
     size_t n = sizeof value;
     OK(rs_get(s, id, &value, &n, NULL));
     assert(n == sizeof value && value == expected);
+}
+static void absent(rs_store *s, uint64_t id, unsigned expected_pages) {
+    size_t n = 0;
+    lookups = 0;
+    assert(rs_get(s, id, NULL, &n, NULL) == RS_NOT_FOUND);
+    assert(lookups == expected_pages);
 }
 static void update(rs_store *s, uint64_t id, uint64_t v) {
     rs_batch *b;
@@ -89,6 +97,13 @@ int main(int argc, char **argv) {
     }
     checkpoint(s);
     assert(!cloned && pages == 33);
+    /* A dense snapshot need not start at one. Outside either boundary
+     * the immutable mapping is known to be empty without a page read. */
+    absent(s, 1, 0);
+    absent(s, 8194, 0);
+    absent(s, UINT64_MAX, 0);
+    check(s, 2, 2);
+    check(s, 8193, 8193);
     /* RID 257 starts page 1. Both the prefix and the partial last page survive. */
     update(s, 257, 9000);
     checkpoint(s);
@@ -99,6 +114,8 @@ int main(int argc, char **argv) {
     check(s, 8193, 8193);
     checkpoint(s);
     assert(pages == (supported ? 0u : 33u));
+    check(s, 8193, 8193);
+    absent(s, 8194, 0);
     /* A late insert before the first page shifts every subsequent slot. */
     OK(rs_commit(late, NULL));
     checkpoint(s);
@@ -106,12 +123,14 @@ int main(int argc, char **argv) {
     for (id = 1; id <= 8193; id++)
         check(s, id, id == 257 ? 9000 : id);
     OK(rs_begin(s, &b));
+    lookups = 0;
     for (unsigned i = 0; i < 300; i++) {
         OK(rs_allocate(b, &id));
         OK(rs_put(b, id, &id, sizeof id));
     }
     OK(rs_commit(b, NULL));
     checkpoint(s);
+    assert(!lookups);
     assert(pages == (supported ? 2u : 34u));
     check(s, id, id);
     pages = 0;
@@ -137,8 +156,8 @@ int main(int argc, char **argv) {
     crash_reopen("before-install", 10001);
     crash_reopen("after-rename", 10002);
     OK(rs_open_ex("db", &o, &s));
-    size_t n = 0;
-    assert(rs_get(s, 257, NULL, &n, NULL) == RS_NOT_FOUND);
+    absent(s, 257, 1);
+    absent(s, 8494, 0);
     check(s, 128, 12345);
     check(s, 8493, 8493);
     /* Grow past 128 pages so two nonadjacent runs qualify for cloning. */
@@ -161,5 +180,18 @@ int main(int argc, char **argv) {
     check(s, id, id);
     OK(rs_close(s));
     OK(rs_verify("db"));
+    /* Rebuild the upper bound after deleting the highest live RID. */
+    OK(rs_open_ex("db", &o, &s));
+    OK(rs_begin(s, &b));
+    OK(rs_delete(b, id));
+    OK(rs_commit(b, NULL));
+    checkpoint(s);
+    absent(s, id, 0);
+    check(s, id - 1, id - 1);
+    OK(rs_close(s));
+    OK(rs_open_ex("db", &o, &s));
+    absent(s, id, 0);
+    check(s, id - 1, id - 1);
+    OK(rs_close(s));
     printf("incremental PASS (clone=%d)\n", supported);
 }

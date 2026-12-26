@@ -1,4 +1,6 @@
 #include "ridstore.h"
+#include "internal.h"
+#include "mapping.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,9 +12,11 @@
 #include <unistd.h>
 
 /* Count encoded pages in this single-checkpoint workload. */
-static uint64_t written_pages;
+static uint64_t written_pages, lookup_pages;
 static bool cloned;
 void rs_test_point(const char *point) {
+    if (!strcmp(point, "snapshot-lookup-page"))
+        lookup_pages++;
     if (!strcmp(point, "snapshot-page"))
         written_pages++;
     if (!strcmp(point, "snapshot-cloned"))
@@ -49,6 +53,13 @@ static double ms(uint64_t start) {
 static rs_options options(void) {
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
+    const char *limit = getenv("RS_SCALE_MEMORY_MIB");
+    if (limit) {
+        char *end;
+        unsigned long mib = strtoul(limit, &end, 10);
+        CHECK(!*end && mib && mib <= SIZE_MAX / (1u << 20));
+        o.memory_limit = (size_t)mib << 20;
+    }
     return o;
 }
 
@@ -76,7 +87,7 @@ static void load(uint64_t count, bool range) {
         if (i % 250000 < 512 || i == count)
             printf("load %" PRIu64 " %.1f s\n", i, ms(start) / 1000);
     }
-    printf("insert_ms=%.3f\n", ms(start));
+    printf("insert_ms=%.3f lookup_pages=%" PRIu64 "\n", ms(start), lookup_pages);
     OK(rs_checkpoint(s));
     rs_stats st;
     OK(rs_status(s, &st));
@@ -139,6 +150,31 @@ static void random_reads(rs_store *s, uint64_t count, uint64_t version) {
            elapsed[READS * 99 / 100] / 1e3);
 }
 
+/* Reuse the same random sequence after Get. The read-only phase holds
+ * one state lock for the loop and checks the addresses against Get tokens
+ * outside the timed path. No other caller runs with maintenance disabled. */
+static void mapping_reads(rs_store *s, uint64_t count) {
+    static uint64_t ids[READS], expected[READS], actual[READS];
+    uint32_t seed = 1;
+    for (unsigned i = 0; i < READS; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        ids[i] = 1 + (((uint64_t)seed * count) >> 32);
+        rs_token token;
+        uint64_t v;
+        size_t n = sizeof v;
+        OK(rs_get(s, ids[i], &v, &n, &token));
+        expected[i] = token.addr;
+    }
+    CHECK(!pthread_rwlock_rdlock(&s->lock));
+    uint64_t start = now();
+    for (unsigned i = 0; i < READS; i++)
+        OK(rsi_mapping_get(s, ids[i], actual + i));
+    double ns = (double)(now() - start) / READS;
+    CHECK(!pthread_rwlock_unlock(&s->lock));
+    CHECK(!memcmp(expected, actual, sizeof actual));
+    printf(" mapping_ns=%.1f", ns);
+}
+
 static void check_changes(rs_store *s, uint64_t stride, uint64_t version) {
     for (unsigned i = 0; i < CHANGES; i++) {
         uint64_t id = 1 + i * stride;
@@ -162,6 +198,8 @@ static void measure(uint64_t count) {
         printf("records=%" PRIu64 " round=%u clean_ms=%.3f heap=%zu", count, round, clean,
                st.memory_bytes);
         random_reads(s, count, version);
+        if (getenv("RS_SCALE_MAPPING"))
+            mapping_reads(s, count);
         version += count;
         rs_batch *b;
         OK(rs_begin(s, &b));
@@ -206,6 +244,17 @@ int main(int argc, char **argv) {
         load(count, false);
     else if (!strcmp(argv[3], "measure"))
         measure(count);
-    else
+    else if (!strcmp(argv[3], "mapping")) {
+        rs_options o = options();
+        rs_store *s;
+        OK(rs_open_ex("db", &o, &s));
+        rs_stats st;
+        OK(rs_status(s, &st));
+        CHECK(st.live_records == count && !st.delta_entries);
+        printf("records=%" PRIu64, count);
+        mapping_reads(s, count);
+        putchar('\n');
+        OK(rs_close(s));
+    } else
         return 2;
 }

@@ -38,7 +38,7 @@ typedef struct {
 } log_state;
 typedef struct {
     int fd;
-    uint64_t generation, covered, cut, reserved_rid, reserved_bid, live, *first;
+    uint64_t generation, covered, cut, reserved_rid, reserved_bid, live, last_id, *first;
     uint8_t *checksums; /* LE page CRCs in the same allocation as first. */
     uint32_t pages;
 } snapshot_state;
