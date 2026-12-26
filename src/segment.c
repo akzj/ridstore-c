@@ -77,6 +77,7 @@ rs_result rsi_segments_reserve(rs_store *s, uint32_t count) {
         if (i < d->count) {
             p[i].id = d->entries[i].id;
             p[i].end = d->entries[i].end;
+            p[i].measured = d->entries[i].measured;
             p[i].pending = d->entries[i].pending;
             p[i].live = d->entries[i].live;
             handle = atomic_load_explicit(&d->entries[i].handle, memory_order_relaxed);
@@ -93,6 +94,7 @@ void rsi_segment_append(segment_directory *d, uint32_t id, uint32_t end) {
     segment_entry *entry = &d->entries[d->count++];
     entry->id = id;
     entry->end = end;
+    entry->measured = 0;
     entry->pending = 0;
     entry->live = 0;
     atomic_store(&entry->handle, 0);
@@ -294,6 +296,7 @@ void rsi_segment_retire(rs_store *s, uint32_t id) {
     for (segment_entry *next = entry + 1; next < d->entries + d->count; ++next, ++entry) {
         entry->id = next->id;
         entry->end = next->end;
+        entry->measured = next->measured;
         entry->pending = next->pending;
         entry->live = next->live;
         atomic_store_explicit(&entry->handle,

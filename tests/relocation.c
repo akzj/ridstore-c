@@ -15,6 +15,7 @@ static uint64_t ids[LIVE];
 static unsigned groups;
 static enum { NORMAL, RACE, CRASH, FAIL } scenario;
 static bool fail_read;
+static unsigned scans;
 
 bool rs_test_fail(const char *where) {
     if (fail_read && !strcmp(where, "read")) {
@@ -25,6 +26,8 @@ bool rs_test_fail(const char *where) {
 }
 
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "gc-source-scan"))
+        scans++;
     if (!strcmp(where, "relocation-staged") && scenario == FAIL)
         fail_read = true;
     if (strcmp(where, "before-relocation-commit"))
@@ -97,9 +100,36 @@ static void verify(void) {
     OK(rs_close(store));
 }
 
+static void measure_once(void) {
+    rs_options o = options();
+    OK(rs_create_ex("measure", &o, &store));
+    rs_batch *b;
+    uint64_t first;
+    char payload[4096] = {0};
+    OK(rs_begin(store, &b));
+    OK(rs_allocate_range(b, 32, &first));
+    for (unsigned i = 0; i < 32; i++)
+        OK(rs_put(b, first + i, payload, sizeof payload));
+    OK(rs_commit(b, NULL));
+    scans = 0;
+    for (int i = 0; i < 10; i++)
+        assert(rs_compact(store, NULL) == RS_NOT_FOUND);
+    assert(scans == 1);
+    OK(rs_begin(store, &b));
+    for (unsigned i = 0; i < 24; i++)
+        OK(rs_delete(b, first + i));
+    OK(rs_commit(b, NULL));
+    uint32_t retired;
+    OK(rs_compact(store, &retired));
+    assert(retired == 1 && scans == 3);
+    OK(rs_close(store));
+    OK(rs_verify("measure"));
+}
 int main(int argc, char **argv) {
     bool bench = argc == 3 && !strcmp(argv[2], "--bench");
     assert((argc == 2 || bench) && !chdir(argv[1]));
+    if (!bench)
+        measure_once();
     for (scenario = NORMAL; scenario <= FAIL; scenario++) {
         char dir[] = "case-XXXXXX";
         assert(mkdtemp(dir) && !chdir(dir));

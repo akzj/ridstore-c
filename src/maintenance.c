@@ -57,7 +57,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
     rs_result e = RS_OK;
     uint32_t limit =
         s->format.max_changes < RELOCATION_LIMIT ? s->format.max_changes : RELOCATION_LIMIT;
-    uint32_t count = 0;
+
     rs_batch *pending = NULL;
     for (uint32_t off = SEG_HEADER; off < end;) {
         uint64_t addr = rsi_address(seg, off);
@@ -80,7 +80,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                 break;
             if (now == addr) {
                 *live += n;
-                count++;
+
                 if (copy) {
                     /* Empty values still need checksum verification and relocation. */
                     void *data = r.len ? rsi_alloc(s, 1, r.len) : NULL;
@@ -104,13 +104,32 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
     close(fd);
     if (copy)
         return finish_moves(&pending, e);
-    /* Charge one Commit header per group, including the partial final group. */
-    uint64_t cost = *live + (count / limit) * rsi_span(COMMIT, 16 * limit);
+    return e;
+}
+
+/* No new references can enter an unpinned sealed segment. If the count
+ * stays constant across the scan, the measured set is exact. */
+static rs_result measure(rs_store *s, uint32_t pos, uint32_t id, uint32_t end, uint32_t refs,
+                         uint64_t *live) {
+    if (*live)
+        return RS_OK;
+    rs_result e = walk_source(s, id, end, false, live);
+    if (e)
+        return e;
+    pthread_rwlock_wrlock(&s->lock);
+    segment_entry *seg = &s->segments.entries[pos];
+    if (seg->live == refs)
+        seg->measured = (uint32_t)*live;
+    pthread_rwlock_unlock(&s->lock);
+    return RS_OK;
+}
+static bool worthwhile(rs_store *s, uint32_t end, uint64_t live, uint32_t count) {
+    uint32_t limit =
+        s->format.max_changes < RELOCATION_LIMIT ? s->format.max_changes : RELOCATION_LIMIT;
+    uint64_t cost = live + (count / limit) * rsi_span(COMMIT, 16 * limit);
     if (count % limit)
         cost += rsi_span(COMMIT, 16 * (count % limit));
-    if (cost && cost >= end - SEG_HEADER)
-        *live = end;
-    return e;
+    return live * 2 <= end - SEG_HEADER && cost < end - SEG_HEADER;
 }
 
 static rs_result compact(rs_store *s, uint32_t *retired) {
@@ -128,6 +147,7 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
         uint32_t i = s->segments.entries[pos].id;
         uint32_t end = s->segments.entries[pos].end;
         uint32_t refs = s->segments.entries[pos].live;
+        uint64_t live = s->segments.entries[pos].measured;
         /* Even empty values need a Put header. A concurrent overwrite
          * can only make a skipped candidate cheaper on the next pass. */
         bool skip = !end || refs * rsi_span(PUT, 0) * 2 > end - SEG_HEADER ||
@@ -137,11 +157,10 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
             continue;
         rs_result e = RS_OK;
         if (refs) {
-            uint64_t live;
-            e = walk_source(s, i, end, false, &live);
+            e = measure(s, pos, i, end, refs, &live);
             if (e)
                 return e;
-            if (live * 2 > end - SEG_HEADER)
+            if (!worthwhile(s, end, live, refs))
                 continue;
             pthread_rwlock_wrlock(&s->lock);
             if (i >= s->base.cut >> 32)

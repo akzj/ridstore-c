@@ -55,10 +55,16 @@ rs_result rsi_mapping_reserve(rs_store *s, size_t extra) {
 static void replace_reference(rs_store *s, uint32_t old, uint32_t next) {
     if (old == next)
         return;
-    if (old)
-        rsi_segment_find(&s->segments, old)->live--;
-    if (next)
-        rsi_segment_find(&s->segments, next)->live++;
+    if (old) {
+        segment_entry *seg = rsi_segment_find(&s->segments, old);
+        seg->live--;
+        seg->measured = 0;
+    }
+    if (next) {
+        segment_entry *seg = rsi_segment_find(&s->segments, next);
+        seg->live++;
+        seg->measured = 0;
+    }
 }
 
 void rsi_mapping_apply(rs_store *s, const uint8_t *p, uint32_t n, const uint32_t *prior) {
