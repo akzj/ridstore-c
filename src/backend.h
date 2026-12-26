@@ -12,7 +12,10 @@ typedef struct {
     rs_store *owner; /* budget only while building without the state lock */
 } backend_input;
 static inline uint64_t rsi_backend_bytes(const backend_state *base, uint64_t changes) {
-#ifdef RSI_RADIX
+#ifdef RSI_LSM
+    /* A dense page can split into two sparse pages during a merge. */
+    return (2ull * base->pages + (changes + ITEMS - 1) / ITEMS) * PAGE;
+#elif defined(RSI_RADIX)
     return (base->pages + changes) * PAGE;
 #else
     return (base->pages + (changes + ITEMS - 1) / ITEMS) * PAGE;

@@ -15,7 +15,7 @@ typedef struct {
 typedef struct {
     int fd;
     uint32_t pages, header_crc;
-    uint64_t gen, covered;
+    uint64_t gen, covered, last;
     fence *index;
 } run;
 typedef struct run_set {

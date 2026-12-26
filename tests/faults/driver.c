@@ -1,5 +1,8 @@
 #include "ridstore.h"
 #include "inject.h"
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+#include "runs.h"
+#endif
 #include <assert.h>
 #include <stdio.h>
 
@@ -113,6 +116,13 @@ static bool recovery(enum fault kind, unsigned nth, bool offline) {
 }
 static bool checkpoint(enum fault kind, unsigned nth) {
     fixture();
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+    /* Incremental LSM flush performs no reads. Exercise the full merge
+     * with a live ancestor, including errors after opening the new file. */
+    if (kind == READ)
+        for (unsigned i = 1; i < MAX_RUNS; i++)
+            OK(rs_checkpoint(s));
+#endif
     arm(kind, nth);
     rs_result rc = rs_checkpoint(s);
     bool fired = disarm();

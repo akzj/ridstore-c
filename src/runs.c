@@ -140,6 +140,7 @@ static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, 
             return RS_CORRUPT;
         r->index[i] = (fence){rsi_u64(p), crc};
     }
+    r->last = last;
     return index_crc(r) == rsi_u32(h + 44) ? RS_OK : RS_CORRUPT;
 }
 rs_result rsi_backend_open(rs_store *s) {

@@ -5,6 +5,10 @@ else ifeq ($(MAPPING),radix)
 OUT = build/radix
 CPPFLAGS += -DRSI_RADIX
 EXTRA = src/runs.c
+else ifeq ($(MAPPING),lsm)
+OUT = build/lsm
+CPPFLAGS += -DRSI_LSM
+EXTRA = src/runs.c
 else
 $(error Unknown MAPPING=$(MAPPING))
 endif
