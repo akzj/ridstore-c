@@ -229,6 +229,14 @@ rs_result rsi_run_build(const backend_input *in, const entry *delta, run_writer 
     rs_result e = RS_OK;
     if (!merge)
         rsi_filter_init(w->owner, w->dest, (uint32_t)((n + ITEMS - 1) / ITEMS));
+    if (merge && in->base->set && in->base->set->partial) {
+        /* A dense input page can become two sparse output pages. */
+        uint64_t bound = (n + ITEMS - 1) / ITEMS;
+        for (unsigned i = 0; i < in->base->set->n; i++)
+            bound += 2ull * in->base->set->files[i].pages;
+        if (bound <= 256)
+            rsi_filter_init(w->owner, w->dest, (uint32_t)bound);
+    }
     if (merge)
         e = merge_all(in->base->set, delta, n, append, &o);
     else
