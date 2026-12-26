@@ -3,6 +3,7 @@
 #include "internal.h"
 
 enum { PAGE = 4096, ITEMS = 255, PREFIX = 64, SNAPSHOT_BATCH_PAGES = 16 };
+rs_result rsi_snapshot_directory(rs_store *s, snapshot_state *base, size_t pages);
 rs_result rsi_snapshot_open(rs_store *s);
 rs_result rsi_snapshot_lookup(const snapshot_state *base, uint64_t id, uint64_t *addr);
 rs_result rsi_snapshot_verify(rs_store *s);

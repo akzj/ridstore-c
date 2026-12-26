@@ -1,6 +1,6 @@
 # ridstore-c
 
-用纯 C 重新设计一个嵌入式记录存储引擎。v0.4.4 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。空闲时 [Begin 直接复用批次](docs/begin.md)。正常组提交在[写出和同步期间允许读取已发布版本](docs/publication.md)。v0.4.2 优化了[批量写入的磁盘空间检查](docs/space.md)。v0.4.1 新增[批量分配 RID](docs/ranges.md)，已知新增条数时，每批只需一次发号请求。v0.4.0 引入[有界写入队列与混合组提交](docs/channel.md)。**Put、Delete、Expect 成功仅表示入队，请在 Commit 或新增的 rs_batch_wait 检查执行错误。** 读取优化见[小记录读取与并发命中](docs/reads.md)。**从 v0.2 升级时请用新头文件重新编译应用**，rs_options 和 rs_stats 已扩展，磁盘格式不变。参见[运行配置与实现边界](docs/v0.2.md)和[基础 API 用法](docs/v0.1.md)。
+用纯 C 重新设计一个嵌入式记录存储引擎。v0.4.5 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。本轮修复[快照混入旧页时静默读回旧值的问题](docs/consistency.md)。**新校验从升级后首次成功生成的快照开始生效。** 空闲时 [Begin 直接复用批次](docs/begin.md)。正常组提交在[写出和同步期间允许读取已发布版本](docs/publication.md)。v0.4.2 优化了[批量写入的磁盘空间检查](docs/space.md)。v0.4.1 新增[批量分配 RID](docs/ranges.md)，已知新增条数时，每批只需一次发号请求。v0.4.0 引入[有界写入队列与混合组提交](docs/channel.md)。**Put、Delete、Expect 成功仅表示入队，请在 Commit 或新增的 rs_batch_wait 检查执行错误。** 读取优化见[小记录读取与并发命中](docs/reads.md)。**从 v0.2 升级时请用新头文件重新编译应用**，rs_options 和 rs_stats 已扩展，v0.4.5 使用快照头的预留字节，兼容旧快照。参见[运行配置与实现边界](docs/v0.2.md)和[基础 API 用法](docs/v0.1.md)。
 
 我们从一个简单的接口出发。应用拿着稳定的 64 位 ID 读写变长字节串，引擎可以在后台移动记录，应用无需更新引用。
 
@@ -16,6 +16,7 @@ v0.2.5 支持[按页复用快照](docs/incremental.md)，保留公共 API 和磁
 make all
 ./build/basic "$(mktemp -d)/store"
 make check
+make consistency
 make writebench
 make writeprofile
 make mixedbench
@@ -30,7 +31,7 @@ make tsan
 make soak SOAK_SECONDS=120
 ```
 
-`make check` 运行混合组提交、双配置测试、软件 CRC32C 回归、批量搬迁、增量检查点测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
+`make check` 运行崩溃一致性、混合组提交、双配置测试、软件 CRC32C 回归、批量搬迁、增量检查点测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
 
 产物为 `build/libridstore.a` 和 `build/basic`。应用链接时加 `-pthread`。示例涵盖创建、提交、检查点、离线校验、重开和读回。详见[公共头文件](include/ridstore.h)、[示例](examples/basic.c)和[测试](tests/test.c)。
 

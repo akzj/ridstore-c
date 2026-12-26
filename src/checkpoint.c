@@ -40,11 +40,12 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
                            .cut = rsi_address(s->log.seg, s->log.end),
                            .reserved_rid = s->ids.rid_high,
                            .reserved_bid = s->ids.bid_high};
-    next.first = rsi_alloc(s, max_pages + 1, sizeof(uint64_t));
+    e = rsi_snapshot_directory(s, &next, max_pages);
+    if (e)
+        return e;
     entry *delta = rsi_alloc(s, s->index.active.used + 1, sizeof(entry));
-    if (!next.first || !delta) {
+    if (!delta) {
         rsi_free(next.first);
-        rsi_free(delta);
         return RS_NOMEM;
     }
     if (rsi_drain(s, true)) {

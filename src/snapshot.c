@@ -12,16 +12,35 @@
 void rsi_snapshot_name(char p[32], uint64_t gen) {
     snprintf(p, 32, "map-%016llx", (unsigned long long)gen);
 }
-static rs_result read_page(const snapshot_state *base, uint32_t i, uint8_t *p) {
-    rs_result e = rsi_transfer(base->fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
+/* Keep the expected page checksums beside the sparse RID directory. This
+ * lets a clone inherit the checksums of untouched pages without rereading them. */
+rs_result rsi_snapshot_directory(rs_store *s, snapshot_state *base, size_t pages) {
+    if (!pages)
+        return RS_OK;
+    base->first = rsi_alloc(s, pages, sizeof(uint64_t) + 4);
+    if (!base->first)
+        return RS_NOMEM;
+    base->checksums = (uint8_t *)(base->first + pages);
+    return RS_OK;
+}
+
+static rs_result load_page(int fd, uint32_t pages, uint32_t i, uint8_t *p) {
+    rs_result e = rsi_transfer(fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
     if (e)
         return e;
     uint32_t sum = rsi_u32(p + 12), count = rsi_u32(p + 8);
     rsi_set32(p + 12, 0);
-    if (!count || count > ITEMS || (i + 1 < base->pages && count != ITEMS) || rsi_u64(p) != i ||
+    if (!count || count > ITEMS || (i + 1 < pages && count != ITEMS) || rsi_u64(p) != i ||
         sum != rsi_crc(p, PAGE))
         return RS_CORRUPT;
+    rsi_set32(p + 12, sum);
     return RS_OK;
+}
+static rs_result read_page(const snapshot_state *base, uint32_t i, uint8_t *p) {
+    rs_result e = load_page(base->fd, base->pages, i, p);
+    if (!e && rsi_u32(p + 12) != rsi_u32(base->checksums + 4ull * i))
+        return RS_CORRUPT;
+    return e;
 }
 static entry at(uint8_t *page, uint32_t i) {
     uint8_t *p = page + 16 + i * 16;
@@ -48,15 +67,19 @@ rs_result rsi_snapshot_open(rs_store *s) {
         rsi_u64(h + 24) != s->base.generation || rsi_u64(h + 32) != s->base.covered ||
         rsi_u32(h + 60) != rsi_crc(h, 60) || st.st_size != PREFIX + (off_t)s->base.pages * PAGE)
         return RS_CORRUPT;
-    s->base.first = rsi_alloc(s, s->base.pages, sizeof(uint64_t));
-    if (s->base.pages && !s->base.first)
-        return RS_NOMEM;
+    /* Legacy RIDMAP01 headers have eight zero bytes at offsets 52..59. */
+    if (rsi_u64(h + 52) && memcmp(h + 52, "CRC1", 4))
+        return RS_CORRUPT;
+    e = rsi_snapshot_directory(s, &s->base, s->base.pages);
+    if (e)
+        return e;
     uint64_t prev = 0;
     for (uint32_t i = 0; i < s->base.pages; i++) {
         uint8_t p[PAGE];
-        e = read_page(&s->base, i, p);
+        e = load_page(s->base.fd, s->base.pages, i, p);
         if (e)
             return e;
+        memcpy(s->base.checksums + 4ull * i, p + 12, 4);
         s->base.first[i] = rsi_u64(p + 16);
         for (uint32_t j = 0; j < rsi_u32(p + 8); j++) {
             entry v = at(p, j);
@@ -69,6 +92,8 @@ rs_result rsi_snapshot_open(rs_store *s) {
             s->base.live++;
         }
     }
+    if (rsi_u64(h + 52) && rsi_u32(h + 56) != rsi_crc(s->base.checksums, 4ull * s->base.pages))
+        return RS_CORRUPT;
     return s->base.live == rsi_u64(h + 40) ? RS_OK : RS_CORRUPT;
 }
 
@@ -113,7 +138,7 @@ typedef struct {
     int fd;
     uint32_t pages, n;
     uint64_t *first, total;
-    uint8_t *buffer, *page;
+    uint8_t *buffer, *page, *checksums;
     uint32_t capacity, pending;
     bool cloned;
 } builder;
@@ -134,6 +159,7 @@ static rs_result emit_page(builder *b) {
     rsi_set64(b->page, b->pages);
     rsi_set32(b->page + 8, b->n);
     rsi_set32(b->page + 12, rsi_crc(b->page, PAGE));
+    memcpy(b->checksums + 4ull * b->pages, b->page + 12, 4);
     b->first[b->pages] = rsi_u64(b->page + 16);
     rs_test_point("snapshot-page");
     b->pages++;
@@ -159,6 +185,8 @@ static rs_result reuse_pages(const snapshot_state *base, builder *b, const entry
     b->page = b->buffer;
     memset(b->page, 0, PAGE);
     memcpy(b->first + b->pages, base->first + b->pages, (end - b->pages) * sizeof *b->first);
+    memcpy(b->checksums + 4ull * b->pages, base->checksums + 4ull * b->pages,
+           4ull * (end - b->pages));
     b->total = end == base->pages ? base->live : (uint64_t)end * ITEMS;
     b->pages = end;
     return RS_OK;
@@ -239,6 +267,7 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
     uint8_t single[PAGE];
     builder b = {.fd = -1,
                  .first = out->first,
+                 .checksums = out->checksums,
                  .buffer = in->output ? in->output : single,
                  .capacity = in->output ? SNAPSHOT_BATCH_PAGES : 1};
     b.page = b.buffer;
@@ -276,6 +305,8 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
         rsi_set64(h + 32, out->covered);
         rsi_set64(h + 40, b.total);
         rsi_set32(h + 48, b.pages);
+        memcpy(h + 52, "CRC1", 4);
+        rsi_set32(h + 56, rsi_crc(b.checksums, 4ull * b.pages));
         rsi_set32(h + 60, rsi_crc(h, 60));
         e = rsi_transfer(b.fd, h, PREFIX, 0, true);
     }

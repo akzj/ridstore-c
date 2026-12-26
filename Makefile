@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test
+check: test check-modules relocation portable incremental channel-test space-test consistency
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -142,3 +142,9 @@ build/mixedbench-paced: tests/mixedbench.c build/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_MIXED_PACED $^ -o $@
 mixedbench-paced: build/mixedbench-paced
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench-paced",d.name+"/db"],check=True)'
+
+.PHONY: consistency
+build/consistency: tests/consistency.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
+consistency: build/consistency
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/consistency",d.name],check=True)'
