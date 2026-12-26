@@ -22,5 +22,6 @@ rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t expected);
 rs_result rsi_batch_abort(rs_batch *b);
 void rsi_batch_finish(rs_batch *b);
 /* Stages a commit under the state write lock. The writer owns the sync barrier. */
+void rsi_batch_publish(rs_store *s);
 rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq);
 #endif

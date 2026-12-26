@@ -42,24 +42,31 @@ rs_result rsi_rotate(rs_store *s) {
     return RS_OK;
 }
 
+rs_result rsi_log_transfer(const log_state *log, bool sync) {
+    if (log->buffered) {
+        rs_test_point("buffer-write");
+        rs_result e =
+            rsi_transfer(log->fd, log->buffer, log->buffered, log->end - log->buffered, true);
+        if (e)
+            return e;
+    }
+    return sync ? rsi_flush(log->fd) : RS_OK;
+}
+
+rs_result rsi_log_complete(rs_store *s, rs_result e) {
+    if (e)
+        s->failed = true;
+    else if (s->log.buffered) {
+        s->log.buffered = 0;
+        s->log.writes++;
+    }
+    return e;
+}
+
 rs_result rsi_drain(rs_store *s, bool sync) {
     if (s->failed)
         return RS_IO;
-    rs_result e = RS_OK;
-    if (s->log.buffered) {
-        rs_test_point("buffer-write");
-        e = rsi_transfer(s->log.fd, s->log.buffer, s->log.buffered, s->log.end - s->log.buffered,
-                         true);
-        if (!e) {
-            s->log.buffered = 0;
-            s->log.writes++;
-        }
-    }
-    if (!e && sync)
-        e = rsi_flush(s->log.fd);
-    if (e)
-        s->failed = true;
-    return e;
+    return rsi_log_complete(s, rsi_log_transfer(&s->log, sync));
 }
 
 rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_t *addr) {

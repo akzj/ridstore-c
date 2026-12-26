@@ -42,6 +42,24 @@ void rsi_batch_dispose(rs_store *s) {
     }
 }
 static rs_result current_address(rs_store *s, uint64_t id, uint64_t *addr) {
+    /* Only the Writer sees pending commits. Newer runs shadow older ones,
+     * including tombstones. Each run is already sorted for recovery. */
+    for (unsigned i = s->txn.staged; i; i--) {
+        uint32_t lo = s->txn.ends[i - 1] / 16, hi = s->txn.ends[i] / 16;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            const uint8_t *p = s->txn.commit_buf + 16 * mid;
+            uint64_t key = rsi_u64(p);
+            if (key == id) {
+                *addr = rsi_u64(p + 8);
+                return RS_OK;
+            }
+            if (key < id)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+    }
     rs_result e = rsi_mapping_get(s, id, addr);
     if (e)
         s->failed = true;
@@ -243,7 +261,7 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
     rs_store *s = b->s;
     if (s->failed)
         return RS_IO;
-    if (s->index.seq == UINT64_MAX)
+    if (UINT64_MAX - s->index.seq <= s->txn.staged)
         return RS_LIMIT;
     uint32_t n = 0;
     for (size_t i = 0; i < b->count; i++) {
@@ -270,10 +288,11 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
     }
     if (!n)
         return b->relocation ? RS_CONFLICT : RS_INVALID;
-    rs_result e = rsi_mapping_reserve(s, n / 16);
+    uint32_t offset = s->txn.ends[s->txn.staged];
+    rs_result e = rsi_mapping_reserve(s, (offset + n) / 16);
     if (e)
         return e;
-    uint8_t *p = s->txn.commit_buf;
+    uint8_t *p = s->txn.commit_buf + offset;
     qsort(b->items, b->count, sizeof *b->items, compare);
     uint32_t pos = 0;
     for (size_t i = 0; i < b->count; i++) {
@@ -283,16 +302,28 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
         rsi_set64(p + pos + 8, b->items[i].change.addr);
         pos += 16;
     }
-    e = rsi_append(s, (record){COMMIT, n, b->id, s->index.seq + 1}, p, false, NULL);
+    uint64_t next = s->index.seq + s->txn.staged + 1;
+    e = rsi_append(s, (record){COMMIT, n, b->id, next}, p, false, NULL);
     if (!e) {
-        rsi_mapping_apply(s, p, n);
-        if (seq)
-            *seq = s->index.seq;
+        s->txn.ends[++s->txn.staged] = offset + n;
+        *seq = next;
     }
     return e;
 }
 
+void rsi_batch_publish(rs_store *s) {
+    for (unsigned i = 0; i < s->txn.staged; i++) {
+        uint32_t start = s->txn.ends[i];
+        rsi_mapping_apply(s, s->txn.commit_buf + start, s->txn.ends[i + 1] - start);
+    }
+    s->txn.staged = 0;
+}
+
 bool rsi_batch_pins(rs_store *s, uint32_t id) {
+    /* The Batch object may already have returned to the pool during fsync. */
+    for (uint32_t pos = 0; pos < s->txn.ends[s->txn.staged]; pos += 16)
+        if ((rsi_u64(s->txn.commit_buf + pos + 8) >> 32) == id)
+            return true;
     for (rs_batch *b = s->txn.open; b; b = b->next)
         for (size_t i = 0; i < b->count; i++)
             if ((b->items[i].change.addr >> 32) == id)

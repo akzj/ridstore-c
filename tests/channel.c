@@ -10,11 +10,13 @@
 
 static atomic_bool hold, paused, fail_sync;
 static atomic_uint writes, syncs, checks;
-static atomic_bool waiting;
+static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "checkpoint-wait"))
+        checkpoint_waiting = true;
     if (!strcmp(where, "space-start"))
         checks++;
     if (!strcmp(where, "queue-wait"))
@@ -31,6 +33,12 @@ bool rs_test_fail(const char *where) {
         writes++;
     if (!strcmp(where, "sync")) {
         syncs++;
+        if (pause_sync) {
+            at_sync = true;
+            while (pause_sync)
+                tick();
+            at_sync = false;
+        }
         return atomic_exchange(&fail_sync, false);
     }
     return false;
@@ -188,6 +196,89 @@ static void byte_limit(rs_store *s, uint64_t id) {
     assert(read_id(s, id, NULL) == id + 1);
     assert(!rs_abort(j.b));
 }
+static void staged_delete(rs_store *s, uint64_t id) {
+    job jobs[3] = {0};
+    for (int i = 0; i < 3; i++)
+        assert(!rs_begin(s, &jobs[i].b));
+    rs_batch *guard = freeze(s);
+    uint64_t groups = stats(s).sync_groups;
+    assert(!rs_put(jobs[0].b, id, &id, sizeof id));
+    submit(s, jobs, 3);
+    assert(!rs_delete(jobs[1].b, id));
+    submit(s, jobs + 1, 5);
+    assert(!rs_put(jobs[2].b, id, &id, sizeof id));
+    submit(s, jobs + 2, 7);
+    hold = false;
+    done(jobs, RS_OK);
+    done(jobs + 1, RS_OK);
+    done(jobs + 2, RS_NOT_FOUND);
+    assert(stats(s).sync_groups == groups + 1);
+    size_t n = 0;
+    assert(rs_get(s, id, NULL, &n, NULL) == RS_NOT_FOUND);
+    assert(!rs_abort(guard));
+}
+
+static void split_group(rs_store *s) {
+    job jobs[2] = {0};
+    uint64_t first[2];
+    for (int i = 0; i < 2; i++) {
+        assert(!rs_begin(s, &jobs[i].b));
+        assert(!rs_allocate_range(jobs[i].b, RIDSTORE_MAX_BATCH_MUTATIONS, &first[i]));
+    }
+    rs_batch *guard = freeze(s);
+    uint64_t groups = stats(s).sync_groups;
+    for (int i = 0; i < 2; i++) {
+        assert(!rs_put(jobs[i].b, first[i], first + i, sizeof first[i]));
+        submit(s, jobs + i, 3 + 2 * i);
+    }
+    hold = false;
+    for (int i = 0; i < 2; i++) {
+        done(jobs + i, RS_OK);
+        assert(read_id(s, first[i], NULL) == first[i]);
+    }
+    assert(jobs[1].seq == jobs[0].seq + 1 && stats(s).sync_groups == groups + 2);
+    assert(!rs_abort(guard));
+}
+
+static rs_result checkpoint_result;
+static void *checkpoint(void *arg) {
+    checkpoint_result = rs_checkpoint(arg);
+    return NULL;
+}
+
+/* Pause inside the actual sync call, after the commit bytes were written. */
+static void visibility(rs_store *s, uint64_t id) {
+    job j = {0};
+    rs_stats before = stats(s);
+    uint64_t old = read_id(s, id, NULL), fresh = old + 1, added;
+    assert(!rs_begin(s, &j.b));
+    assert(!rs_allocate(j.b, &added));
+    assert(!rs_put(j.b, id, &fresh, sizeof fresh));
+    assert(!rs_delete(j.b, id + 1));
+    assert(!rs_put(j.b, added, &fresh, sizeof fresh));
+    pause_sync = true;
+    assert(!pthread_create(&j.thread, NULL, commit, &j));
+    while (!at_sync)
+        tick();
+    assert(read_id(s, id, NULL) == old);
+    assert(read_id(s, id + 1, NULL) == id + 1);
+    size_t n = 0;
+    assert(rs_get(s, added, NULL, &n, NULL) == RS_NOT_FOUND);
+    rs_stats during = stats(s);
+    assert(during.commit_seq == before.commit_seq && during.live_records == before.live_records);
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, checkpoint, s));
+    while (!checkpoint_waiting)
+        tick();
+    assert(read_id(s, id, NULL) == old);
+    pause_sync = false;
+    done(&j, RS_OK);
+    assert(!pthread_join(t, NULL));
+    assert(checkpoint_result == RS_OK);
+    assert(stats(s).covered_seq == j.seq && j.seq == before.commit_seq + 1);
+    assert(read_id(s, id, NULL) == fresh && read_id(s, added, NULL) == fresh);
+    assert(rs_get(s, id + 1, NULL, &n, NULL) == RS_NOT_FOUND);
+}
 static void failure(rs_store *s, uint64_t id) {
     job jobs[2] = {0};
     for (int i = 0; i < 2; i++)
@@ -197,10 +288,24 @@ static void failure(rs_store *s, uint64_t id) {
         assert(!rs_put(jobs[i].b, id, &id, sizeof id));
         submit(s, jobs + i, 3 + 2 * i);
     }
-    fail_sync = true;
+    uint64_t old = read_id(s, id, NULL);
+    pause_sync = fail_sync = true;
     hold = false;
+    while (!at_sync)
+        tick();
+    assert(read_id(s, id, NULL) == old);
+    checkpoint_waiting = false;
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, checkpoint, s));
+    while (!checkpoint_waiting)
+        tick();
+    pause_sync = false;
+    assert(!pthread_join(t, NULL));
+    assert(checkpoint_result == RS_IO);
     for (int i = 0; i < 2; i++)
         done(jobs + i, RS_UNKNOWN);
+    size_t n = 0;
+    assert(rs_get(s, id, NULL, &n, NULL) == RS_IO);
     assert(rs_abort(guard) == RS_IO);
     assert(rs_close(s) == RS_IO);
 }
@@ -225,6 +330,8 @@ int main(int argc, char **argv) {
     uint64_t id = mixed(s);
     assert(id == 3073);
     conditions(s, id);
+    staged_delete(s, id + 2);
+    split_group(s);
     blocks(s);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
@@ -232,6 +339,10 @@ int main(int argc, char **argv) {
     assert(!rs_open_ex(argv[1], &o, &s));
     byte_limit(s, id);
     assert(read_id(s, id, NULL) == id + 1);
+    visibility(s, id);
+    assert(!rs_close(s));
+    assert(!rs_open_ex(argv[1], &o, &s));
+    assert(read_id(s, id, NULL) == id + 2);
     failure(s, id);
     assert(!rs_verify(argv[1]));
     puts("PASS channel (90 puts + 10 commits, 1 write, 1 sync)");

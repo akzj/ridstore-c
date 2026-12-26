@@ -7,13 +7,14 @@
 #include "budget.h"
 #include <unistd.h>
 
-/* Enter and return holding the state write lock. Never wait for a builder
- * with this lock held: it needs the lock to install the new manifest. */
+/* Enter and return holding the state write lock. Release the lock while waiting
+ * so a builder can install its manifest or the writer can publish its group. */
 void rsi_wait_for_snapshot_locked(rs_store *s) {
-    while (s->maintenance.building && !s->failed) {
+    while ((s->maintenance.building || s->writer.syncing) && !s->failed) {
         pthread_mutex_lock(&s->control);
         pthread_rwlock_unlock(&s->lock);
-        while (s->maintenance.building)
+        rs_test_point("checkpoint-wait");
+        while (s->maintenance.building || s->writer.syncing)
             pthread_cond_wait(&s->maintenance.thaw, &s->control);
         pthread_mutex_unlock(&s->control);
         pthread_rwlock_wrlock(&s->lock);

@@ -47,7 +47,7 @@ typedef struct {
     pthread_cond_t ready, space;
     size_t queued, queued_bytes;
     uint64_t waits, sync_groups;
-    bool stop;
+    bool stop, syncing;
 } writer_state;
 typedef struct {
     pthread_t thread;
@@ -74,6 +74,8 @@ typedef struct {
     atomic_bool notify;
 } segment_directory;
 
+enum { COMMIT_GROUP_LIMIT = 128 };
+
 struct rs_store {
     int dir;
     store_format format;
@@ -92,6 +94,9 @@ struct rs_store {
         rs_batch *open, *pool;
         size_t batches;
         uint8_t *commit_buf;
+        /* Each sorted Commit occupies [ends[i], ends[i+1]) in commit_buf. */
+        uint32_t ends[COMMIT_GROUP_LIMIT + 1];
+        unsigned staged;
     } txn;
     struct {
         atomic_size_t bytes;

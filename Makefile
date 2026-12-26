@@ -118,3 +118,15 @@ build/space-test: tests/space.c src/budget.c $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Dfstatvfs=test_statvfs src/budget.c $< -o $@
 space-test: build/space-test
 	./build/space-test
+
+.PHONY: mixedbench
+build/mixedbench: tests/mixedbench.c build/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+mixedbench: build/mixedbench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench",d.name+"/db"],check=True)'
+
+.PHONY: mixedbench-slow
+build/mixedbench-slow: tests/mixedbench.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
+mixedbench-slow: build/mixedbench-slow
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench-slow",d.name+"/db"],check=True)'
