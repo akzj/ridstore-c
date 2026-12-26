@@ -15,15 +15,28 @@ allowed = {
     "log": "segment budget codec io manifest",
     "snapshot": "budget codec io log segment",
     "mapping": "budget codec snapshot segment",
-    "batch": "budget codec mapping log segment",
-    "checkpoint": "mapping batch segment budget io log manifest snapshot",
+    "history": "budget",
+    "commit": "budget codec mapping log segment history",
+    "batch": "budget commit log segment history",
+    "checkpoint": "mapping segment budget io log manifest snapshot",
     "channel": "budget",
-    "writer": "batch channel checkpoint io log",
+    "writer": "batch channel checkpoint io log commit",
     "read": "segment io batch log mapping",
-    "recovery": "segment budget codec io log manifest mapping snapshot",
+    "recovery": "history segment budget codec io log manifest mapping snapshot",
     "maintenance": "segment batch budget checkpoint io log mapping writer",
-    "store": "channel segment batch budget checkpoint io log maintenance recovery writer snapshot",
+    "store": "commit history channel segment batch budget checkpoint io log maintenance recovery writer snapshot",
 }
+
+# nm cannot detect direct access through the shared store definition.
+# Keep embedded transaction state local even in private inline helpers.
+fields = {"batches": "batch", "commits": "commit", "history": "history"}
+for path in Path("src").glob("*.[ch]"):
+    source = path.read_text()
+    for field, owner in fields.items():
+        if path.stem == owner:
+            continue
+        if re.search(r"(?:->|\.)\s*" + field + r"\b", source):
+            sys.exit(f"{path}: access {field} through {owner}.h")
 
 selected = {Path(arg).stem for arg in sys.argv[1:]} & {"radix", "lsm", "snapshot"}
 if len(selected) != 1:

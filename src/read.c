@@ -85,7 +85,7 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.reclaimed_segments = s->maintenance.reclaimed;
     st.maintenance_error = s->maintenance.error;
     pthread_mutex_lock(&s->control);
-    st.open_batches = s->txn.batches;
+    st.open_batches = rsi_batch_count(s);
     st.queued_requests = s->writer.queued;
     st.queued_bytes = s->writer.queued_bytes;
     st.queue_waits = s->writer.waits;

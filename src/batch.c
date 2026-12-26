@@ -2,16 +2,11 @@
 #include "batch.h"
 #include "history.h"
 #include "segment.h"
-#include <assert.h>
 #include "log.h"
-#include "mapping.h"
+#include "commit.h"
 #include "budget.h"
 #include <stdlib.h>
 
-typedef struct {
-    entry change;
-    bool allocated, changed;
-} mutation;
 typedef struct {
     uint32_t *slots;
     size_t capacity, indexed;
@@ -43,37 +38,13 @@ size_t rsi_batch_size(const rs_batch *b) {
     return b->count;
 }
 void rsi_batch_dispose(rs_store *s) {
-    while (s->txn.pool) {
-        rs_batch *b = s->txn.pool;
-        s->txn.pool = b->next;
+    while (s->batches.pool) {
+        rs_batch *b = s->batches.pool;
+        s->batches.pool = b->next;
         rsi_free(b->items);
         rsi_free(b->conditions);
         rsi_free(b);
     }
-}
-static rs_result current_address(rs_store *s, uint64_t id, uint64_t *addr) {
-    /* Only the Writer sees pending commits. Newer runs shadow older ones,
-     * including tombstones. Each run is already sorted for recovery. */
-    for (unsigned i = s->txn.staged; i; i--) {
-        uint32_t lo = s->txn.ends[i - 1] / 16, hi = s->txn.ends[i] / 16;
-        while (lo < hi) {
-            uint32_t mid = lo + (hi - lo) / 2;
-            const uint8_t *p = s->txn.commit_buf + 16 * mid;
-            uint64_t key = rsi_u64(p);
-            if (key == id) {
-                *addr = rsi_u64(p + 8);
-                return RS_OK;
-            }
-            if (key < id)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-    }
-    rs_result e = rsi_mapping_get(s, id, addr);
-    if (e)
-        s->failed = true;
-    return e;
 }
 static rs_result issue(rs_store *s, bool batch, uint32_t count, uint64_t *out) {
     if (s->failed)
@@ -111,8 +82,8 @@ static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
     b->future_delete = false;
 
     b->next = NULL;
-    b->slot = s->txn.batches++;
-    s->txn.open[b->slot] = b;
+    b->slot = s->batches.count++;
+    s->batches.open[b->slot] = b;
 }
 
 /* Readers may overlap checkout. The shared lock excludes the Writer, and
@@ -122,10 +93,10 @@ bool rsi_batch_try_begin(rs_store *s, rs_batch **out) {
         return false;
     rs_batch *b = NULL;
     if (!pthread_mutex_trylock(&s->control)) {
-        if (!s->writer.queued && !s->failed && s->txn.pool &&
-            s->txn.batches < RIDSTORE_MAX_BATCHES && s->ids.bid < s->ids.bid_high) {
-            b = s->txn.pool;
-            s->txn.pool = b->next;
+        if (!s->writer.queued && !s->failed && s->batches.pool &&
+            s->batches.count < RIDSTORE_MAX_BATCHES && s->ids.bid < s->ids.bid_high) {
+            b = s->batches.pool;
+            s->batches.pool = b->next;
             checkout(s, b, ++s->ids.bid, false);
         }
         pthread_mutex_unlock(&s->control);
@@ -140,11 +111,11 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
     if (!s || !out)
         return RS_INVALID;
     *out = NULL;
-    if (s->txn.batches >= RIDSTORE_MAX_BATCHES)
+    if (s->batches.count >= RIDSTORE_MAX_BATCHES)
         return RS_BUSY;
-    rs_batch *b = s->txn.pool;
+    rs_batch *b = s->batches.pool;
     if (b)
-        s->txn.pool = b->next;
+        s->batches.pool = b->next;
     else
         b = rsi_alloc(s, 1, sizeof *b);
     if (!b)
@@ -212,13 +183,6 @@ linear:
             return i;
     return n;
 }
-static void unpin(rs_store *s, uint64_t a) {
-    if (!a)
-        return;
-    segment_entry *seg = rsi_segment_find(&s->segments, a >> 32);
-    assert(seg && seg->pending);
-    seg->pending--;
-}
 static rs_result reserve_items(rs_batch *b, uint32_t count) {
     if (count > b->s->format.max_changes - b->count)
         return RS_LIMIT;
@@ -275,7 +239,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
             return RS_NOT_FOUND;
         if (!del) {
             uint64_t addr;
-            rs_result status = current_address(s, id, &addr);
+            rs_result status = rsi_commit_lookup(s, id, &addr);
             if (status || !addr)
                 return status ? status : RS_NOT_FOUND;
         }
@@ -291,7 +255,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
         rs_result e = rsi_append(s, (record){PUT, (uint32_t)len, b->id, id}, data, false, &a);
         if (e)
             return e;
-        s->segments.entries[s->segments.count - 1].pending++;
+        rsi_pending_acquire(s, a);
     }
     if (!m) {
         m = b->items + b->count++;
@@ -299,7 +263,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
     }
     if (del && id > s->ids.rid)
         b->future_delete = true;
-    unpin(s, m->change.addr);
+    rsi_pending_release(s, m->change.addr);
     m->changed = true;
     m->change.addr = a;
     return RS_OK;
@@ -335,18 +299,21 @@ rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
     return RS_OK;
 }
 
-void rsi_batch_finish(rs_batch *b) {
+size_t rsi_batch_count(const rs_store *s) {
+    return s->batches.count;
+}
+static void recycle(rs_batch *b) {
     for (size_t i = 0; i < b->count; i++)
-        unpin(b->s, b->items[i].change.addr);
+        rsi_pending_release(b->s, b->items[i].change.addr);
     rsi_free(b->writes.slots);
     rsi_free(b->guards.slots);
     b->writes = (batch_index){0};
     b->guards = (batch_index){0};
     rs_store *s = b->s;
-    rs_batch *last = s->txn.open[--s->txn.batches];
-    s->txn.open[b->slot] = last;
+    rs_batch *last = s->batches.open[--s->batches.count];
+    s->batches.open[b->slot] = last;
     last->slot = b->slot;
-    s->txn.open[s->txn.batches] = NULL;
+    s->batches.open[s->batches.count] = NULL;
     if (b->capacity > 64) {
         rsi_free(b->items);
         b->items = NULL;
@@ -357,110 +324,33 @@ void rsi_batch_finish(rs_batch *b) {
         b->conditions = NULL;
         b->check_capacity = 0;
     }
-    b->next = b->s->txn.pool;
-    b->s->txn.pool = b;
+    b->next = b->s->batches.pool;
+    b->s->batches.pool = b;
+}
+void rsi_batch_finish(rs_batch *b, rs_result result) {
+    /* Successful submissions remain pending until publication. A sync
+     * failure requires replay, so it must not become a definite abort. */
+    if (result != RS_OK && result != RS_UNKNOWN)
+        rsi_remember(b->s, b->id, 0);
+    recycle(b);
 }
 rs_result rsi_batch_abort(rs_batch *b) {
     if (!b)
         return RS_INVALID;
     rs_result e = rsi_append(b->s, (record){ABORT, 0, b->id, 0}, NULL, false, NULL);
     rsi_remember(b->s, b->id, 0);
-    rsi_batch_finish(b);
+    recycle(b);
     return e;
-}
-static int compare(const void *a, const void *b) {
-    uint64_t x = ((const entry *)a)->id, y = ((const entry *)b)->id;
-    return (x > y) - (x < y);
 }
 rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
     rs_store *s = b->s;
-    if (s->failed)
-        return RS_IO;
-    if (UINT64_MAX - s->index.seq <= s->txn.staged)
-        return RS_LIMIT;
-    if (b->count > 1)
-        qsort(b->items, b->count, sizeof *b->items, compare);
-    if (b->checks > 1)
-        qsort(b->conditions, b->checks, sizeof(entry), compare);
-    /* Merge both sets so a guarded write needs only one lookup. */
-    size_t c = 0;
-    uint32_t offset = s->txn.ends[s->txn.staged];
-    uint32_t n = 0;
-    for (size_t i = 0; i < b->count || c < b->checks;) {
-        mutation *m = i < b->count ? b->items + i : NULL;
-        entry *cond = c < b->checks ? b->conditions + c : NULL;
-        if (cond && (!m || cond->id < m->change.id))
-            m = NULL;
-        if (m && cond && m->change.id < cond->id)
-            cond = NULL;
-        if (m)
-            i++;
-        if (cond)
-            c++;
-        if (!cond && !m->changed)
-            continue;
-        uint64_t old;
-        rs_result status = current_address(s, m ? m->change.id : cond->id, &old);
-        if (status)
-            return status;
-        /* Relocations are independent copies. Only encode those still current.
-         * A user batch must always pass every condition or fail as a whole. */
-        if (b->relocation) {
-            if (!m || !cond || !cond->addr || !m->change.addr)
-                return RS_INVALID;
-            if (old != cond->addr) {
-                m->changed = false;
-                continue;
-            }
-        } else if ((cond && old != cond->addr) || (m && !m->allocated && m->change.addr && !old))
-            return RS_CONFLICT;
-        if (!m || !m->changed)
-            continue;
-        s->txn.prior_segments[(offset + n) / 16] = old >> 32;
-        n += 16;
-    }
-    if (!n)
-        return b->relocation ? RS_CONFLICT : RS_INVALID;
-    rs_result e = rsi_mapping_reserve(s, (offset + n) / 16);
-    if (e)
-        return e;
-    uint8_t *p = s->txn.commit_buf + offset;
-    uint32_t pos = 0;
-    for (size_t i = 0; i < b->count; i++) {
-        if (!b->items[i].changed)
-            continue;
-        rsi_set64(p + pos, b->items[i].change.id);
-        rsi_set64(p + pos + 8, b->items[i].change.addr);
-        pos += 16;
-    }
-    uint64_t next = s->index.seq + s->txn.staged + 1;
-    e = rsi_append(s, (record){COMMIT, n, b->id, next}, p, false, NULL);
-    if (!e) {
-        /* Transfer pins to the encoded group until publication or failed sync.
-         * Skipped relocation copies remain owned by the batch. */
-        for (size_t i = 0; i < b->count; i++)
-            if (b->items[i].changed)
-                b->items[i].change.addr = 0;
-        s->txn.staged_ids[s->txn.staged] = b->id;
-        s->txn.ends[++s->txn.staged] = offset + n;
-        *seq = next;
-    }
-    return e;
-}
-
-void rsi_batch_publish(rs_store *s) {
-    for (unsigned i = 0; i < s->txn.staged; i++) {
-        uint32_t start = s->txn.ends[i];
-        rsi_mapping_apply(s, s->txn.commit_buf + start, s->txn.ends[i + 1] - start,
-                          s->txn.prior_segments + start / 16);
-        rsi_remember(s, s->txn.staged_ids[i], s->index.seq);
-    }
-    rsi_batch_unstage(s);
-}
-void rsi_batch_unstage(rs_store *s) {
-    for (uint32_t pos = 0; pos < s->txn.ends[s->txn.staged]; pos += 16)
-        unpin(s, rsi_u64(s->txn.commit_buf + pos + 8));
-    s->txn.staged = 0;
+    commit_input in = {.id = b->id,
+                       .items = b->items,
+                       .count = b->count,
+                       .conditions = b->conditions,
+                       .checks = b->checks,
+                       .relocation = b->relocation};
+    return rsi_commit_stage(s, &in, seq);
 }
 uint64_t rs_batch_id(const rs_batch *b) {
     return b ? b->id : 0;
@@ -473,32 +363,17 @@ rs_result rs_batch_status(rs_store *s, uint64_t id, rs_batch_info *out) {
     pthread_mutex_lock(&s->control);
     rs_result e = s->failed ? RS_IO : id > s->ids.bid ? RS_NOT_FOUND : RS_OK;
     bool open = false;
-    for (size_t i = 0; i < s->txn.batches; i++)
-        if (s->txn.open[i]->id == id) {
+    for (size_t i = 0; i < s->batches.count; i++)
+        if (s->batches.open[i]->id == id) {
             open = true;
             break;
         }
     pthread_mutex_unlock(&s->control);
-    for (unsigned i = 0; i < s->txn.staged; i++)
-        if (s->txn.staged_ids[i] == id)
-            open = true;
     if (!e) {
-        *out = (rs_batch_info){.state = open ? RS_BATCH_OPEN : RS_BATCH_EXPIRED};
-        if (!open) {
-            size_t pos = s->txn.cursor;
-            for (size_t i = 0; i < RIDSTORE_STATUS_RETENTION; i++) {
-                if (!pos)
-                    pos = RIDSTORE_STATUS_RETENTION;
-                entry record = s->txn.history[--pos];
-                if (!record.id)
-                    break;
-                if (record.id == id) {
-                    out->state = record.addr ? RS_BATCH_COMMITTED : RS_BATCH_ABORTED;
-                    out->commit_seq = record.addr;
-                    break;
-                }
-            }
-        }
+        if (open || rsi_commit_pending(s, id))
+            *out = (rs_batch_info){.state = RS_BATCH_OPEN};
+        else
+            *out = rsi_history_lookup(s, id);
     }
     pthread_rwlock_unlock(&s->lock);
     return e;

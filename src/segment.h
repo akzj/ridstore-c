@@ -9,6 +9,9 @@ typedef struct {
     struct segment_slot *slot;
 } record_pin;
 
+/* Unpublished Put references, distinct from descriptor pins. Writer only. */
+void rsi_pending_acquire(rs_store *s, uint64_t addr);
+void rsi_pending_release(rs_store *s, uint64_t addr);
 void rsi_segment_name(char path[32], uint32_t id);
 void rsi_segment_header(rs_store *s, uint32_t id, uint8_t *h);
 rs_result rsi_segment_create(rs_store *s, uint32_t id, int *out);

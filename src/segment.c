@@ -3,6 +3,7 @@
 #include "io.h"
 #include "codec.h"
 #include <errno.h>
+#include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -90,6 +91,19 @@ rs_result rsi_segments_reserve(rs_store *s, uint32_t count) {
     return RS_OK;
 }
 
+void rsi_pending_acquire(rs_store *s, uint64_t addr) {
+    segment_entry *seg = &s->segments.entries[s->segments.count - 1];
+    assert(seg->id == (addr >> 32));
+    (void)addr;
+    seg->pending++;
+}
+void rsi_pending_release(rs_store *s, uint64_t a) {
+    if (!a)
+        return;
+    segment_entry *seg = rsi_segment_find(&s->segments, a >> 32);
+    assert(seg && seg->pending);
+    seg->pending--;
+}
 void rsi_segment_append(segment_directory *d, uint32_t id, uint32_t end) {
     segment_entry *entry = &d->entries[d->count++];
     entry->id = id;

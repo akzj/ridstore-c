@@ -2,7 +2,6 @@
 #include "backend.h"
 #include "mapping.h"
 #include "runtime.h"
-#include "batch.h"
 #include "manifest.h"
 #include "log.h"
 #include "io.h"

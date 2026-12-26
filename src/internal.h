@@ -97,6 +97,23 @@ typedef struct {
 
 enum { COMMIT_GROUP_LIMIT = 128 };
 
+/* Checkout takes the state write lock or the read lock plus control.
+ * Status reads the registry under both locks. */
+typedef struct {
+    rs_batch *pool;
+    rs_batch *open[RIDSTORE_MAX_BATCHES];
+    size_t count;
+} batch_registry;
+
+/* Only commit.c interprets the encoded runs. The Writer owns the sync barrier. */
+typedef struct {
+    uint8_t *commit_buf;
+    uint32_t *prior_segments;
+    uint64_t staged_ids[COMMIT_GROUP_LIMIT];
+    uint32_t ends[COMMIT_GROUP_LIMIT + 1];
+    unsigned staged;
+} commit_state;
+
 struct rs_store {
     int dir;
     store_format format;
@@ -114,22 +131,9 @@ struct rs_store {
     struct {
         uint64_t rid, bid, rid_high, bid_high;
     } ids;
-    struct {
-        /* Checkout of
-         * pooled handles and reserved BIDs takes lock exclusive or shared
-         * plus control. Status reads the open count under both locks. */
-        rs_batch *pool;
-        rs_batch *open[RIDSTORE_MAX_BATCHES];
-        uint64_t staged_ids[COMMIT_GROUP_LIMIT];
-        entry *history; /* Batch ID and CommitSeq (zero on abort). */
-        size_t cursor;
-        size_t batches;
-        uint8_t *commit_buf;
-        uint32_t *prior_segments; /* Parallel to encoded mutations, never persisted. */
-        /* Each sorted Commit occupies [ends[i], ends[i+1]) in commit_buf. */
-        uint32_t ends[COMMIT_GROUP_LIMIT + 1];
-        unsigned staged;
-    } txn;
+    batch_registry batches;
+    commit_state commits;
+    struct batch_history *history;
     struct {
         atomic_size_t bytes;
 #ifdef RSI_MEASURE_HEAP

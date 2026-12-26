@@ -1,7 +1,7 @@
 #include "internal.h"
 #include "runtime.h"
 #include "channel.h"
-#include "history.h"
+#include "commit.h"
 #include "batch.h"
 #include "budget.h"
 #include "log.h"
@@ -10,7 +10,7 @@
 
 typedef struct {
     reply *pending[COMMIT_GROUP_LIMIT];
-} commit_group;
+} group_replies;
 
 /* No checkpoint may freeze a cut between writing Commit and publishing its
  * mapping. During a snapshot build retain the original locked sync path. */
@@ -35,35 +35,32 @@ static rs_result flush_group(rs_store *s) {
     return rsi_log_complete(s, e);
 }
 
-static void sync_group(rs_store *s, commit_group *g) {
-    if (!s->txn.staged)
+static void sync_group(rs_store *s, group_replies *g) {
+    if (!rsi_commit_count(s))
         return;
     rs_test_point("before-commit-sync");
     uint64_t start = rsi_now_ns();
     if (flush_group(s)) {
-        for (unsigned i = 0; i < s->txn.staged; i++) {
+        for (unsigned i = 0; i < rsi_commit_count(s); i++) {
             assert(g->pending[i]);
             g->pending[i]->rc = RS_UNKNOWN;
         }
-        rsi_batch_unstage(s);
+        rsi_commit_release(s);
     } else {
         uint64_t elapsed = rsi_elapsed_ns(start);
         s->writer.sync_ns += elapsed;
         if (elapsed > s->writer.sync_max_ns)
             s->writer.sync_max_ns = elapsed;
-        s->writer.synced_batches += s->txn.staged;
+        s->writer.synced_batches += rsi_commit_count(s);
         rs_test_point("after-commit-sync");
-        rsi_batch_publish(s);
+        rsi_commit_publish(s);
         s->writer.sync_groups++;
     }
 }
 
-static rs_result stage(rs_store *s, commit_group *g, rs_batch *b, reply *ack) {
+static rs_result stage(rs_store *s, group_replies *g, rs_batch *b, reply *ack) {
     size_t n = rsi_batch_size(b);
-    size_t staged = s->txn.ends[s->txn.staged] / 16;
-    /* Bound the entire group by the existing Commit scratch buffer. */
-    if (n + staged > s->format.max_changes ||
-        n + staged > s->format.delta_limit - s->index.active.used)
+    if (!rsi_commit_fits(s, n))
         sync_group(s, g);
     if (n > s->format.delta_limit - s->index.active.used) {
         rsi_wait_for_snapshot_locked(s);
@@ -77,11 +74,11 @@ static rs_result stage(rs_store *s, commit_group *g, rs_batch *b, reply *ack) {
     }
     rs_result e = rsi_batch_stage(b, &ack->value);
     if (!e)
-        g->pending[s->txn.staged - 1] = ack;
+        g->pending[rsi_commit_count(s) - 1] = ack;
     return e;
 }
 
-static rs_result execute(rs_store *s, commit_group *g, space_sample *sample, const request *j,
+static rs_result execute(rs_store *s, group_replies *g, space_sample *sample, const request *j,
                          const void *data) {
     rs_batch *b = j->batch;
     switch (j->op) {
@@ -100,9 +97,7 @@ static rs_result execute(rs_store *s, commit_group *g, space_sample *sample, con
         assert(j->ack);
         if (!e)
             e = stage(s, g, b, j->ack);
-        if (e && e != RS_UNKNOWN)
-            rsi_remember(s, rs_batch_id(b), 0);
-        rsi_batch_finish(b);
+        rsi_batch_finish(b, e);
         return e;
     }
     if (e)
@@ -128,8 +123,8 @@ static rs_result execute(rs_store *s, commit_group *g, space_sample *sample, con
 
 static void process(rs_store *s, const channel_view *view) {
     /* Replies live only for this drain. No staged group may cross drains. */
-    assert(!s->txn.staged);
-    commit_group group = {0};
+    assert(!rsi_commit_count(s));
+    group_replies group = {0};
     space_sample sample = {0};
     for (unsigned i = 0; i < view->count; i++) {
         const channel_block *block = view->blocks[i];
@@ -142,7 +137,7 @@ static void process(rs_store *s, const channel_view *view) {
                 j->ack->rc = e;
             else if (e)
                 rsi_batch_fail(j->batch, e);
-            if (s->txn.staged == COMMIT_GROUP_LIMIT)
+            if (rsi_commit_count(s) == COMMIT_GROUP_LIMIT)
                 sync_group(s, &group);
         }
     }

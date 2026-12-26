@@ -2,6 +2,8 @@
 #include "runtime.h"
 #include "backend.h"
 #include "batch.h"
+#include "commit.h"
+#include "history.h"
 #include "channel.h"
 #include "budget.h"
 #include "log.h"
@@ -46,9 +48,8 @@ static void release(rs_store *s) {
     pthread_rwlock_destroy(&s->lock);
     rsi_batch_dispose(s);
     rsi_free(s->cache);
-    rsi_free(s->txn.history);
-    rsi_free(s->txn.commit_buf);
-    rsi_free(s->txn.prior_segments);
+    rsi_history_destroy(s);
+    rsi_commit_destroy(s);
     rsi_free(s->log.buffer);
     rsi_free(s->index.frozen.items);
     rsi_free(s->index.active.items);
@@ -125,11 +126,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     }
     if (!verify)
         e = rsi_channel_init(s);
-    if (!verify && !e) {
-        s->txn.history = rsi_alloc(s, RIDSTORE_STATUS_RETENTION, sizeof(entry));
-        if (!s->txn.history)
-            e = RS_NOMEM;
-    }
+    if (!verify && !e)
+        e = rsi_history_init(s);
     if (!e && create && mkdir(path, 0700))
         e = errno == EEXIST ? RS_BUSY : RS_IO;
     if (!e) {
@@ -172,10 +170,7 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         if (options.buffer_bytes > s->log.buffer_size)
             s->log.buffer_size = options.buffer_bytes;
         s->log.buffer = rsi_alloc(s, 1, s->log.buffer_size);
-        s->txn.commit_buf = rsi_alloc(s, 16, s->format.max_changes);
-        s->txn.prior_segments = rsi_alloc(s, s->format.max_changes, sizeof(uint32_t));
-        if (!s->log.buffer || !s->txn.commit_buf || !s->txn.prior_segments)
-            e = RS_NOMEM;
+        e = s->log.buffer ? rsi_commit_init(s) : RS_NOMEM;
         if (!e && s->index.active.used > s->format.delta_limit) {
             pthread_rwlock_wrlock(&s->lock);
             e = rsi_checkpoint_locked(s, 0);
@@ -213,7 +208,7 @@ rs_result rs_close(rs_store *s) {
     if (!s)
         return RS_INVALID;
     pthread_mutex_lock(&s->maintenance.serial);
-    if (s->txn.batches) {
+    if (rsi_batch_count(s)) {
         pthread_mutex_unlock(&s->maintenance.serial);
         return RS_BUSY;
     }

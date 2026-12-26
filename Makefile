@@ -17,7 +17,7 @@ override CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURC
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 SRC = src/codec.c src/segment.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
-      $(BACKEND_COMMON) src/$(MAPPING).c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
+      $(BACKEND_COMMON) src/$(MAPPING).c src/mapping.c src/checkpoint.c src/history.c src/commit.c src/batch.c src/channel.c src/writer.c \
       src/maintenance.c src/read.c src/store.c
 OBJ = $(SRC:src/%.c=$(OUT)/%.o)
 HEADERS = include/ridstore.h $(wildcard src/*.h)
