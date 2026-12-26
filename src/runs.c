@@ -51,26 +51,30 @@ void rsi_backend_retire(rs_store *s, backend_state *old) {
     s->base.set->borrowed = false;
     if (!old->set)
         return;
-    if (s->base.set->n == 1) {
-        for (unsigned i = 0; i < old->set->n; i++) {
-            remove_generation(s->dir, old->set->files[i].gen);
-            rs_test_point("merge-unlink");
-        }
-    } else {
-        /* Ownership of every unchanged run moved to the installed root. */
-        old->set->n = 0;
+    /* The retained suffix has moved to the new root. Free only replaced files. */
+    old->set->n -= s->base.set->n - 1;
+    for (unsigned i = 0; i < old->set->n; i++) {
+        remove_generation(s->dir, old->set->files[i].gen);
+        rs_test_point("merge-unlink");
     }
     rsi_backend_close(old);
 }
 rs_result rsi_backend_cleanup(rs_store *s) {
     uint64_t gen = s->base.generation;
-    uint64_t first = gen ? gen - (s->base.set->n - 1) : 0;
-    /* One failed build or the previous complete chain can survive a crash. */
-    for (unsigned i = 0; i <= MAX_RUNS; i++) {
-        if ((!i && gen == UINT64_MAX) || (i && first <= i))
+    /* An interrupted full merge can leave a distant retained base.
+     * Protect the exact verified chain, including nonadjacent parents. */
+    for (unsigned i = 0; i <= MAX_DISTANCE + MAX_RUNS; i++) {
+        if ((!i && gen == UINT64_MAX) || (i && gen <= i))
+            continue;
+        uint64_t candidate = i ? gen - i : gen + 1;
+        bool keep = false;
+        for (unsigned k = 0; s->base.set && k < s->base.set->n; k++)
+            if (s->base.set->files[k].gen == candidate)
+                keep = true;
+        if (keep)
             continue;
         char path[32];
-        rsi_backend_name(path, i ? first - i : gen + 1);
+        rsi_backend_name(path, candidate);
         if (unlinkat(s->dir, path, 0) && errno != ENOENT)
             return RS_IO;
     }
@@ -116,7 +120,7 @@ static uint32_t index_crc(const run *r) {
     return rsi_u32(pair);
 }
 static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, bool head,
-                          bool *more, uint32_t *parent) {
+                          uint32_t *distance, uint32_t *parent) {
     char path[32];
     rsi_backend_name(path, gen);
     r->fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -135,15 +139,16 @@ static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, 
     r->pages = rsi_u32(h + 40);
     r->header_crc = rsi_u32(h + 60);
     *parent = rsi_u32(h + 52);
-    *more = rsi_u32(h + 48) != 0;
+    *distance = rsi_u32(h + 48);
     bool known = !memcmp(h, RSI_FORMAT_TAG "01", 8);
 #ifdef RSI_RADIX
     known = known || !memcmp(h, RSI_FORMAT_TAG "02", 8);
 #endif
     if (!known || memcmp(h + 8, s->format.uuid, 16) || rsi_u64(h + 24) != gen ||
         r->header_crc != rsi_crc(h, 60) ||
-        (head ? r->covered != s->base.covered : expected != r->header_crc) || rsi_u32(h + 48) > 1 ||
-        (*more && gen == 1) || (!*more && *parent) || st.st_size != PREFIX + (off_t)r->pages * PAGE)
+        (head ? r->covered != s->base.covered : expected != r->header_crc) ||
+        *distance > MAX_DISTANCE || (*distance >= gen) || (!*distance && *parent) ||
+        st.st_size != PREFIX + (off_t)r->pages * PAGE)
         return RS_CORRUPT;
     if (r->pages) {
         r->index = rsi_alloc(s, r->pages, sizeof(fence));
@@ -151,7 +156,7 @@ static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, 
             return RS_NOMEM;
     }
 #ifdef RSI_LSM
-    if (*more)
+    if (*distance)
         rsi_filter_init(s, r, r->pages);
 #endif
     uint64_t last = 0;
@@ -183,17 +188,21 @@ rs_result rsi_backend_open(rs_store *s) {
     if (e)
         return e;
     run_set *set = b->set;
-    bool more = true;
+    uint32_t distance = 1;
+    uint64_t gen = b->generation;
     uint32_t parent = 0;
-    while (more) {
+    while (distance) {
         unsigned i = set->n;
         if (i >= MAX_RUNS)
             return RS_CORRUPT;
         run *r = &set->files[set->n++];
-        e = load_run(s, r, b->generation - i, parent, !i, &more, &parent);
+        e = load_run(s, r, gen, parent, !i, &distance, &parent);
         if (e)
             return e;
         if ((i && r->covered > set->files[i - 1].covered) || r->pages > UINT32_MAX - b->pages)
+            return RS_CORRUPT;
+        gen -= distance;
+        if (b->generation - gen > MAX_DISTANCE + MAX_RUNS - 1)
             return RS_CORRUPT;
         b->pages += r->pages;
         b->extra_leaves += r->extra_leaves;
@@ -218,7 +227,25 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
     r->gen = out->generation;
     r->covered = out->covered;
     run_writer w = {.owner = in->owner, .dest = r, .buf = in->output};
-    rs_result e = rsi_run_build(in, delta, &w, merge);
+    /* Leave a large cold base in place. The temporary input enumerates
+     * only newer runs, but Radix can still fetch untouched base siblings. */
+    backend_input input = *in;
+    backend_state view = *in->base;
+    run_set recent;
+    const run *keep = NULL;
+    if (merge && old) {
+        const run *base = &old->files[old->n - 1];
+        if (base->pages >= 8 && (view.pages - base->pages) * 2ull < base->pages &&
+            out->generation - base->gen <= MAX_DISTANCE) {
+            keep = base;
+            recent = *old;
+            recent.partial = true;
+            recent.n--;
+            view.set = &recent;
+            input.base = &view;
+        }
+    }
+    rs_result e = rsi_run_build(&input, delta, &w, merge);
     if (!e)
         e = flush_run(&w);
     if (e)
@@ -234,13 +261,17 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
     rsi_set32(h + 40, r->pages);
     rsi_set32(h + 44, index_crc(r));
     out->pages = r->pages;
-    if (!merge) {
-        if (out->pages > UINT32_MAX - in->base->pages)
-            return RS_LIMIT;
-        out->pages += in->base->pages;
-        out->extra_leaves += in->base->extra_leaves;
-        rsi_set32(h + 48, 1);
-        rsi_set32(h + 52, old->files[0].header_crc);
+    unsigned retained = keep ? 1 : merge ? 0 : old->n;
+    const run *suffix = keep ? keep : retained ? old->files : NULL;
+    if (retained) {
+        for (unsigned i = 0; i < retained; i++) {
+            if (suffix[i].pages > UINT32_MAX - out->pages)
+                return RS_LIMIT;
+            out->pages += suffix[i].pages;
+            out->extra_leaves += suffix[i].extra_leaves;
+        }
+        rsi_set32(h + 48, (uint32_t)(out->generation - suffix->gen));
+        rsi_set32(h + 52, suffix->header_crc);
     }
     r->header_crc = rsi_crc(h, 60);
     rsi_set32(h + 60, r->header_crc);
@@ -251,10 +282,10 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
         e = rsi_flush(in->dir);
     if (e)
         return e;
-    if (!merge) {
+    if (retained) {
         /* Candidate borrows old descriptors until install. */
-        memcpy(set->files + 1, old->files, old->n * sizeof(run));
-        set->n += old->n;
+        memcpy(set->files + 1, suffix, retained * sizeof(run));
+        set->n += retained;
         set->borrowed = true;
     }
     return RS_OK;

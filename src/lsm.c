@@ -203,7 +203,7 @@ static rs_result merge_all(const run_set *set, const entry *delta, size_t n, vis
                 limit = next;
         }
         do {
-            if (winner.addr) {
+            if (winner.addr || (set && set->partial)) {
                 rs_result e = visit(ctx, winner.id, winner.addr);
                 if (e)
                     return e;

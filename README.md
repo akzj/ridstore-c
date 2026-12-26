@@ -1,5 +1,7 @@
 # ridstore-c
 
+v0.9.8 增加[保留基表的增量归并](docs/backends.md)。含非相邻父代的新库不能用旧版打开。
+
 v0.9.7 增加[可选 Mapping 缓存和 Radix 稀疏叶](docs/backends.md)。新稀疏文件不兼容旧版。
 
 v0.9.6 引入[分级磁盘空间预留](docs/space.md)，扩展配置与统计。

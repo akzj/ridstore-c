@@ -5,9 +5,9 @@
 #include "io.h"
 #include "budget.h"
 
-/* Immutable chain, newest first. A generation names its immediate ancestor.
+/* Immutable chain, newest first. A generation stores its parent distance.
  * A complete merge starts a new chain. All handles belong to one root. */
-enum { MAX_RUNS = 8 };
+enum { MAX_RUNS = 8, MAX_DISTANCE = 64 };
 typedef struct {
     uint64_t key;
     uint32_t crc;
@@ -25,7 +25,7 @@ typedef struct {
 } run;
 typedef struct run_set {
     unsigned n;
-    bool borrowed;
+    bool borrowed, partial;
     run files[MAX_RUNS];
 } run_set;
 typedef struct cache_page {

@@ -1,0 +1,80 @@
+#include "ridstore.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <stdio.h>
+
+#define OK(x) assert((x) == RS_OK)
+static const char *stop;
+void rs_test_point(const char *p) {
+    if (stop && !strcmp(stop, p))
+        _exit(73);
+}
+bool rs_test_fail(const char *p) {
+    (void)p;
+    return false;
+}
+static void exercise(const char *path, const char *point) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    o.mapping_cache_bytes = 65536;
+    rs_store *s;
+    rs_batch *b;
+    uint64_t first;
+    OK(rs_create_ex(path, &o, &s));
+    OK(rs_begin(s, &b));
+    OK(rs_allocate_range(b, 4080, &first));
+    for (unsigned i = 1; i <= 4080; i++)
+        OK(rs_put(b, i, "a", 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_checkpoint(s));
+    OK(rs_begin(s, &b));
+    for (unsigned i = 1; i <= 510; i++)
+        OK(rs_delete(b, i));
+    OK(rs_commit(b, NULL));
+    for (unsigned i = 2; i <= 8; i++)
+        OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        OK(rs_open_ex(path, &o, &s));
+        OK(rs_begin(s, &b));
+        OK(rs_put(b, 1021, "b", 1));
+        OK(rs_commit(b, NULL));
+        stop = point;
+        rs_checkpoint(s);
+        _exit(1);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 73);
+    char name[128];
+    snprintf(name, sizeof name, "%s/map-0000000000000001", path);
+    for (unsigned round = 0; round < 3; round++) {
+        OK(rs_verify(path));
+        OK(rs_open_ex(path, &o, &s));
+        assert((access(name, F_OK) == 0) == (round < 2));
+        for (unsigned i = 1; i <= 4080; i++) {
+            char v;
+            size_t n = 1;
+            rs_result e = rs_get(s, i, &v, &n, NULL);
+            if (i <= 510)
+                assert(e == RS_NOT_FOUND);
+            else
+                assert(!e && n == 1 && v == (i == 1021 ? 'b' : 'a'));
+        }
+        if (round < 2)
+            for (unsigned i = 0; i < (round ? 72 : 1); i++)
+                OK(rs_checkpoint(s));
+        OK(rs_close(s));
+    }
+}
+int main(int argc, char **argv) {
+    assert(argc == 2 && !chdir(argv[1]));
+    exercise("before", "before-install");
+    exercise("after", "after-rename");
+    exercise("unlink", "merge-unlink");
+    puts("PASS retained base, crash recovery and eventual full merge");
+}

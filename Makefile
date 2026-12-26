@@ -241,3 +241,12 @@ COMPARE_RECORDS ?= 1000000
 compare-backends:
 	@for m in snapshot radix lsm; do $(MAKE) MAPPING=$$m backend-binaries || exit 1; done
 	python3 tools/backends.py $(COMPARE_RECORDS)
+
+ifneq ($(MAPPING),snapshot)
+.PHONY: partial
+check: partial
+$(OUT)/partial: tests/partial.c $(SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
+partial: $(OUT)/partial
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/partial",d.name],check=True)'
+endif

@@ -51,7 +51,7 @@ static uint32_t locate(const run *r, uint64_t key) {
     return lower(r, key);
 }
 static rs_result leaf(const run_set *set, uint64_t key, uint8_t *p, bool point) {
-    for (unsigned i = 0; set && i < set->n; i++) {
+    for (unsigned i = 0; set && i < set->n + set->partial; i++) {
         const run *r = &set->files[i];
         uint32_t j = locate(r, key);
         if (j && (j == r->pages || r->index[j].key != key))
@@ -183,7 +183,7 @@ static rs_result walk(const run_set *set, const entry *delta, size_t n, run_writ
             if (visit && (e = visit(ctx, key * FANOUT + i + 1, a)))
                 return e;
         }
-        if (w && any && (e = append_leaf(w, &a, p)))
+        if (w && (any || (set && set->partial)) && (e = append_leaf(w, &a, p)))
             return e;
     }
 }
