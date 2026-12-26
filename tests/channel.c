@@ -117,6 +117,8 @@ static uint64_t mixed(rs_store *s) {
         assert(jobs[i].seq == before.commit_seq + i + 1);
     }
     rs_stats after = stats(s);
+    assert(after.synced_batches - before.synced_batches == 10 &&
+           after.group_sync_ns >= after.group_sync_max_ns);
     assert(checks == 2); /* Separate guard drain, then all 90 business Puts. */
     assert(after.sync_groups == before.sync_groups + 1 &&
            after.buffer_writes == before.buffer_writes + 1);

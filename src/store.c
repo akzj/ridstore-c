@@ -140,8 +140,21 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
             e = errno == EWOULDBLOCK ? RS_BUSY : RS_IO;
     }
 
-    if (!e)
+    if (!e && !verify && !create) {
+        struct stat marker;
+        if (!fstatat(s->dir, "BACKUP", &marker, AT_SYMLINK_NOFOLLOW))
+            e = RS_INCOMPATIBLE;
+        else if (errno != ENOENT)
+            e = RS_IO;
+    }
+    if (!e) {
+        uint64_t start_ns = rsi_now_ns();
         e = rsi_recovery_open(s, create);
+        if (!e && !create) {
+            s->recovery_ns = rsi_elapsed_ns(start_ns);
+            s->replayed_commits = s->index.seq - s->base.covered;
+        }
+    }
     if (!e && create) {
         int parent = openat(s->dir, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (parent < 0)
@@ -227,6 +240,12 @@ rs_result rs_open_ex(const char *p, const rs_options *o, rs_store **out) {
     return start(p, out, false, false, o);
 }
 
+rs_result rsi_audit_open(const char *path, rs_store **out) {
+    return start(path, out, false, true, NULL);
+}
+void rsi_audit_close(rs_store *s) {
+    release(s);
+}
 rs_result rs_verify(const char *path) {
     rs_store *s;
     rs_result e = start(path, &s, false, true, NULL);

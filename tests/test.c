@@ -1226,6 +1226,9 @@ static void history(void) {
     OK(rs_abort(b));
     OK(rs_close(s));
     OK(rs_open("history", &s));
+    rs_stats stats;
+    OK(rs_status(s, &stats));
+    assert(stats.replayed_commits == 1);
     OK(rs_batch_status(s, x, &info));
     assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == seq);
     OK(rs_batch_status(s, y, &info));

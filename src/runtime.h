@@ -3,6 +3,9 @@
 #include "ridstore.h"
 #include <stdbool.h>
 
+/* An offline verified handle holds the directory lock and has no workers. */
+rs_result rsi_audit_open(const char *path, rs_store **out);
+void rsi_audit_close(rs_store *s);
 void *rsi_writer_main(void *arg);
 void *rsi_maintenance_main(void *arg);
 rs_result rsi_relocation_put(rs_batch *b, uint64_t id, uint64_t old, const void *data, size_t n);

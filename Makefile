@@ -250,3 +250,11 @@ $(OUT)/partial: tests/partial.c $(SRC) $(HEADERS) | $(OUT)
 partial: $(OUT)/partial
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/partial",d.name],check=True)'
 endif
+
+all: $(OUT)/ridstore-tool
+$(OUT)/ridstore-tool: tools/ridstore.c $(OUT)/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+.PHONY: backup-test
+check: backup-test
+backup-test: $(OUT)/ridstore-tool $(OUT)/backend-test
+	python3 tests/backup.py $(OUT)

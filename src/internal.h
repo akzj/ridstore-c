@@ -60,7 +60,7 @@ typedef struct {
     pthread_t thread;
     pthread_cond_t ready, space;
     size_t queued, queued_bytes;
-    uint64_t waits, sync_groups;
+    uint64_t waits, sync_groups, synced_batches, sync_ns, sync_max_ns;
     bool stop, syncing;
 } writer_state;
 typedef struct {
@@ -68,7 +68,7 @@ typedef struct {
     pthread_mutex_t serial;
     pthread_cond_t tick, thaw;
     bool stop, building;
-    uint64_t checkpoints, reclaimed;
+    uint64_t checkpoints, reclaimed, build_ns, install_ns;
     uint64_t credit, last_ns; /* background worker only */
     _Atomic uint64_t scans, scan_bytes, copy_bytes, yields;
     rs_result error;
@@ -145,6 +145,7 @@ struct rs_store {
     pthread_mutex_t control;
     writer_state writer;
     maintenance_state maintenance;
+    uint64_t recovery_ns, replayed_commits;
     bool failed, verify;
 };
 #endif

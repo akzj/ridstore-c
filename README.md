@@ -1,5 +1,9 @@
 # ridstore-c
 
+RIDStore 是 C17 嵌入式变长记录存储引擎，提供稳定的 64 位 RID、原子批次、组提交、后台检查点和段回收。默认使用 Snapshot，也可在构建时选择 Radix 或整数 LSM。同一数据库须使用匹配的后端重开。
+
+v0.9.9 提供[离线备份、恢复、诊断工具与运行统计](docs/offline.md)。配置和统计结构已扩展，升级时请重新编译应用。
+
 v0.9.8 增加[保留基表的增量归并](docs/backends.md)。含非相邻父代的新库不能用旧版打开。
 
 v0.9.7 增加[可选 Mapping 缓存和 Radix 稀疏叶](docs/backends.md)。新稀疏文件不兼容旧版。
@@ -15,8 +19,6 @@ v0.9.3 增加[离散批次索引和段级未提交引用计数](docs/transaction
 v0.9.2 增加[批次状态与不确定提交查询](docs/transactions.md)。
 
 v0.9.1 支持[独立读条件](docs/transactions.md)，可只校验父页并修改叶页。
-
-用纯 C 重新设计一个嵌入式记录存储引擎。v0.9.0 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。支持[编译期选择 Snapshot、Radix 或整数 LSM](docs/backends.md)。默认 Snapshot 兼容原有库。新建库时选定后端，重开时必须使用同一后端。
 
 v0.6.4 [批量校验退役时的克隆快照页](docs/retirement-reads.md)，复用现有的 64 KiB 缓冲区。
 

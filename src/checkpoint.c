@@ -106,8 +106,10 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     pthread_rwlock_unlock(&s->lock);
     rs_test_point("frozen");
 
+    uint64_t started = rsi_now_ns();
     rsi_sorted_delta(input.frozen, delta);
     e = rsi_backend_build(&input, delta, &next);
+    uint64_t build_ns = rsi_elapsed_ns(started);
     rsi_free(input.output);
     rsi_free(delta);
     pthread_rwlock_wrlock(&s->lock);
@@ -123,6 +125,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     if (!e && retire && !can_retire(s, retire))
         e = RS_BUSY;
     backend_state old = s->base;
+    started = rsi_now_ns();
     if (!e)
         e = rsi_install(s, retire, &next);
     if (e) {
@@ -134,6 +137,8 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     }
 
     /* The durable root is now authoritative. Publishing it cannot fail. */
+    s->maintenance.install_ns += rsi_elapsed_ns(started);
+    s->maintenance.build_ns += build_ns;
     s->base = next;
     rsi_backend_retire(s, &old);
     rsi_free(s->index.frozen.items);

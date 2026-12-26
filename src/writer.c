@@ -39,6 +39,7 @@ static void sync_group(rs_store *s, commit_group *g) {
     if (!s->txn.staged)
         return;
     rs_test_point("before-commit-sync");
+    uint64_t start = rsi_now_ns();
     if (flush_group(s)) {
         for (unsigned i = 0; i < s->txn.staged; i++) {
             assert(g->pending[i]);
@@ -46,6 +47,11 @@ static void sync_group(rs_store *s, commit_group *g) {
         }
         rsi_batch_unstage(s);
     } else {
+        uint64_t elapsed = rsi_elapsed_ns(start);
+        s->writer.sync_ns += elapsed;
+        if (elapsed > s->writer.sync_max_ns)
+            s->writer.sync_max_ns = elapsed;
+        s->writer.synced_batches += s->txn.staged;
         rs_test_point("after-commit-sync");
         rsi_batch_publish(s);
         s->writer.sync_groups++;

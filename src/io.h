@@ -2,9 +2,20 @@
 #define RIDSTORE_PRIVATE_IO_H
 #include "ridstore.h"
 #include <stdbool.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <time.h>
 
+static inline uint64_t rsi_now_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+        return 0;
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static inline uint64_t rsi_elapsed_ns(uint64_t start) {
+    uint64_t now = rsi_now_ns();
+    return start && now > start ? now - start : 0;
+}
 rs_result rsi_transfer(int fd, void *buf, size_t n, off_t offset, bool write_mode);
 rs_result rsi_flush(int fd);
 struct timespec rsi_after_ms(uint32_t ms);

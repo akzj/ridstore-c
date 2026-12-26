@@ -1,0 +1,227 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
+#include "internal.h"
+#include "runtime.h"
+#include "backend.h"
+#include "segment.h"
+#include "codec.h"
+#include "io.h"
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+#include "runs.h"
+#endif
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+
+/* A backup contains only files reachable from the locked, audited root.
+ * The marker binds the exact ordered byte stream, including active log length. */
+typedef struct {
+    uint64_t bytes, files;
+    uint32_t crc;
+} image;
+static rs_result one(int src, int dest, const char *name, image *info) {
+    if (!info) {
+        unlinkat(dest, name, 0);
+        return RS_OK;
+    }
+    int in = openat(src, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0)
+        return RS_IO;
+    struct stat st;
+    rs_result e = fstat(in, &st) || !S_ISREG(st.st_mode) ? RS_IO : RS_OK;
+    int out = -1;
+    if (!e && dest >= 0) {
+        out = openat(dest, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (out < 0)
+            e = RS_IO;
+    }
+    uint8_t buf[65536], pair[16];
+    for (off_t off = 0; !e && off < st.st_size;) {
+        size_t n = st.st_size - off > (off_t)sizeof buf ? sizeof buf : (size_t)(st.st_size - off);
+        e = rsi_transfer(in, buf, n, off, false);
+        if (!e && out >= 0)
+            e = rsi_transfer(out, buf, n, off, true);
+        if (e)
+            break;
+        rsi_set32(pair, info->crc);
+        rsi_set32(pair + 4, rsi_crc(buf, n));
+        rsi_set64(pair + 8, (uint64_t)(st.st_size - off));
+        info->crc = rsi_crc(pair, sizeof pair);
+        info->bytes += n;
+        off += n;
+    }
+    if (out >= 0) {
+        if (!e)
+            e = rsi_flush(out);
+        if (close(out) && !e)
+            e = RS_IO;
+    }
+    close(in);
+    info->files++;
+    return e;
+}
+static rs_result files(rs_store *s, int dest, image *info) {
+    rs_result e = one(s->dir, dest, "CURRENT", info);
+    char name[32];
+    for (uint32_t i = 0; !e && i < s->segments.count; i++) {
+        rsi_segment_name(name, s->segments.entries[i].id);
+        e = one(s->dir, dest, name, info);
+    }
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+    for (unsigned i = 0; !e && s->base.set && i < s->base.set->n; i++) {
+        rsi_backend_name(name, s->base.set->files[i].gen);
+        e = one(s->dir, dest, name, info);
+    }
+#else
+    if (!e && s->base.generation) {
+        rsi_backend_name(name, s->base.generation);
+        e = one(s->dir, dest, name, info);
+    }
+#endif
+    return e;
+}
+static rs_result marker(int dir, const image *info, bool write_mode) {
+    uint8_t want[32] = "RIDBAK01", got[32];
+    rsi_set64(want + 8, info->files);
+    rsi_set64(want + 16, info->bytes);
+    rsi_set32(want + 24, info->crc);
+    rsi_set32(want + 28, rsi_crc(want, 28));
+    int fd = openat(dir, "BACKUP",
+                    O_NOFOLLOW | O_CLOEXEC | (write_mode ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY),
+                    0600);
+    if (fd < 0)
+        return RS_IO;
+    rs_result e = rsi_transfer(fd, write_mode ? want : got, sizeof want, 0, write_mode);
+    struct stat st;
+    if (!e && write_mode)
+        e = rsi_flush(fd);
+    if (!e && !write_mode &&
+        (fstat(fd, &st) || st.st_size != sizeof want || memcmp(want, got, sizeof want)))
+        e = RS_CORRUPT;
+    if (close(fd) && !e)
+        e = RS_IO;
+    return e;
+}
+static int publish(const char *tmp, const char *dst) {
+#ifdef __APPLE__
+    return renamex_np(tmp, dst, RENAME_EXCL);
+#elif defined(__linux__)
+    return renameat2(AT_FDCWD, tmp, AT_FDCWD, dst, RENAME_NOREPLACE);
+#else
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+static rs_result copy_db(rs_store *s, const char *src, const char *dest, bool restore,
+                         image *info) {
+    char tmp[PATH_MAX], parent[PATH_MAX], base[PATH_MAX], root[PATH_MAX];
+    if (!*dest || strlen(dest) >= sizeof parent ||
+        snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", dest) >= (int)sizeof tmp)
+        return RS_INVALID;
+    strcpy(parent, dest);
+    char *slash = strrchr(parent, '/');
+    if (!slash)
+        strcpy(parent, ".");
+    else if (!slash[1])
+        return RS_INVALID;
+    else
+        slash[slash == parent] = 0;
+    if (!realpath(parent, base) || !realpath(src, root))
+        return RS_IO;
+    size_t len = strlen(root);
+    if (!strncmp(root, base, len) && (!base[len] || base[len] == '/'))
+        return RS_INVALID;
+    struct stat st;
+    if (!lstat(dest, &st))
+        return RS_BUSY;
+    if (errno != ENOENT)
+        return RS_IO;
+    if (!mkdtemp(tmp))
+        return RS_IO;
+    int dir = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) {
+        rmdir(tmp);
+        return RS_IO;
+    }
+    rs_result e = files(s, dir, info);
+    if (!e && restore)
+        e = marker(s->dir, info, false);
+    if (!e && !restore)
+        e = marker(dir, info, true);
+    if (!e)
+        e = rsi_flush(dir);
+    rs_store *check = NULL;
+    if (!e)
+        e = rsi_audit_open(tmp, &check);
+    image actual = {0};
+    if (!e)
+        e = files(check, -1, &actual);
+    if (!e &&
+        (actual.bytes != info->bytes || actual.files != info->files || actual.crc != info->crc))
+        e = RS_CORRUPT;
+    if (!e && !restore)
+        e = marker(dir, &actual, false);
+    int up = openat(dir, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (up < 0 && !e)
+        e = RS_IO;
+    if (!e && publish(tmp, dest))
+        e = errno == EEXIST ? RS_BUSY : RS_IO;
+    if (e) {
+        files(s, dir, NULL);
+        unlinkat(dir, "BACKUP", 0);
+        rmdir(tmp);
+    } else if (rsi_flush(up)) {
+        fprintf(stderr, "Published, parent sync failed. Verify destination before retrying.\n");
+        e = RS_UNKNOWN;
+    }
+    if (check)
+        rsi_audit_close(check);
+    if (up >= 0)
+        close(up);
+    close(dir);
+    return e;
+}
+int main(int argc, char **argv) {
+    bool restore = argc == 4 && !strcmp(argv[1], "restore");
+    bool backup = argc == 4 && !strcmp(argv[1], "backup");
+    if (!restore && !backup &&
+        !(argc == 3 && (!strcmp(argv[1], "inspect") || !strcmp(argv[1], "verify")))) {
+        fprintf(stderr,
+                "usage: ridstore-tool verify|inspect DIR  or  backup|restore SOURCE DEST\n");
+        return 2;
+    }
+    rs_store *s = NULL;
+    rs_result e = rsi_audit_open(argv[2], &s);
+    image info = {0};
+    if (!e) {
+        struct stat st;
+        bool artifact = !fstatat(s->dir, "BACKUP", &st, AT_SYMLINK_NOFOLLOW);
+        if (!artifact && errno != ENOENT)
+            e = RS_IO;
+        else if (artifact && !S_ISREG(st.st_mode))
+            e = RS_CORRUPT;
+        else if (backup || restore)
+            e = restore == artifact ? copy_db(s, argv[2], argv[3], restore, &info)
+                                    : RS_INCOMPATIBLE;
+        else {
+            e = files(s, -1, &info);
+            if (!e && artifact)
+                e = marker(s->dir, &info, false);
+        }
+        if (!e)
+            printf("backend=%s generation=%" PRIu64 " commit_seq=%" PRIu64 " covered_seq=%" PRIu64
+                   " segments=%u pages=%u files=%" PRIu64 " bytes=%" PRIu64 " crc=%08x\n",
+                   RSI_FORMAT_TAG, s->base.generation, s->index.seq, s->base.covered,
+                   s->segments.count, s->base.pages, info.files, info.bytes, info.crc);
+        rsi_audit_close(s);
+    }
+    if (e)
+        fprintf(stderr, "%s failed (rs_result=%d)\n", argv[1], e);
+    return e ? 1 : 0;
+}
