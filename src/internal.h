@@ -91,7 +91,10 @@ struct rs_store {
         uint64_t rid, bid, rid_high, bid_high;
     } ids;
     struct {
-        rs_batch *open, *pool;
+        /* Only the Writer links batches holding Put addresses. Checkout of
+         * pooled handles and reserved BIDs takes lock exclusive or shared
+         * plus control. Status reads the open count under both locks. */
+        rs_batch *pins, *pool;
         size_t batches;
         uint8_t *commit_buf;
         /* Each sorted Commit occupies [ends[i], ends[i+1]) in commit_buf. */

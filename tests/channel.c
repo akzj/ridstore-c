@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 static atomic_bool hold, paused, fail_sync;
-static atomic_uint writes, syncs, checks;
+static atomic_uint writes, syncs, checks, drains;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
@@ -21,6 +21,8 @@ void rs_test_point(const char *where) {
         checks++;
     if (!strcmp(where, "queue-wait"))
         waiting = true;
+    if (!strcmp(where, "writer-drained"))
+        drains++;
     if (!strcmp(where, "writer-drained") && hold) {
         paused = true;
         while (hold)
@@ -309,6 +311,90 @@ static void failure(rs_store *s, uint64_t id) {
     assert(rs_abort(guard) == RS_IO);
     assert(rs_close(s) == RS_IO);
 }
+static void *begin_queued(void *arg) {
+    rs_batch *b;
+    assert(!rs_begin(arg, &b));
+    assert(!rs_abort(b));
+    return NULL;
+}
+
+typedef struct {
+    rs_store *s;
+    rs_batch *batch;
+} starter;
+static atomic_bool start_together;
+static void *checkout(void *arg) {
+    starter *c = arg;
+    while (!start_together)
+        tick();
+    assert(!rs_begin(c->s, &c->batch));
+    return NULL;
+}
+static void parallel_begin(rs_store *s) {
+    enum { N = 8 };
+    pthread_t threads[N];
+    starter clients[N];
+    for (unsigned i = 0; i < N; i++) {
+        clients[i].s = s;
+        assert(!pthread_create(threads + i, NULL, checkout, clients + i));
+    }
+    start_together = true;
+    while (stats(s).open_batches < N)
+        tick();
+    for (unsigned i = 0; i < N; i++) {
+        assert(!pthread_join(threads[i], NULL));
+        for (unsigned j = 0; j < i; j++)
+            assert(clients[i].batch != clients[j].batch);
+    }
+    assert(stats(s).open_batches == N && rs_close(s) == RS_BUSY);
+    for (unsigned i = 0; i < N; i++)
+        assert(!rs_abort(clients[i].batch));
+    assert(!stats(s).open_batches);
+}
+
+/* Reopen skips the entire old BID window. Force a reservation, exercise
+ * checkout, then fail the first sync of the next window. */
+static void begin_window(const char *path, rs_options *o) {
+    rs_store *s;
+    assert(!rs_open_ex(path, o, &s));
+    rs_batch *b[RIDSTORE_MAX_BATCHES];
+    syncs = 0;
+    for (unsigned i = 0; i < RIDSTORE_MAX_BATCHES; i++)
+        assert(!rs_begin(s, b + i));
+    assert(stats(s).open_batches == RIDSTORE_MAX_BATCHES && syncs == 1);
+    rs_batch *extra = b[0];
+    assert(rs_begin(s, &extra) == RS_BUSY && !extra);
+    for (unsigned i = 0; i < RIDSTORE_MAX_BATCHES; i++)
+        assert(!rs_abort(b[i]));
+    assert(!stats(s).open_batches);
+    drains = 0;
+    for (unsigned i = RIDSTORE_MAX_BATCHES; i < 1024; i++) {
+        assert(!rs_begin(s, &extra));
+        assert(!rs_abort(extra));
+    }
+    /* Every Abort needs a drain. At least one Begin must have skipped it. */
+    assert(drains < 2 * (1024 - RIDSTORE_MAX_BATCHES) && syncs == 1);
+    fail_sync = true;
+    assert(rs_begin(s, &extra) == RS_IO && !extra);
+    assert(syncs == 2 && !fail_sync);
+    assert(rs_begin(s, &extra) == RS_IO && !extra);
+    assert(rs_close(s) == RS_IO);
+}
+
+static void begin_order(rs_store *s) {
+    /* The preceding tests have populated the pool. An earlier in-flight
+     * request must prevent local checkout even with spare handles. */
+    rs_batch *guard = freeze(s);
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, begin_queued, s));
+    while (stats(s).queued_requests < 2)
+        tick();
+    assert(stats(s).open_batches == 1);
+    hold = false;
+    assert(!pthread_join(t, NULL));
+    assert(!rs_abort(guard));
+    assert(stats(s).open_batches == 0);
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     alarm(30);
@@ -333,6 +419,8 @@ int main(int argc, char **argv) {
     staged_delete(s, id + 2);
     split_group(s);
     blocks(s);
+    parallel_begin(s);
+    begin_order(s);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
     o.queue_bytes = 31;
@@ -344,6 +432,8 @@ int main(int argc, char **argv) {
     assert(!rs_open_ex(argv[1], &o, &s));
     assert(read_id(s, id, NULL) == id + 2);
     failure(s, id);
+    assert(!rs_verify(argv[1]));
+    begin_window(argv[1], &o);
     assert(!rs_verify(argv[1]));
     puts("PASS channel (90 puts + 10 commits, 1 write, 1 sync)");
 }

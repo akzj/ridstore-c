@@ -24,6 +24,7 @@ static rs_result flush_group(rs_store *s) {
     rs_test_point("writer-lock-end");
     pthread_rwlock_unlock(&s->lock);
     rs_result e = rsi_log_transfer(&s->log, true);
+    rs_test_point("publish-wait");
     pthread_rwlock_wrlock(&s->lock);
     rs_test_point("writer-lock-start");
     pthread_mutex_lock(&s->control);
@@ -152,6 +153,7 @@ void *rsi_writer_main(void *arg) {
     while (rsi_channel_take(s, &view, armed ? &deadline : NULL)) {
         if (view.count)
             rs_test_point("writer-drained");
+        rs_test_point("drain-wait");
         pthread_rwlock_wrlock(&s->lock);
         rs_test_point("writer-lock-start");
         if (s->log.buffered && expired(s->log.deadline))
@@ -184,6 +186,8 @@ static rs_result call(rs_store *s, request req, const void *data, rs_batch **out
 rs_result rs_begin(rs_store *s, rs_batch **out) {
     if (!out)
         return RS_INVALID;
+    if (s && rsi_batch_try_begin(s, out))
+        return RS_OK;
     return call(s, (request){.op = BEGIN}, NULL, out, NULL);
 }
 rs_result rsi_relocation_begin(rs_store *s, rs_batch **out) {

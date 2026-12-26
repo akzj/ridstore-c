@@ -7,7 +7,31 @@
 #include <stdlib.h>
 #include <time.h>
 
-#ifdef RS_TESTING
+#ifdef RS_MIXED_PROFILE
+#include <string.h>
+static uint64_t now(void);
+static uint64_t locks, wait_start, hold_start, initial_wait, publish_wait, held;
+static bool publishing;
+void rs_test_point(const char *where) {
+    if (!strcmp(where, "drain-wait") || !strcmp(where, "publish-wait")) {
+        publishing = !strcmp(where, "publish-wait");
+        wait_start = now();
+    } else if (!strcmp(where, "writer-lock-start")) {
+        hold_start = now();
+        if (publishing)
+            publish_wait += hold_start - wait_start;
+        else
+            initial_wait += hold_start - wait_start;
+        locks++;
+    } else if (!strcmp(where, "writer-lock-end"))
+        held += now() - hold_start;
+}
+bool rs_test_fail(const char *where) {
+    (void)where;
+    return false;
+}
+enum { SAMPLES = 65536 };
+#elif defined(RS_TESTING)
 #include <string.h>
 enum { SAMPLES = 16384 };
 void rs_test_point(const char *where) {
@@ -79,11 +103,21 @@ static void measure(rs_store *s, uint64_t first, unsigned batch) {
     }
     while (ready < READERS) {
     }
+#ifdef RS_MIXED_PROFILE
+    locks = initial_wait = publish_wait = held = 0;
+    uint64_t begin = 0;
+#endif
     uint64_t start = now(), seq = 0;
     go = true;
     while (finished < READERS) {
         rs_batch *b;
+#ifdef RS_MIXED_PROFILE
+        uint64_t t = now();
+#endif
         assert(!rs_begin(s, &b));
+#ifdef RS_MIXED_PROFILE
+        begin += now() - t;
+#endif
         seq++;
         for (unsigned j = 0; j < batch; j++) {
             unsigned k = (seq + j) % KEYS;
@@ -91,8 +125,22 @@ static void measure(rs_store *s, uint64_t first, unsigned batch) {
             assert(!rs_put(b, first + k, &v, sizeof v));
         }
         assert(!rs_commit(b, NULL));
+#ifdef RS_MIXED_PACED
+        /* Keep submission times anchored to the run start, including time
+         * already spent completing the preceding transaction. */
+        uint64_t deadline = start + seq * 250000, t_now = now();
+        if (deadline > t_now)
+            nanosleep(&(struct timespec){.tv_nsec = (long)(deadline - t_now)}, NULL);
+#endif
     }
     double duration = (now() - start) / 1e9;
+#ifdef RS_MIXED_PROFILE
+    assert(seq);
+    double us = 1e-3 / seq;
+    printf("per_commit locks=%.2f begin_us=%.2f drain_wait_us=%.2f publish_wait_us=%.2f "
+           "held_us=%.2f\n",
+           (double)locks / seq, begin * us, initial_wait * us, publish_wait * us, held * us);
+#endif
     static uint64_t all[READERS * SAMPLES];
     for (int i = 0; i < READERS; i++) {
         assert(!pthread_join(threads[i], NULL));

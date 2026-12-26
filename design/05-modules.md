@@ -42,7 +42,7 @@ v0.3.0 的[公共头文件](../include/ridstore.h)扩展了选项和统计结构
 - 目录扩容、封段和退役在状态写锁下完成。v0.3.1 用[原子操作](../docs/reads.md)固定缓存命中的槽位。未命中时仍先取状态锁再取缓存互斥锁。归还无需取得状态锁。禁止持缓存互斥锁回取状态锁。
 
 - `maintenance.serial` 串行化手动和后台维护。Writer 因容量触发检查点时通过 `building`、`syncing` 和 `thaw` 协调，不依赖维护线程释放串行锁。
-- `lock` 保护映射发布、段信息和打开的批次。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。
+- `lock` 保护映射发布、段信息和打开的批次。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。v0.4.4 起，[直接复用 Batch](../docs/begin.md) 时调用线程同时持状态读锁和 `control`，状态统计也在这两把锁内读取开放批次数。首次 Put 追加成功后，Writer 才把批次加入段引用检查链表。
 - [runtime.h](../src/runtime.h) 中两个检查点相关的 `_locked` 函数均持写锁进入和返回，中途可能释放锁。调用后必须重新检查依赖的可变状态。
 
 ## 后续扩展

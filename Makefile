@@ -130,3 +130,15 @@ build/mixedbench-slow: tests/mixedbench.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
 mixedbench-slow: build/mixedbench-slow
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench-slow",d.name+"/db"],check=True)'
+
+.PHONY: mixedprofile
+build/mixedprofile: tests/mixedbench.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRS_MIXED_PROFILE $(SRC) $< -o $@
+mixedprofile: build/mixedprofile
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedprofile",d.name+"/db"],check=True)'
+
+.PHONY: mixedbench-paced
+build/mixedbench-paced: tests/mixedbench.c build/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_MIXED_PACED $^ -o $@
+mixedbench-paced: build/mixedbench-paced
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench-paced",d.name+"/db"],check=True)'

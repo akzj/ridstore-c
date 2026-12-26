@@ -16,7 +16,7 @@ struct rs_batch {
     size_t count, capacity;
     mutation *items;
     rs_batch *next;
-    bool relocation, future_delete;
+    bool relocation, future_delete, linked;
     rs_result error;
 };
 
@@ -91,6 +91,39 @@ static rs_result issue(rs_store *s, bool batch, uint32_t count, uint64_t *out) {
     return RS_OK;
 }
 
+static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
+    b->s = s;
+    b->id = id;
+    b->count = 0;
+    b->error = RS_OK;
+    b->relocation = relocation;
+    b->future_delete = false;
+    b->linked = false;
+    b->next = NULL;
+    s->txn.batches++;
+}
+
+/* Readers may overlap checkout. The shared lock excludes the Writer, and
+ * control serializes producers with each other and the channel FIFO. */
+bool rsi_batch_try_begin(rs_store *s, rs_batch **out) {
+    if (pthread_rwlock_tryrdlock(&s->lock))
+        return false;
+    rs_batch *b = NULL;
+    if (!pthread_mutex_trylock(&s->control)) {
+        if (!s->writer.queued && !s->failed && s->txn.pool &&
+            s->txn.batches < RIDSTORE_MAX_BATCHES && s->ids.bid < s->ids.bid_high) {
+            b = s->txn.pool;
+            s->txn.pool = b->next;
+            checkout(s, b, ++s->ids.bid, false);
+        }
+        pthread_mutex_unlock(&s->control);
+    }
+    pthread_rwlock_unlock(&s->lock);
+    if (b)
+        *out = b;
+    return b != NULL;
+}
+
 rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
     if (!s || !out)
         return RS_INVALID;
@@ -104,20 +137,14 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
         b = rsi_alloc(s, 1, sizeof *b);
     if (!b)
         return RS_NOMEM;
-    rs_result e = issue(s, true, 1, &b->id);
+    uint64_t id;
+    rs_result e = issue(s, true, 1, &id);
     if (e) {
         rsi_free(b->items);
         rsi_free(b);
         return e;
     }
-    b->count = 0;
-    b->error = RS_OK;
-    b->relocation = relocation;
-    b->future_delete = false;
-    b->s = s;
-    b->next = s->txn.open;
-    s->txn.open = b;
-    s->txn.batches++;
+    checkout(s, b, id, relocation);
     *out = b;
     return RS_OK;
 }
@@ -205,6 +232,11 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
         rs_result e = rsi_append(s, (record){PUT, (uint32_t)len, b->id, id}, data, false, &a);
         if (e)
             return e;
+        if (!b->linked) {
+            b->next = s->txn.pins;
+            s->txn.pins = b;
+            b->linked = true;
+        }
     }
     if (!m) {
         m = b->items + b->count++;
@@ -233,10 +265,12 @@ rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
 }
 
 void rsi_batch_finish(rs_batch *b) {
-    rs_batch **at = &b->s->txn.open;
-    while (*at != b)
-        at = &(*at)->next;
-    *at = b->next;
+    if (b->linked) {
+        rs_batch **at = &b->s->txn.pins;
+        while (*at != b)
+            at = &(*at)->next;
+        *at = b->next;
+    }
     b->s->txn.batches--;
     if (b->capacity > 64) {
         rsi_free(b->items);
@@ -324,7 +358,7 @@ bool rsi_batch_pins(rs_store *s, uint32_t id) {
     for (uint32_t pos = 0; pos < s->txn.ends[s->txn.staged]; pos += 16)
         if ((rsi_u64(s->txn.commit_buf + pos + 8) >> 32) == id)
             return true;
-    for (rs_batch *b = s->txn.open; b; b = b->next)
+    for (rs_batch *b = s->txn.pins; b; b = b->next)
         for (size_t i = 0; i < b->count; i++)
             if ((b->items[i].change.addr >> 32) == id)
                 return true;
