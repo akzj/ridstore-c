@@ -11,7 +11,7 @@ if not __debug__:
     raise RuntimeError("Crash checks require Python assertions")
 
 DRIVER = Path(sys.argv[1]).resolve()
-SPARSE = {"snapshot": b"RIDLOG03", "radix": b"RIDRDX03", "lsm": b"RIDLSM03"}[
+FIXED = {"snapshot": b"RIDLOG04", "radix": b"RIDRDX04", "lsm": b"RIDLSM04"}[
     sys.argv[2] if len(sys.argv) > 2 else "snapshot"]
 
 
@@ -228,6 +228,35 @@ def negative_controls(events, baseline):
     print("negative controls PASS: missing commit sync and missing directory sync detected")
 
 
+def rotation_protocol(events, baseline):
+    segments = {}
+    assert events.count("rename CURRENT.tmp CURRENT") == 2
+    for i, line in enumerate(events):
+        if not line.startswith("create seg-"):
+            continue
+        _, name, inode = line.split()
+        number = int(name[4:], 16)
+        segments[number] = inode
+        if number == 1:
+            continue
+        prev = segments[number - 1]
+        assert events[i+1].startswith(f"write {inode} 0 ")
+        assert events[i+2:i+4] == [f"sync {inode}", "dir"]
+        op, target, offset, data = events[i+4].split()
+        assert (op, target) == ("write", prev)
+        seal = bytes.fromhex(data)
+        assert len(seal) == 16 and seal[4:8] == b"SEAL"
+        assert int.from_bytes(seal[:4], "little") == number
+        assert int.from_bytes(seal[8:12], "little") == int(offset)
+        assert events[i+5] == f"sync {prev}"
+        if number == 2:
+            # Without the directory barrier a durable link may dangle.
+            altered = replay({}, events[:i+3] + events[i+4:])
+            assert any(c not in baseline and not c.hole and name not in dict(c.image)
+                       and probe(c) == "corrupt" for c in altered)
+    assert len(segments) == 7
+
+
 def main():
     recovered = {}
     for scenario in ("lifecycle", "split", "sparse"):
@@ -239,8 +268,9 @@ def main():
         elif scenario == "split":
             assert any(c.hole for c in cases)
         else:
-            assert final["CURRENT"].startswith(SPARSE)
-            assert any(dict(c.image)["CURRENT"].startswith(SPARSE)
+            rotation_protocol(events, cases)
+            assert len(final["CURRENT"]) == 92 and final["CURRENT"].startswith(FIXED)
+            assert any(dict(c.image)["CURRENT"].startswith(FIXED)
                        and "seg-00000004" in dict(c.image) for c in cases)
     interrupt_recovery(recovered)
 

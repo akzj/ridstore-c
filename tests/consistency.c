@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 #define OK(expr) assert((expr) == RS_OK)
-static atomic_bool hold, paused;
+static atomic_bool hold, paused, hold_seal;
 static _Atomic(const char *) crash;
 static atomic_bool watch, syncing, release_sync;
 static int remaining = -1;
@@ -25,6 +25,12 @@ void rs_test_point(const char *where) {
     const char *point = crash;
     if (point && !strcmp(where, point))
         _exit(73);
+    if (hold_seal && !strcmp(where, "before-seal")) {
+        paused = true;
+        while (hold_seal)
+            tick();
+        paused = false;
+    }
     if (watch && !strcmp(where, "before-commit-sync"))
         syncing = true;
     if (!strcmp(where, "writer-drained") && hold) {
@@ -259,6 +265,40 @@ static void missing_parent(void) {
     assert(rs_verify("missing") == RS_CORRUPT);
 }
 #endif
+/* With just the active segment the 02 array is one zero word, at
+ * the same offset as the 04 legacy boundary. */
+static void upgrade_exit(const char *path, const char *point) {
+    rs_store *s = seed(path);
+    assert(stats(s).active_segment == 1);
+    OK(rs_close(s));
+    char file[64];
+    snprintf(file, sizeof file, "%s/CURRENT", path);
+    uint8_t h[92];
+    int fd = open(file, O_RDWR);
+    assert(fd >= 0 && read(fd, h, sizeof h) == sizeof h);
+    memcpy(h + 6, "02", 2);
+    rsi_set32(h + 88, rsi_crc(h, 88));
+    assert(pwrite(fd, h, sizeof h, 0) == sizeof h && !close(fd));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        crash = point;
+        OK(rs_open(path, &s));
+        _exit(1);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 73);
+    OK(rs_verify(path));
+    fd = open(file, O_RDONLY);
+    assert(fd >= 0 && read(fd, h, sizeof h) == sizeof h && !close(fd));
+    assert(!memcmp(h + 6, !strcmp(point, "before-install") ? "02" : "04", 2));
+    OK(rs_open(path, &s));
+    value(s, 1, 1);
+    value(s, 2, 2);
+    OK(rs_close(s));
+    OK(rs_verify(path));
+}
+
 static void long_batch(const char *point, bool committed) {
     pid_t child = fork();
     assert(child >= 0);
@@ -290,9 +330,15 @@ static void long_batch(const char *point, bool committed) {
             OK(rs_abort(j.b));
             OK(rs_checkpoint(s));
         } else if (!strcmp(point, "ack")) {
-            watch = true;
+            hold_seal = watch = true;
             assert(!pthread_create(&j.thread, NULL, submit, &j));
             while (!paused)
+                tick();
+            /* Reads remain available while the successor is unpublished. */
+            value(s, 1, 1);
+            value(s, 2, 2);
+            hold_seal = false;
+            while (!syncing || !paused)
                 tick();
             /* Both addresses must stay pinned after the Batch is recycled. */
             assert(stats(s).pinned_segments == 2);
@@ -330,6 +376,8 @@ static void long_batch(const char *point, bool committed) {
 int main(int argc, char **argv) {
     assert(argc == 2 && !chdir(argv[1]));
     alarm(120);
+    upgrade_exit("upgrade-pre", "before-install");
+    upgrade_exit("upgrade-post", "after-rename");
     stale_page();
 #if !defined(RSI_RADIX) && !defined(RSI_LSM)
     legacy();
@@ -340,11 +388,12 @@ int main(int argc, char **argv) {
     merge_crash("partial", "merge-unlink");
 #endif
     long_batch("abort", false);
-    long_batch("after-rename", false);
+    long_batch("before-seal", false);
+    long_batch("after-seal", false);
     long_batch("before-commit-sync", false);
     long_batch("after-commit-sync", true);
     long_batch("ack", true);
     for (int cut = 0; cut <= 248; cut++)
         prefix(cut);
-    puts("PASS snapshot generations, 5 long-batch exits, 249 group write prefixes");
+    puts("PASS snapshot generations, 6 long-batch exits, 249 group write prefixes");
 }

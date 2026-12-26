@@ -52,23 +52,13 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     /* A later Commit can reference a pre-cut Put even if another Commit
      * superseded it. Only reuse the cut when replay has no Commits. */
     if (retire && retire < (s->index.base.cut >> 32) && s->index.seq == s->index.base.covered) {
-        rs_result e =
-            rsi_space(s, true, rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
-        if (e)
-            return e;
-        e = rsi_install(s, retire, &s->index.base);
-        if (e) {
-            s->failed = true;
-            return e;
-        }
+        /* The installed cut already proves this file unnecessary. */
         return remove_segment(s, retire);
     }
     if (s->index.base.generation == UINT64_MAX)
         return RS_LIMIT;
     uint64_t bytes = rsi_backend_bytes(&s->index.base, s->index.active.used);
-    rs_result e = rsi_space(s, true,
-                            s->log.buffered + PREFIX + bytes +
-                                rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
+    rs_result e = rsi_space(s, true, s->log.buffered + PREFIX + bytes + CURRENT_BYTES + 4096);
     if (e)
         return e;
     map_candidate candidate = {.next = {.cut = rsi_address(s->log.seg, s->log.end),
@@ -111,7 +101,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
         e = RS_BUSY;
     started = rsi_now_ns();
     if (!e)
-        e = rsi_install(s, retire, &candidate.next);
+        e = rsi_install(s, &candidate.next);
     if (e) {
         if (root_locked)
             pthread_rwlock_unlock(&s->root);

@@ -56,7 +56,7 @@ static void transactions(void) {
     OK(rs_commit(b, &seq));
     if (RIDSTORE_SEGMENT_SIZE == 352) {
         struct stat st;
-        assert(!stat("db/seg-00000002", &st) && st.st_size == 352);
+        assert(!stat("db/seg-00000002", &st) && st.st_size == 352 + 16);
     }
     assert(seq == 1);
     check(s, x, NULL);

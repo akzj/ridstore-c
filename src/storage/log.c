@@ -19,28 +19,42 @@ rs_result rsi_rotate(rs_store *s) {
     rs_result reserved = rsi_segments_reserve(&s->segments, &s->budget, s->segments.count + 1);
     if (reserved)
         return reserved;
-    if (s->log.seg) {
-        if (rsi_flush(s->log.fd))
-            return RS_IO;
-        s->segments.entries[s->segments.count - 1].end = s->log.end;
-    }
-
-    int fd;
+    int fd = -1;
+    bool rotate = s->log.seg != 0;
+    /* The successor must be durable before a link to it can survive.
+     * Do not expose intermediate topology to readers or new checkpoints. */
+    if (rotate)
+        rsi_writer_io_begin(s);
     rs_result e = rsi_segment_create(s->dir, &s->format, id, &fd);
-    if (e)
+    if (rotate) {
+        if (!e) {
+            uint8_t seal[SEAL_BYTES];
+            rsi_segment_seal(&s->format, s->log.seg, s->log.end, seal);
+            rs_test_point("before-seal");
+            e = rsi_transfer(s->log.fd, seal, sizeof seal, s->log.end, true);
+            if (!e)
+                e = rsi_flush(s->log.fd);
+            if (!e)
+                rs_test_point("after-seal");
+        }
+        rsi_writer_io_end(s);
+        if (s->failed)
+            e = RS_IO;
+    }
+    if (e) {
+        if (fd >= 0)
+            close(fd);
         return e;
+    }
+    if (rotate) {
+        s->segments.entries[s->segments.count - 1].end = s->log.end;
+        close(s->log.fd);
+    }
     s->log.seg = id;
     rsi_segment_append(&s->segments, id, 0);
-    e = rsi_install(s, 0, &s->index.base);
-    if (e) {
-        close(fd);
-        return e;
-    }
-    if (s->log.fd >= 0)
-        close(s->log.fd);
     s->log.fd = fd;
     s->log.end = SEG_HEADER;
-    return RS_OK;
+    return rotate ? RS_OK : rsi_install(s, &s->index.base);
 }
 
 rs_result rsi_log_transfer(const log_state *log, bool sync) {

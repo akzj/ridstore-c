@@ -8,7 +8,7 @@
 | `make MAPPING=radix all` | build/radix/libridstore.a | RIDRDX | RIDRDX01 |
 | `make MAPPING=lsm all` | build/lsm/libridstore.a | RIDLSM | RIDLSM01 |
 
-CURRENT 的 02 和 03 后缀仍表示密集和稀疏段目录。即使还没有检查点，识别到其他后端的有效清单也会在日志修复前返回 `RS_INCOMPATIBLE`。已有 Snapshot 库继续用默认构建。没有在线切换或转换工具，修改魔数会破坏校验与恢复语义。备份需保留整库的一致副本，不能只保留编号最大的映射文件。
+CURRENT 的 02 和 03 后缀分别表示旧密集和稀疏段目录。开发版普通打开时升级为 [04 固定格式](../design/02-log.md)。即使还没有检查点，识别到其他后端的有效清单也会在日志修复前返回 `RS_INCOMPATIBLE`。已有 Snapshot 库继续用默认构建。没有在线切换或转换工具，修改魔数会破坏校验与恢复语义。备份需保留整库的一致副本，不能只保留编号最大的映射文件。
 
 ## 共同协议
 

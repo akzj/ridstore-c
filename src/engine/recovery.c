@@ -8,8 +8,6 @@
 #include "storage/index.h"
 #include "base/budget.h"
 #include <fcntl.h>
-#include <dirent.h>
-#include <stdio.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <unistd.h>
@@ -38,18 +36,35 @@ static rs_result replay_commit(rs_store *s, record r, uint64_t addr, const uint8
     return e;
 }
 
-static rs_result scan(rs_store *s, uint32_t id, uint32_t end) {
+static rs_result scan(rs_store *s, uint32_t id, uint64_t size, bool links, bool *sealed) {
+    uint32_t end = size > s->format.capacity ? s->format.capacity : (uint32_t)size;
     uint32_t off = SEG_HEADER;
     if (id == s->index.base.cut >> 32 && (uint32_t)s->index.base.cut > end)
         return RS_CORRUPT;
-    if (!s->verify) {
-        if (id < s->index.base.cut >> 32)
-            return RS_OK;
-        if (id == s->index.base.cut >> 32)
-            off = (uint32_t)s->index.base.cut;
-    }
+    if (!s->verify && id == s->index.base.cut >> 32)
+        off = (uint32_t)s->index.base.cut;
     s->log.end = end;
-    while (off < end) {
+    while (off < size) {
+        /* Only interpret a link at a frame boundary, never inside a value. */
+        if (links && size - off == SEAL_BYTES) {
+            uint8_t got[SEAL_BYTES], want[SEAL_BYTES];
+            rs_result e = rsi_transfer(s->log.fd, got, sizeof got, off, false);
+            if (e)
+                return e;
+            rsi_segment_seal(&s->format, id, off, want);
+            if (!memcmp(got, want, sizeof got)) {
+                if (id == UINT32_MAX)
+                    return RS_CORRUPT;
+                *sealed = true;
+                break;
+            }
+            if (size > end || !memcmp(got + 4, "SEAL", 4))
+                return RS_CORRUPT;
+        }
+        if (size - off < SEAL_BYTES)
+            break;
+        if (end - off < SEAL_BYTES)
+            return RS_CORRUPT;
         uint64_t addr = rsi_address(id, off);
         log_frame frame;
         rs_result e = rsi_log_frame(&s->format, s->log.fd, addr, end, &frame);
@@ -84,62 +99,122 @@ static rs_result scan(rs_store *s, uint32_t id, uint32_t end) {
             return e;
         off += (uint32_t)frame.span;
     }
-    if (off != end) {
-        if (id != s->log.seg || s->verify)
-            return RS_CORRUPT;
-        if (ftruncate(s->log.fd, off))
-            return RS_IO;
-    }
     s->log.end = off;
     return RS_OK;
 }
 
-/* After a crash the retired file can outlive publication. Enumerate
- * actual names instead of issuing one unlink per historical segment. */
-static rs_result cleanup_retired(rs_store *s) {
-    if (s->segments.count == s->log.seg)
-        return RS_OK;
-    int fd = fcntl(s->dir, F_DUPFD_CLOEXEC, 0);
+/* An unpublished successor can contain at most the header. Never
+ * discard data just because its predecessor has lost a link. */
+static rs_result check_orphan(rs_store *s, uint32_t id) {
+    char path[32];
+    rsi_segment_name(path, id);
+    int fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return RS_IO;
-    DIR *dir = fdopendir(fd);
-    if (!dir) {
-        close(fd);
-        return RS_IO;
+    struct stat st;
+    rs_result e = fstat(fd, &st) ? RS_IO : RS_OK;
+    if (!e && (!S_ISREG(st.st_mode) || st.st_size > SEG_HEADER))
+        e = RS_CORRUPT;
+    if (!e && st.st_size) {
+        uint8_t h[SEG_HEADER], want[SEG_HEADER];
+        rsi_segment_header(&s->format, id, want);
+        e = rsi_transfer(fd, h, st.st_size, 0, false);
+        if (!e && memcmp(h, want, st.st_size))
+            e = RS_CORRUPT;
     }
-    rs_result result = RS_OK;
-    for (;;) {
-        errno = 0;
-        struct dirent *d = readdir(dir);
-        if (!d) {
-            if (errno)
-                result = RS_IO;
-            break;
-        }
-        const char *name = d->d_name;
-        if (strncmp(name, "seg-", 4) || strlen(name) != 12)
-            continue;
-        uint32_t id = 0;
-        for (unsigned i = 4; i < 12; i++) {
-            char c = name[i];
-            if (c >= '0' && c <= '9')
-                id = id * 16 + (c - '0');
-            else if (c >= 'a' && c <= 'f')
-                id = id * 16 + (c - 'a' + 10);
-            else {
-                id = 0;
-                break;
-            }
-        }
-        if (id && id < s->log.seg && !rsi_segment_find(&s->segments, id) &&
-            unlinkat(s->dir, name, 0) && errno != ENOENT) {
-            result = RS_IO;
-            break;
-        }
+    close(fd);
+    return e;
+}
+
+static rs_result finish_tail(rs_store *s, uint32_t remaining, uint64_t size) {
+    if (remaining > 2)
+        return RS_CORRUPT;
+    if (remaining == 2) {
+        rs_result e = check_orphan(s, s->log.seg + 1);
+        if (e)
+            return e;
+        s->segments.count--;
     }
-    if (closedir(dir))
-        return RS_IO;
-    return result;
+    if (s->log.end == size)
+        return RS_OK;
+    if (s->verify || (size > s->format.capacity && size - s->log.end >= SEAL_BYTES))
+        return RS_CORRUPT;
+    return ftruncate(s->log.fd, s->log.end) ? RS_IO : RS_OK;
+}
+
+static rs_result recover_segments(rs_store *s) {
+    uint32_t witness = s->log.seg, cut = s->index.base.cut >> 32;
+    for (uint32_t pos = 0; pos < s->segments.count; pos++) {
+        segment_entry *entry = &s->segments.entries[pos];
+        uint32_t id = entry->id;
+        bool history = id < cut;
+        bool links = id > s->format.legacy_last && !s->format.legacy_manifest;
+        s->log.seg = id;
+        if (id == cut) {
+            /* All earlier lengths are now known for snapshot validation. */
+            rs_result e = rsi_index_open(s);
+            if (e)
+                return e;
+        }
+        char path[32];
+        rsi_segment_name(path, id);
+        int mode = id >= witness && s->segments.count - pos <= 2 && !s->verify ? O_RDWR : O_RDONLY;
+        s->log.fd = openat(s->dir, path, mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (s->log.fd < 0)
+            return errno == ENOENT ? RS_CORRUPT : RS_IO;
+        struct stat st;
+        if (fstat(s->log.fd, &st))
+            return RS_IO;
+        if (!S_ISREG(st.st_mode) || st.st_size < SEG_HEADER)
+            return RS_CORRUPT;
+        uint64_t size = st.st_size;
+        if (size > (uint64_t)s->format.capacity + (links ? SEAL_BYTES : 0) ||
+            (s->format.legacy_manifest && id < witness && size != entry->end))
+            return RS_CORRUPT;
+        uint8_t h[SEG_HEADER], want[SEG_HEADER];
+        rsi_segment_header(&s->format, id, want);
+        rs_result e = rsi_transfer(s->log.fd, h, sizeof h, 0, false);
+        if (e)
+            return e;
+        if (memcmp(h, want, sizeof h))
+            return RS_CORRUPT;
+        bool sealed = id <= s->format.legacy_last;
+        if (history && links) {
+            if (size < SEG_HEADER + SEAL_BYTES)
+                return RS_CORRUPT;
+            size -= SEAL_BYTES;
+            rsi_segment_seal(&s->format, id, (uint32_t)size, want);
+            e = rsi_transfer(s->log.fd, h, SEAL_BYTES, size, false);
+            if (e)
+                return e;
+            if (memcmp(h, want, SEAL_BYTES))
+                return RS_CORRUPT;
+            sealed = true;
+        }
+        if (sealed && size % 8)
+            return RS_CORRUPT;
+        bool scan_links = links && !history;
+        if (!history || s->verify) {
+            e = scan(s, id, size, scan_links, &sealed);
+            if (e)
+                return e;
+            if (sealed && size - s->log.end != (scan_links ? SEAL_BYTES : 0))
+                return RS_CORRUPT;
+        } else
+            s->log.end = (uint32_t)size;
+        if (!sealed)
+            return id < witness ? RS_CORRUPT : finish_tail(s, s->segments.count - pos, size);
+        /* A process death can leave a complete seal in cache before
+         * fsync returns. Only the final link may still be unsynced,
+         * since the next rotation cannot begin until publication. */
+        if (!s->verify && links && id >= witness && s->segments.count - pos == 2 &&
+            rsi_flush(s->log.fd))
+            return RS_IO;
+        entry->end = s->log.end;
+        close(s->log.fd);
+        s->log.fd = -1;
+    }
+    return RS_CORRUPT;
 }
 
 rs_result rsi_recovery_open(rs_store *s, bool create) {
@@ -161,40 +236,16 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     rs_result e = rsi_manifest_load(s);
     if (e)
         return e;
-    e = rsi_index_open(s);
+    if (!s->format.legacy_manifest) {
+        e = rsi_segments_discover(&s->segments, &s->budget, s->dir, s->index.base.cut >> 32,
+                                  s->log.seg);
+        if (e)
+            return e;
+    }
+    uint32_t highest = s->segments.entries[s->segments.count - 1].id;
+    e = recover_segments(s);
     if (e)
         return e;
-    char path[32];
-    for (uint32_t pos = 0; pos < s->segments.count; pos++) {
-        segment_entry *entry = &s->segments.entries[pos];
-        uint32_t id = entry->id;
-        bool last = id == s->log.seg;
-        rsi_segment_name(path, id);
-        s->log.fd =
-            openat(s->dir, path, (last && !s->verify ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
-        if (s->log.fd < 0)
-            return errno == ENOENT ? RS_CORRUPT : RS_IO;
-        struct stat st;
-        if (fstat(s->log.fd, &st))
-            return RS_IO;
-        if (st.st_size < SEG_HEADER || st.st_size > s->format.capacity ||
-            (!last && st.st_size != entry->end))
-            return RS_CORRUPT;
-        uint8_t h[SEG_HEADER], want[SEG_HEADER];
-        rsi_segment_header(&s->format, id, want);
-        e = rsi_transfer(s->log.fd, h, sizeof h, 0, false);
-        if (e)
-            return e;
-        if (memcmp(h, want, sizeof h))
-            return RS_CORRUPT;
-        e = scan(s, id, (uint32_t)st.st_size);
-        if (e)
-            return e;
-        if (last)
-            break;
-        close(s->log.fd);
-        s->log.fd = -1;
-    }
     if (s->verify)
         return rsi_index_verify(s);
     e = rsi_index_recount(s);
@@ -206,7 +257,8 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         return RS_IO;
     s->ids.rid = s->ids.rid_high;
     s->ids.bid = s->ids.bid_high;
-    e = cleanup_retired(s);
+    if (s->format.legacy_manifest)
+        e = rsi_segments_cleanup_legacy(&s->segments, s->dir, s->log.seg);
     if (e)
         return e;
     e = rsi_backend_cleanup(&s->index);
@@ -214,10 +266,17 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         return e;
     if (unlinkat(s->dir, "CURRENT.tmp", 0) && errno != ENOENT)
         return RS_IO;
-    if (s->log.seg < UINT32_MAX) {
+    if (highest > s->log.seg || (s->format.legacy_manifest && s->log.seg < UINT32_MAX)) {
+        char path[32];
         rsi_segment_name(path, s->log.seg + 1);
         if (unlinkat(s->dir, path, 0) && errno != ENOENT)
             return RS_IO;
     }
-    return rsi_flush(s->dir);
+    e = rsi_flush(s->dir);
+    if (!e && s->format.legacy_manifest) {
+        e = rsi_install(s, &s->index.base);
+        if (!e)
+            s->format.legacy_manifest = false;
+    }
+    return e;
 }

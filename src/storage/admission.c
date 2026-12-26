@@ -3,6 +3,7 @@
 #include "mapping/backend.h"
 #include "base/codec.h"
 #include "storage/manifest.h"
+#include "storage/segment.h"
 
 #include <stdlib.h>
 #include <sys/statvfs.h>
@@ -36,9 +37,9 @@ rs_result rsi_space(rs_store *s, bool maintenance, uint64_t bytes) {
 
 rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint32_t len) {
     uint64_t changes = s->index.active.used + s->index.frozen.used + s->format.max_changes;
-    uint64_t need =
-        rsi_span(PUT, len) + s->log.buffered + rsi_backend_bytes(&s->index.base, changes) +
-        rsi_manifest_payload(s->log.seg, s->segments.count) + 8192 + 16ull * s->format.max_changes;
+    uint64_t need = rsi_span(PUT, len) + s->log.buffered +
+                    rsi_backend_bytes(&s->index.base, changes) + CURRENT_BYTES + SEAL_BYTES + 8192 +
+                    16ull * s->format.max_changes;
     if (relocation) {
         sample->remaining = 0;
         uint64_t unused;

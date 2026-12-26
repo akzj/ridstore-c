@@ -82,8 +82,8 @@ static void lifecycle(void) {
     OK(rs_abort(b));
     OK(rs_close(s));
 }
-/* Repeated overwrites create a dead prefix. Retiring the fourth source
- * changes the seven-segment manifest from dense to sparse. */
+/* Repeated overwrites create a dead prefix. One checkpoint covers
+ * all five retirements, so none should republish CURRENT. */
 static void sparse_transition(void) {
     rs_options o = options();
     OK(rs_create_ex("db", &o, &s));

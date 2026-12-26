@@ -24,7 +24,7 @@ int main(void) {
     s.log.seg = 1;
     s.segments.count = 1;
     s.space.reserve = 1u << 24;
-    const uint64_t need = 40 + PAGE + 4 + 8192 + 16;
+    const uint64_t need = 40 + PAGE + 92 + 16 + 8192 + 16;
     space_sample sample = {0};
     available = s.space.reserve + need + (1u << 20);
     for (int i = 0; i < 128; i++)

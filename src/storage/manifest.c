@@ -9,19 +9,12 @@
 #include <sys/stat.h>
 #include <stdio.h>
 
-/* RIDLOG02 is dense. RIDLOG03 stores sorted (id,end) pairs with the
- * active segment last. Never publish a retiring entry in the new cut. */
-rs_result rsi_install(rs_store *s, uint32_t retire, const backend_state *base) {
-    uint32_t count = s->segments.count - (retire != 0);
-    uint64_t payload = rsi_manifest_payload(s->log.seg, count);
-    bool sparse = payload < 4ull * s->log.seg;
-    if (payload > SIZE_MAX - 88)
-        return RS_LIMIT;
-    size_t n = 88 + payload;
-    uint8_t *p = rsi_alloc(&s->budget, 1, n);
-    if (!p)
-        return RS_NOMEM;
-    memcpy(p, sparse ? RSI_FORMAT_TAG "03" : RSI_FORMAT_TAG "02", 8);
+/* 04 stores a checkpoint and a witnessed lower bound on the active ID.
+ * No segment list. Seals may advance the tail beyond that bound. */
+rs_result rsi_install(rs_store *s, const backend_state *base) {
+    uint8_t p[CURRENT_BYTES];
+    size_t n = sizeof p;
+    memcpy(p, RSI_FORMAT_TAG "04", 8);
     memcpy(p + 8, s->format.uuid, 16);
     rsi_set32(p + 24, s->format.capacity);
     rsi_set32(p + 28, s->format.max_value);
@@ -33,24 +26,11 @@ rs_result rsi_install(rs_store *s, uint32_t retire, const backend_state *base) {
     rsi_set64(p + 60, base->cut);
     rsi_set64(p + 68, base->reserved_rid);
     rsi_set64(p + 76, base->reserved_bid);
-    uint8_t *out = p + 84;
-    for (uint32_t i = 0; i < s->segments.count; i++) {
-        segment_entry *entry = &s->segments.entries[i];
-        if (entry->id == retire)
-            continue;
-        if (sparse) {
-            rsi_set32(out, entry->id);
-            rsi_set32(out + 4, entry->end);
-            out += 8;
-        } else {
-            /* rsi_alloc zeroes all retired slots. */
-            rsi_set32(p + 84 + 4ull * (entry->id - 1), entry->end);
-        }
-    }
+    rsi_set32(p + 84, s->format.legacy_last);
     rsi_set32(p + n - 4, rsi_crc(p, n - 4));
     int fd = openat(s->dir, "CURRENT.tmp", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     rs_result e = fd < 0 ? RS_IO : rsi_transfer(fd, p, n, 0, true);
-    rsi_free(p);
+
     if (!e)
         e = rsi_flush(fd);
     if (fd >= 0 && close(fd))
@@ -103,18 +83,21 @@ rs_result rsi_manifest_load(rs_store *s) {
     struct stat st;
     uint8_t h[84];
     rs_result e = fstat(fd, &st) ? RS_IO : rsi_transfer(fd, h, sizeof h, 0, false);
-    bool sparse = false;
+    bool sparse = false, fixed = false;
     size_t n = 0;
     if (!e) {
         s->log.seg = rsi_u32(h + 36);
+        fixed = !memcmp(h + 6, "04", 2);
         sparse = !memcmp(h + 6, "03", 2);
         if ((memcmp(h, "RIDLOG", 6) && memcmp(h, "RIDRDX", 6) && memcmp(h, "RIDLSM", 6)) ||
-            (!sparse && memcmp(h + 6, "02", 2)) || !s->log.seg || st.st_size < 92 ||
+            (!fixed && !sparse && memcmp(h + 6, "02", 2)) || !s->log.seg || st.st_size < 92 ||
             (uint64_t)st.st_size > SIZE_MAX)
             e = RS_CORRUPT;
         else {
             n = (size_t)st.st_size;
-            if (sparse ? ((n - 88) % 8 || (n - 88) / 8 > s->log.seg) : n != 88 + 4ull * s->log.seg)
+            if (fixed    ? n != CURRENT_BYTES
+                : sparse ? ((n - 88) % 8 || (n - 88) / 8 > s->log.seg)
+                         : n != 88 + 4ull * s->log.seg)
                 e = RS_CORRUPT;
         }
     }
@@ -153,8 +136,14 @@ rs_result rsi_manifest_load(rs_store *s) {
                  s->format.delta_limit > RIDSTORE_DELTA_LIMIT)
             e = RS_INCOMPATIBLE;
     }
-    if (!e)
-        e = load_entries(s, p + 84, n - 88, sparse);
+    if (!e) {
+        s->format.legacy_manifest = !fixed;
+        s->format.legacy_last = fixed ? rsi_u32(p + 84) : s->log.seg - 1;
+        if (s->format.legacy_last >= s->log.seg)
+            e = RS_CORRUPT;
+        else if (!fixed)
+            e = load_entries(s, p + 84, n - 88, sparse);
+    }
     rsi_free(p);
     return e;
 }

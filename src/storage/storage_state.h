@@ -5,6 +5,8 @@
 typedef struct {
     uint8_t uuid[16];
     uint32_t capacity, max_value, max_changes, delta_limit;
+    uint32_t legacy_last; /* Last segment sealed without a footer before upgrade. */
+    bool legacy_manifest;
 } store_format;
 typedef struct {
     int fd;

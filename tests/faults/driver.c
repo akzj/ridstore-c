@@ -127,8 +127,7 @@ static bool checkpoint(enum fault kind, unsigned nth) {
     rs_result rc = rs_checkpoint(s);
     bool fired = disarm();
     assert(rc == (fired ? expected(kind) : RS_OK));
-    /* Allocation of the sparse directory and delta precedes freezing.
-     * Manifest allocation happens after the freeze and requires reopen. */
+    /* Preparation failures before freezing leave the old state usable. */
     if (fired && kind != FULL && !(kind == ALLOC && !frozen())) {
         stopped();
         reopen();
@@ -292,15 +291,25 @@ int main(int argc, char **argv) {
     transaction(INTERRUPT);
     for (enum phase phase = OPEN_STORE; phase <= EMPTY; phase++) {
         unsigned before = injections;
-        sweep(phase, ALLOC);
-        sweep(phase, DESCRIPTOR);
+        if (phase == EMPTY) {
+            /* Reusing the cut must not allocate or publish a manifest. */
+            assert(!compact(ALLOC, 1, true));
+            assert(!compact(DESCRIPTOR, 1, true));
+            assert(!compact(WRITE, 1, true));
+            assert(!compact(FULL, 1, true));
+        } else {
+            sweep(phase, ALLOC);
+            sweep(phase, DESCRIPTOR);
+        }
         if (phase != ROTATE && phase != EMPTY)
             sweep(phase, READ);
         if (phase != VERIFY_STORE)
             sweep(phase, SYNC);
-        if (phase >= CHECKPOINT)
+        if (phase >= CHECKPOINT && phase != EMPTY)
             sweep(phase, WRITE);
-        if (phase == CHECKPOINT || phase >= COMPACT)
+        if (phase == ROTATE)
+            sweep(phase, PARTIAL);
+        if (phase == CHECKPOINT || phase == COMPACT)
             sweep(phase, FULL);
         printf("%s: %u injections\n", names[phase], injections - before);
     }

@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
              * Allow one extra live set of slack for partially occupied segments. */
             assert(st.reclaimed_segments > base.reclaimed_segments);
             assert(st.log_bytes <= 2ull * KEYS * BYTES);
-            assert(current <= 88 + 8ull * (st.sealed_segments + 1));
+            assert(current == 92);
             assert(st.reclaimed_segments + st.sealed_segments + 1 == st.active_segment);
         }
         printf("%u,%.3f,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64

@@ -4,6 +4,8 @@
 #include "base/codec.h"
 #include <errno.h>
 #include <assert.h>
+#include <dirent.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -129,4 +131,118 @@ rs_result rsi_segment_create(int dir, const store_format *format, uint32_t id, i
     else
         *out = fd;
     return e;
+}
+
+/* Outside the record area. The second word cannot be a frame type.
+ * Bind the link to this store and to its exact physical position. */
+void rsi_segment_seal(const store_format *format, uint32_t id, uint32_t end, uint8_t *out) {
+    uint8_t key[28];
+    memcpy(key, format->uuid, 16);
+    rsi_set32(out, id + 1);
+    memcpy(out + 4, "SEAL", 4);
+    rsi_set32(out + 8, end);
+    memcpy(key + 16, out, 12);
+    rsi_set32(out + 12, rsi_crc(key, sizeof key));
+}
+
+static int compare_ids(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* Legacy manifests explicitly exclude retired files. In 04, enumerate
+ * actual IDs, never allocate or probe the gaps in a retired prefix. */
+static rs_result enumerate(segment_directory *segments, memory_budget *budget, int directory,
+                           uint32_t cut, uint32_t witness, bool legacy) {
+    int fd = fcntl(directory, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+        return RS_IO;
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        close(fd);
+        return RS_IO;
+    }
+    rs_result result = RS_OK;
+    uint32_t *ids = NULL;
+    size_t count = 0, capacity = 0;
+    rewinddir(dir);
+    for (;;) {
+        errno = 0;
+        struct dirent *d = readdir(dir);
+        if (!d) {
+            if (errno)
+                result = RS_IO;
+            break;
+        }
+        const char *name = d->d_name;
+        if (strncmp(name, "seg-", 4) || strlen(name) != 12)
+            continue;
+        uint32_t id = 0;
+        for (unsigned i = 4; i < 12; i++) {
+            char c = name[i];
+            if (c >= '0' && c <= '9')
+                id = id * 16 + (c - '0');
+            else if (c >= 'a' && c <= 'f')
+                id = id * 16 + (c - 'a' + 10);
+            else {
+                id = 0;
+                break;
+            }
+        }
+        if (!id)
+            continue;
+        if (!legacy) {
+            if (count == capacity) {
+                if (capacity > SIZE_MAX / (2 * sizeof *ids)) {
+                    result = RS_NOMEM;
+                    break;
+                }
+                capacity = capacity ? capacity * 2 : 16;
+                uint32_t *next = rsi_grow(budget, ids, capacity * sizeof *ids);
+                if (!next) {
+                    result = RS_NOMEM;
+                    break;
+                }
+                ids = next;
+            }
+            ids[count++] = id;
+        } else if (id > witness && id - witness > 1) {
+            result = RS_CORRUPT;
+            break;
+        } else if (id < witness && !rsi_segment_find(segments, id) &&
+                   unlinkat(directory, name, 0) && errno != ENOENT) {
+            result = RS_IO;
+            break;
+        }
+    }
+    if (closedir(dir))
+        result = RS_IO;
+    if (!result && !legacy) {
+        if (!count || count > UINT32_MAX)
+            result = RS_CORRUPT;
+        else
+            result = rsi_segments_reserve(segments, budget, (uint32_t)count);
+        if (!result) {
+            qsort(ids, count, sizeof *ids, compare_ids);
+            for (size_t i = 0; i < count; i++) {
+                if (ids[i] > cut && (!i || ids[i] - ids[i - 1] != 1)) {
+                    result = RS_CORRUPT;
+                    break;
+                }
+                rsi_segment_append(segments, ids[i], 0);
+            }
+            if (ids[count - 1] < witness)
+                result = RS_CORRUPT;
+        }
+    }
+    rsi_free(ids);
+    return result;
+}
+
+rs_result rsi_segments_discover(segment_directory *segments, memory_budget *budget, int directory,
+                                uint32_t cut, uint32_t witness) {
+    return enumerate(segments, budget, directory, cut, witness, false);
+}
+rs_result rsi_segments_cleanup_legacy(segment_directory *segments, int directory, uint32_t active) {
+    return enumerate(segments, NULL, directory, 0, active, true);
 }
