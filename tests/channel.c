@@ -14,7 +14,7 @@ static atomic_bool pause_lookup, in_lookup, fail_lookup, stop_build, frozen;
 static atomic_uint paused_pages;
 static atomic_bool release_pages, installing, pause_before_root, before_root;
 static atomic_bool pause_write, at_write, fail_write;
-static atomic_bool hold, paused, fail_sync;
+static atomic_bool hold, paused, fail_sync, stop_after_group, group_replied;
 static atomic_uint lookups, sorts, pages;
 static atomic_uint writes, syncs, checks, drains;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
@@ -24,6 +24,11 @@ static void tick(void) {
 void rs_test_point(const char *where) {
     if (!strcmp(where, "writer-drained"))
         writer_thread = true;
+    if (stop_after_group && !strcmp(where, "group-replied")) {
+        group_replied = true;
+        while (stop_after_group)
+            tick();
+    }
     if (writer_thread && pause_lookup && !strcmp(where, "snapshot-lookup-page")) {
         in_lookup = true;
         while (pause_lookup)
@@ -404,6 +409,36 @@ static void staged_delete(rs_store *s, uint64_t id) {
     assert(!rs_abort(guard));
 }
 
+/* Two commits on opposite sides of both former drain limits. */
+static void backlog(rs_store *s) {
+    job jobs[2] = {0};
+    uint64_t ids[2];
+    for (unsigned i = 0; i < 2; i++) {
+        assert(!rs_begin(s, &jobs[i].b));
+        assert(!rs_allocate(jobs[i].b, &ids[i]));
+    }
+    rs_batch *guard = freeze(s);
+    drains = syncs = 0;
+    uint8_t value[1024] = {0};
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned k = 0; k < 600; k++) {
+            memcpy(value, &k, sizeof k);
+            assert(!rs_put(jobs[i].b, ids[i], value, sizeof value));
+        }
+        submit(s, &jobs[i], 1 + 601 * (i + 1));
+    }
+    hold = false;
+    done(&jobs[0], RS_OK);
+    done(&jobs[1], RS_OK);
+    assert(drains == 1 && syncs == 1 && jobs[1].seq == jobs[0].seq + 1);
+    for (unsigned i = 0; i < 2; i++) {
+        uint8_t got[1024];
+        size_t n = sizeof got;
+        assert(!rs_get(s, ids[i], got, &n, NULL) && n == sizeof got && !memcmp(value, got, n));
+    }
+    assert(!rs_abort(guard));
+}
+
 static void split_group(rs_store *s) {
     job jobs[2] = {0};
     uint64_t first[2];
@@ -417,11 +452,17 @@ static void split_group(rs_store *s) {
         assert(!rs_put(jobs[i].b, first[i], first + i, sizeof first[i]));
         submit(s, jobs + i, 3 + 2 * i);
     }
+    stop_after_group = true;
     hold = false;
-    for (int i = 0; i < 2; i++) {
-        done(jobs + i, RS_OK);
+    while (!group_replied)
+        tick();
+    /* First reply can already be destroyed while the second request
+     * is still inside stage. Never include it in a later wakeup. */
+    done(jobs, RS_OK);
+    stop_after_group = false;
+    done(jobs + 1, RS_OK);
+    for (int i = 0; i < 2; i++)
         assert(read_id(s, first[i], NULL) == first[i]);
-    }
     assert(jobs[1].seq == jobs[0].seq + 1 && stats(s).sync_groups == groups + 2);
     assert(!rs_abort(guard));
 }
@@ -797,7 +838,7 @@ static void begin_order(rs_store *s) {
 static void ring_test(void) {
     rs_store s = {0};
     s.budget.limit = 32u << 20;
-    s.format.max_value = DRAIN_BYTES;
+    s.format.max_value = 1u << 20;
     assert(!pthread_mutex_init(&s.control, NULL));
     assert(!pthread_cond_init(&s.writer.ready, NULL));
     assert(!pthread_cond_init(&s.writer.space, NULL));
@@ -829,6 +870,29 @@ static void ring_test(void) {
     }
     rsi_channel_release(&s, &v);
     assert(!s.writer.queued && !s.writer.queued_bytes);
+    /* Wrap before take. Both sides belong to this drain, while an
+     * append to the second range during processing belongs to the next. */
+    for (unsigned i = 1; i <= 3; i++)
+        assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = i, .len = 1}, "a"));
+    assert(rsi_channel_take(&s, &v, NULL));
+    assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = 4, .len = 1}, "b"));
+    while (rsi_channel_next(&v)) {
+    }
+    rsi_channel_release(&s, &v);
+    assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = 5, .len = 1}, "c"));
+    assert(rsi_channel_take(&s, &v, NULL));
+    assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = 6, .len = 1}, "d"));
+    for (unsigned i = 4; i <= 5; i++) {
+        q = rsi_channel_next(&v);
+        assert(q && q->id == i);
+    }
+    assert(!rsi_channel_next(&v));
+    rsi_channel_release(&s, &v);
+    assert(s.writer.queued == 1 && s.writer.queued_bytes == slot);
+    assert(rsi_channel_take(&s, &v, NULL));
+    q = rsi_channel_next(&v);
+    assert(q && q->id == 6 && !rsi_channel_next(&v));
+    rsi_channel_release(&s, &v);
     rsi_channel_destroy(&s);
 
     s.options.queue_bytes = 16u << 20;
@@ -842,29 +906,26 @@ static void ring_test(void) {
         assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 64}, value));
     }
     assert(s.writer.queued == count && s.writer.queued_bytes == count * size);
-    for (size_t i = 0; i < count;) {
-        assert(rsi_channel_take(&s, &v, NULL));
-        size_t remaining = count - i;
-        while ((q = rsi_channel_next(&v))) {
-            assert(q->id == i && !memcmp(q + 1, &i, sizeof i));
-            i++;
-        }
-        assert(v.count == (remaining > DRAIN_REQUESTS ? DRAIN_REQUESTS : remaining));
-        rsi_channel_release(&s, &v);
+    assert(rsi_channel_take(&s, &v, NULL));
+    for (size_t i = 0; i < count; i++) {
+        q = rsi_channel_next(&v);
+        assert(q && q->id == i && !memcmp(q + 1, &i, sizeof i));
     }
+    assert(!rsi_channel_next(&v) && v.count == count);
+    rsi_channel_release(&s, &v);
     assert(!s.writer.queued_bytes);
-    static uint8_t big[DRAIN_BYTES];
+    static uint8_t big[1u << 20];
     assert(!rsi_channel_send(&s, (request){.op = DELETE_ID, .id = 1}, NULL));
     assert(!rsi_channel_send(&s, (request){.op = WRITE, .len = sizeof big}, big));
     assert(!rsi_channel_send(&s, (request){.op = EXPECT}, NULL));
     assert(s.writer.queued_bytes == sizeof big + 3 * sizeof(request));
+    assert(rsi_channel_take(&s, &v, NULL));
     for (unsigned i = 0; i < 3; i++) {
-        assert(rsi_channel_take(&s, &v, NULL));
         q = rsi_channel_next(&v);
         assert(q && q->op == (i == 0 ? DELETE_ID : i == 1 ? WRITE : EXPECT));
-        assert(!rsi_channel_next(&v));
-        rsi_channel_release(&s, &v);
     }
+    assert(!rsi_channel_next(&v));
+    rsi_channel_release(&s, &v);
     rsi_channel_destroy(&s);
     assert(!atomic_load(&s.budget.bytes));
     pthread_cond_destroy(&s.writer.space);
@@ -882,7 +943,7 @@ int main(int argc, char **argv) {
     o.flush_ms = 60000;
     o.queue_bytes = sizeof(request) - 1;
     assert(rs_create_ex(argv[1], &o, &s) == RS_INVALID && !s);
-    o.queue_bytes = 4 * 65536;
+    o.queue_bytes = 2u << 20;
     assert(!rs_create_ex(argv[1], &o, &s));
     rs_batch *b;
     uint64_t first;
@@ -905,6 +966,7 @@ int main(int argc, char **argv) {
     cold_visibility(s);
     prior_address(s);
     writer_during_build(s);
+    backlog(s);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
     writer_lookup(argv[1], o, false);

@@ -1,6 +1,7 @@
 #include "engine/channel.h"
 #include "base/budget.h"
 #include <errno.h>
+#include <assert.h>
 
 /* Requests occupy contiguous, aligned spans. If an append wraps, the
  * oldest range ends at wrap and the newer range starts at zero. Only
@@ -75,50 +76,64 @@ bool rsi_channel_take(rs_store *s, channel_view *view, const struct timespec *de
         else if (pthread_cond_timedwait(&w->ready, &s->control, deadline) == ETIMEDOUT)
             break;
     }
-    size_t end = w->wrap ? w->wrap : w->tail;
-    *view = (channel_view){.first = w->ring + w->head, .available = end - w->head};
+    *view = (channel_view){
+        .ring = w->ring, .cursor = w->head, .wrap = w->wrap, .available = w->queued_bytes};
     bool run = w->queued || !w->stop;
     pthread_mutex_unlock(&s->control);
     return run;
 }
 
-/* Walk a snapshot outside the queue lock. One oversized request always
- * makes progress. Collect only synchronous replies for the release path. */
+/* Walk the frozen extent without reading a moving producer tail. */
 const request *rsi_channel_next(channel_view *v) {
-    if (v->used == v->available || v->count == DRAIN_REQUESTS)
+    if (v->used == v->available)
         return NULL;
-    const request *j = (const request *)(v->first + v->used);
+    if (v->cursor == v->wrap)
+        v->cursor = 0;
+    const request *j = (const request *)(v->ring + v->cursor);
     size_t cost = (size_t)rsi_request_bytes(j->len);
-    if (v->count && (v->used >= DRAIN_BYTES || cost > DRAIN_BYTES - v->used))
-        return NULL;
+    v->cursor += cost;
     v->used += cost;
     v->count++;
-    if (j->ack) {
-        j->ack->next = v->acks;
-        v->acks = j->ack;
-    }
     return j;
 }
 
-void rsi_channel_release(rs_store *s, const channel_view *view) {
-    writer_state *w = &s->writer;
-    pthread_mutex_lock(&s->control);
-    w->queued -= view->count;
-    w->queued_bytes -= view->used;
-    w->head += view->used;
-    if (w->head == w->wrap)
-        w->head = w->wrap = 0;
-    if (!w->queued)
-        w->head = w->tail = 0;
+/* Each reply lives on a caller's stack. Forget the list before any
+ * caller can regain control and destroy its condition variable. */
+static void notify_locked(channel_view *view) {
     for (reply *ack = view->acks; ack; ack = ack->next) {
         ack->done = true;
         pthread_cond_signal(&ack->ready);
     }
+    view->acks = NULL;
+}
+
+void rsi_channel_notify(rs_store *s, channel_view *view) {
+    pthread_mutex_lock(&s->control);
+    notify_locked(view);
+    pthread_mutex_unlock(&s->control);
+}
+
+void rsi_channel_release(rs_store *s, channel_view *view) {
+    writer_state *w = &s->writer;
+    pthread_mutex_lock(&s->control);
+    w->queued -= view->count;
+    w->queued_bytes -= view->used;
+    assert(view->used == view->available);
+    w->head = view->cursor;
+    /* Only retire a wrap we consumed. A new wrap may have appeared
+     * after take, possibly at the exact end of this drain. */
+    if (view->wrap)
+        w->wrap = 0;
+    else if (w->head == w->wrap)
+        w->head = w->wrap = 0;
+    if (!w->queued)
+        w->head = w->tail = 0;
+    notify_locked(view);
     pthread_cond_broadcast(&w->space);
     pthread_mutex_unlock(&s->control);
 }
 
-/* A synchronous caller owns its response until the writer releases the view.
+/* A synchronous caller owns its response until the writer detaches it.
  * No pointer into a caller's stack is retained by an asynchronous request. */
 rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch **out,
                            uint64_t *value) {

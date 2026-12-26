@@ -10,6 +10,7 @@
 #include <assert.h>
 
 typedef struct {
+    channel_view *view;
     reply *pending[COMMIT_GROUP_LIMIT];
 } group_replies;
 
@@ -28,7 +29,7 @@ static rs_result flush_tail(rs_store *s, bool sync) {
     return rsi_log_complete(s, e);
 }
 
-static void sync_group(rs_store *s, group_replies *g) {
+static void sync_group(rs_store *s, group_replies *g, bool final) {
     if (!rsi_commit_count(s))
         return;
     rs_test_point("before-commit-sync");
@@ -49,12 +50,18 @@ static void sync_group(rs_store *s, group_replies *g) {
         rsi_commit_publish(s);
         s->writer.sync_groups++;
     }
+    /* A full group is settled even if the drain has more work. Keep
+     * ring storage pinned, but let these callers start their next batch. */
+    if (!final) {
+        rsi_channel_notify(s, g->view);
+        rs_test_point("group-replied");
+    }
 }
 
 static rs_result stage(rs_store *s, group_replies *g, rs_batch *b, reply *ack) {
     size_t n = rsi_batch_size(b);
     if (!rsi_commit_fits(s, n))
-        sync_group(s, g);
+        sync_group(s, g, false);
     if (n > s->format.delta_limit - s->index.active.used) {
         rsi_wait_for_snapshot_locked(s);
         if (s->failed)
@@ -119,21 +126,25 @@ static rs_result execute(rs_store *s, group_replies *g, space_sample *sample, co
 }
 
 static void process(rs_store *s, channel_view *view) {
-    /* Replies live only for this drain. No staged group may cross drains. */
+    /* No staged group may cross drains. */
     assert(!rsi_commit_count(s));
-    group_replies group = {0};
+    group_replies group = {.view = view};
     space_sample sample = {0};
     const request *j;
     while ((j = rsi_channel_next(view))) {
         rs_result e = execute(s, &group, &sample, j, j + 1);
-        if (j->ack)
+        /* execute may publish the preceding group before staging this
+         * request. Only completed requests may enter the reply list. */
+        if (j->ack) {
             j->ack->rc = e;
-        else if (e)
+            j->ack->next = view->acks;
+            view->acks = j->ack;
+        } else if (e)
             rsi_batch_fail(j->batch, e);
         if (rsi_commit_count(s) == COMMIT_GROUP_LIMIT)
-            sync_group(s, &group);
+            sync_group(s, &group, false);
     }
-    sync_group(s, &group);
+    sync_group(s, &group, true);
 }
 
 static bool expired(struct timespec end) {

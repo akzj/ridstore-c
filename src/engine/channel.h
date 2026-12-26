@@ -34,10 +34,11 @@ typedef struct {
     operation op;
 } request;
 
-/* These limits bound one Writer turn, never producer admission. */
-enum { DRAIN_REQUESTS = 1024, DRAIN_BYTES = 1 << 20 };
+/* A drain covers exactly the FIFO present at take, including both
+ * ranges if it has already wrapped. Producers can extend only the suffix. */
 typedef struct {
-    const uint8_t *first;
+    const uint8_t *ring;
+    size_t cursor, wrap;
     size_t available, used, count;
     reply *acks;
 } channel_view;
@@ -50,10 +51,11 @@ static inline uint64_t rsi_request_bytes(uint32_t len) {
 const request *rsi_channel_next(channel_view *view);
 rs_result rsi_channel_init(rs_store *s);
 void rsi_channel_destroy(rs_store *s);
-/* Synchronous FIFO call. The Writer releases the whole drain before return. */
+/* Synchronous FIFO call. The Writer must detach replies before waking callers. */
 rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch **out,
                            uint64_t *value);
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload);
 bool rsi_channel_take(rs_store *s, channel_view *view, const struct timespec *deadline);
-void rsi_channel_release(rs_store *s, const channel_view *view);
+void rsi_channel_notify(rs_store *s, channel_view *view);
+void rsi_channel_release(rs_store *s, channel_view *view);
 #endif
