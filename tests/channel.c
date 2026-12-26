@@ -16,6 +16,8 @@ static atomic_bool release_pages, installing, pause_before_root, before_root;
 static atomic_bool pause_write, at_write, fail_write;
 static atomic_bool hold, paused, fail_sync, stop_after_group, group_replied;
 static atomic_uint lookups, sorts, pages;
+static atomic_bool gate;
+static atomic_uint permit;
 static atomic_uint writes, syncs, checks, drains;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
@@ -89,6 +91,8 @@ bool rs_test_fail(const char *where) {
     }
     if (!strcmp(where, "sync")) {
         syncs++;
+        while (gate && syncs > permit)
+            tick();
         if (pause_sync) {
             at_sync = true;
             while (pause_sync)
@@ -719,6 +723,69 @@ static void visibility(rs_store *s, uint64_t id) {
     assert(read_id(s, id, NULL) == fresh && read_id(s, added, NULL) == fresh);
     assert(rs_get(s, id + 1, NULL, &n, NULL) == RS_NOT_FOUND);
 }
+/* Separate drains overwrite the same RID while the first sync is stopped.
+ * Even if the OS persists later bytes, only the captured prefix may publish. */
+static void pipeline(const char *path, rs_options o, uint64_t id, bool fail) {
+    rs_store *s;
+    assert(!rs_open_ex(path, &o, &s));
+    job jobs[3] = {0};
+    uint64_t bids[3], old = read_id(s, id, NULL);
+    for (int i = 0; i < 3; i++) {
+        assert(!rs_begin(s, &jobs[i].b));
+        bids[i] = rs_batch_id(jobs[i].b);
+    }
+    rs_stats before = stats(s);
+    syncs = writes = 0;
+    permit = 0;
+    gate = true;
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t v = old + i + 1;
+        assert(!rs_put(jobs[i].b, id, &v, sizeof v));
+        assert(!pthread_create(&jobs[i].thread, NULL, commit, jobs + i));
+        while (!syncs || writes < i + 1 || stats(s).queued_bytes)
+            tick();
+        rs_batch_info info;
+        assert(!rs_batch_status(s, bids[i], &info) && info.state == RS_BATCH_OPEN);
+        assert(read_id(s, id, NULL) == old && stats(s).commit_seq == before.commit_seq);
+    }
+    assert(writes == 3 && syncs == 1);
+    checkpoint_waiting = false;
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, checkpoint, s));
+    while (!checkpoint_waiting)
+        tick();
+    permit = 1;
+    done(jobs, RS_OK);
+    while (syncs < 2)
+        tick();
+    assert(jobs[0].seq == before.commit_seq + 1);
+    assert(read_id(s, id, NULL) == old + 1 && stats(s).commit_seq == jobs[0].seq);
+    for (int i = 1; i < 3; i++) {
+        rs_batch_info info;
+        assert(!rs_batch_status(s, bids[i], &info) && info.state == RS_BATCH_OPEN);
+    }
+    fail_sync = fail;
+    gate = false;
+    for (int i = 1; i < 3; i++) {
+        done(jobs + i, fail ? RS_UNKNOWN : RS_OK);
+        if (!fail)
+            assert(jobs[i].seq == jobs[0].seq + i);
+    }
+    assert(!pthread_join(t, NULL));
+    assert(checkpoint_result == (fail ? RS_IO : RS_OK));
+    if (!fail) {
+        rs_stats after = stats(s);
+        assert(after.sync_groups == before.sync_groups + 2 && after.covered_seq == jobs[2].seq);
+        assert(after.synced_batches == before.synced_batches + 3);
+        assert(read_id(s, id, NULL) == old + 3);
+    }
+    assert(rs_close(s) == (fail ? RS_IO : RS_OK));
+    assert(!rs_open_ex(path, &o, &s));
+    /* Injected fsync failure leaves complete writes in the page cache. */
+    assert(read_id(s, id, NULL) == old + 3);
+    assert(!rs_close(s));
+}
+
 static void failure(rs_store *s, uint64_t id) {
     job jobs[2] = {0};
     for (int i = 0; i < 2; i++)
@@ -992,6 +1059,9 @@ int main(int argc, char **argv) {
     early_write(argv[1], o, id, false, true);
     early_write(argv[1], o, id, true, false);
     early_write(argv[1], o, id, true, true);
+    assert(!rs_verify(argv[1]));
+    pipeline(argv[1], o, id, false);
+    pipeline(argv[1], o, id, true);
     assert(!rs_verify(argv[1]));
     puts("PASS channel (90 puts + 10 commits, 1 write, 1 sync)");
 }

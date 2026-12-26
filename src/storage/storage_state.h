@@ -17,6 +17,13 @@ typedef struct {
     uint64_t writes;
 } log_state;
 typedef struct {
+    pthread_t thread;
+    pthread_cond_t kick, done;
+    int fd;
+    uint64_t requested, durable, groups, ns, max_ns;
+    bool failed, stop;
+} flusher_state;
+typedef struct {
     uint32_t id, end;
     uint32_t measured;       /* Live Put bytes, zero when unknown or empty. */
     uint32_t pending;        /* Final Put addresses held by open and staged batches. */

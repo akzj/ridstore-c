@@ -26,6 +26,7 @@ struct rs_store {
     pthread_rwlock_t root, lock;
     pthread_mutex_t control;
     writer_state writer;
+    flusher_state flusher;
     maintenance_state maintenance;
     uint64_t recovery_ns, replayed_commits;
     bool failed, verify;

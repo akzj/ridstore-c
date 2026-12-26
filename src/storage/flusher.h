@@ -1,0 +1,15 @@
+#ifndef RSI_FLUSHER_H
+#define RSI_FLUSHER_H
+#include "engine/internal.h"
+
+/* One borrowed descriptor. The owner must wait before rotating it. */
+typedef struct {
+    uint64_t durable, groups, ns, max_ns;
+    bool failed;
+} flush_result;
+void *rsi_flusher_main(void *arg);
+void rsi_flusher_stop(rs_store *s);
+void rsi_flusher_request(rs_store *s, int fd, uint64_t target);
+rs_result rsi_flusher_wait(rs_store *s);
+flush_result rsi_flusher_collect(rs_store *s);
+#endif

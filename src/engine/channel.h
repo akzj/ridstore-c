@@ -15,8 +15,8 @@ typedef enum {
     SUBMIT
 } operation;
 
-/* Only synchronous calls borrow a reply, kept alive until the entire drain
- * has finished. All other input lives inside the ring. */
+/* Only synchronous calls borrow a reply, kept alive until acknowledgement,
+ * possibly across many drains. All other input lives inside the ring. */
 typedef struct reply {
     struct reply *next;
     pthread_cond_t ready;
@@ -41,6 +41,7 @@ typedef struct {
     size_t cursor, wrap;
     size_t available, used, count;
     reply *acks;
+    bool completion;
 } channel_view;
 
 static inline uint64_t rsi_request_bytes(uint32_t len) {
@@ -56,6 +57,6 @@ rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch 
                            uint64_t *value);
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload);
 bool rsi_channel_take(rs_store *s, channel_view *view, const struct timespec *deadline);
-void rsi_channel_notify(rs_store *s, channel_view *view);
+void rsi_channel_notify(rs_store *s, reply *acks);
 void rsi_channel_release(rs_store *s, channel_view *view);
 #endif

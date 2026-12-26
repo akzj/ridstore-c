@@ -21,4 +21,4 @@ build/ridstore-tool verify restored
 
 ## 运行统计
 
-应用从 rs_status 取得进程内计数。synced_batches / sync_groups 给出平均组大小，分母为零时跳过。group_sync_ns 与 group_sync_max_ns 统计成功同步组的累计和最长耗时，包含缓冲写出和重新取得发布锁。checkpoint_build_ns 包含排序和构建，checkpoint_install_ns 统计成功安装清单的累计耗时，不含沿用已有切点的空段回收。recovery_ns 统计本次打开的恢复阶段，replayed_commits 是重放的提交数。另见[回收](gc-policy.md)、[空间](space.md)、[页缓存](backends.md)。
+应用从 rs_status 取得进程内计数。synced_batches / sync_groups 给出平均组大小，分母为零时跳过。group_sync_ns 与 group_sync_max_ns 统计成功同步组的累计和最长耗时，仅计 Flusher 执行同步的时间，排除排队、缓冲写出和发布锁等待。checkpoint_build_ns 包含排序和构建，checkpoint_install_ns 统计成功安装清单的累计耗时，不含沿用已有切点的空段回收。recovery_ns 统计本次打开的恢复阶段，replayed_commits 是重放的提交数。另见[回收](gc-policy.md)、[空间](space.md)、[页缓存](backends.md)。

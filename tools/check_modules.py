@@ -9,9 +9,9 @@ from pathlib import Path
 layers = {
     "base": "codec io budget",
     "mapping": "mapping delta snapshot radix lsm cache runs",
-    "storage": "segment segment_cache manifest log admission index",
+    "storage": "flusher segment segment_cache manifest log admission index",
     "transaction": "allocator history commit batch",
-    "engine": "channel checkpoint writer recovery gc maintenance store",
+    "engine": "publication channel checkpoint writer recovery gc maintenance store",
     "api": "read write stats",
 }
 locations = {name: layer for layer, names in layers.items() for name in names.split()}
@@ -20,7 +20,8 @@ allowed = {
     "segment": "budget codec io",
     "segment_cache": "segment budget io",
     "manifest": "segment budget codec io",
-    "log": "segment segment_cache budget codec io manifest",
+    "flusher": "io",
+    "log": "flusher segment segment_cache budget codec io manifest",
     "snapshot": "budget codec io",
     "delta": "budget",
     "mapping": "delta budget codec snapshot",
@@ -31,14 +32,15 @@ allowed = {
     "batch": "allocator admission budget commit log segment history",
     "checkpoint": "mapping segment segment_cache io log manifest admission",
     "channel": "budget",
-    "writer": "batch channel checkpoint io log commit",
+    "publication": "commit channel log flusher",
+    "writer": "batch channel checkpoint publication commit io log",
     "read": "segment_cache log index io",
     "write": "batch channel",
     "stats": "segment_cache batch",
     "recovery": "history segment budget codec io log manifest mapping index snapshot",
     "gc": "segment batch budget checkpoint io log index channel",
     "maintenance": "checkpoint io gc",
-    "store": "log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping",
+    "store": "flusher log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping",
 }
 
 # nm cannot detect direct access through the shared store definition.

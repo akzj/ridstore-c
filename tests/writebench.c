@@ -12,7 +12,7 @@ static double now(void) {
 #ifdef RS_TESTING
 #include <stdbool.h>
 #include <stdint.h>
-/* One producer and one writer. Read counters after commit acknowledges the drain. */
+/* Publication can wake the caller before the final writer-lock-end probe. */
 typedef struct {
     uint64_t start, total, calls, peak;
 } timer;
@@ -90,6 +90,8 @@ int main(int argc, char **argv) {
             double put_time = 0;
             int rounds = count == 1 ? 300 : 8192 / count;
 #ifdef RS_TESTING
+            rs_stats st;
+            assert(!rs_status(s, &st));
             space = enqueue = append = transfer = held = (timer){0};
 #else
             double start = now();
@@ -105,6 +107,7 @@ int main(int argc, char **argv) {
                 assert(!rs_commit(b, NULL));
             }
 #ifdef RS_TESTING
+            assert(!rs_status(s, &st));
             (void)put_time;
             double n = rounds * count;
             printf("%zu %d %.4f %.1f %.1f %.1f %.1f %.1f %.1f\n", len, count, space.calls / n,

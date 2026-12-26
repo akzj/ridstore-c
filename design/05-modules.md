@@ -5,9 +5,9 @@
 ## 一次提交如何交接
 
 1. [Batch](../src/transaction/batch.c) 持有句柄、写集合、条件集合及临时索引。Put 追加后通过 Segment 取得未提交引用，覆盖或删除时归还前一个引用。
-2. [Writer](../src/engine/writer.c) 通过 `rsi_commit_fits` 检查整组容量，必要时先同步或推进检查点。它保存本轮调用方的应答位置。
+2. [Writer](../src/engine/writer.c) 通过 `rsi_commit_fits` 检查整组容量，必要时先同步或推进检查点。[Publication](../src/engine/publication.c) 跨轮持有提交位置和应答，向 [Flusher](../src/storage/flusher.c) 请求同步。
 3. Batch 把可变数组借给 [Commit](../src/transaction/commit.c)。Commit 在本次调用内排序、按提交顺序校验、预留容量并编码。成功追加后，编码缓冲接管入组的 Put 引用。Batch 回池时只释放仍归它所有的引用，包括搬迁中跳过的副本。Commit 不保留 Batch 指针。
-4. 同步期间，状态查询通过 Commit 中的批次号识别仍待发布的提交。同步成功后按序更新 Mapping 和 History，再统一释放未提交引用。同步失败时只释放引用，调用方收到 RS_UNKNOWN，不能登记为已取消。
+4. 同步期间，状态查询通过 Commit 中的批次号识别仍待发布的提交。同步成功后按序更新 Mapping 和 History，只释放已发布前缀的引用。同步失败时只释放引用，调用方收到 RS_UNKNOWN，不能登记为已取消。
 5. [History](../src/transaction/history.c) 管理有界终态记录。明确取消和提交前失败由 Batch 记录，发布由 Commit 记录，启动时由 Recovery 根据有效日志重建。离线校验不分配历史表。
 
 ## 六个目录与状态所有权
@@ -18,9 +18,9 @@
 | --- | --- | --- |
 | [base](../src/base/) | codec 管编码和校验，io 管系统调用和时钟，budget 管堆内存 | 分配只借用预算，预算必须活到最后一次释放 |
 | [mapping](../src/mapping/) | mapping 管活动表、冻结表与持久根，delta 管扩容与排序，Snapshot、Radix、LSM 编译期三选一 | Radix 和 LSM 共用 runs 和 cache。查询按选定后端直接链接。打开和校验时可把可见地址交给宿主遍历 |
-| [storage](../src/storage/) | segment 管段目录、文件头与 pending，segment_cache 管读槽位和退役，log 负责追加与解析，manifest 安装 CURRENT，admission 做空间准入 | index 连接映射和段目录，负责地址校验、存活计数与重放后核算。段目录和读缓存均不接收整个 store |
+| [storage](../src/storage/) | segment 管段目录、文件头与 pending，segment_cache 管读槽位和退役，log 负责追加与解析，flusher 合并同步请求，manifest 安装 CURRENT，admission 做空间准入 | index 连接映射和段目录，负责地址校验、存活计数与重放后核算。段目录和读缓存均不接收整个 store |
 | [transaction](../src/transaction/) | allocator 做 ID 预留与分配，batch 管开放句柄，commit 暂存与发布，history 保存终态 | 每个模块独占对应的批次、组提交或历史容器。提交不负责执行同步 |
-| [engine](../src/engine/) | store 管启停，recovery 负责重放和尾部修复，channel 管环形内存、字节背压和应答，writer 决定同步时机 | checkpoint 协调冻结与安装，maintenance 调度后台任务，gc 选段并通过内部 Channel 提交搬迁 |
+| [engine](../src/engine/) | store 管启停，recovery 负责重放和尾部修复，channel 管环形内存、字节背压和应答，writer 处理 FIFO，publication 管待发布提交与应答 | checkpoint 协调冻结与安装，maintenance 调度后台任务，gc 选段并通过内部 Channel 提交搬迁 |
 | [api](../src/api/) | read 固定读引用，write 组织请求，stats 采集统计 | 同步请求借用应答位，异步输入在返回前复制进队列 |
 
 base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storage 和 transaction 中需要协调多个状态的代码可包含组合根，不能调用上层调度逻辑。引擎内部不经 api 回调。增加 Mapping 后端时只需实现[后端契约](../src/mapping/backend.h)，在构建和依赖检查中登记，并运行独立测试和引擎回归。
@@ -43,13 +43,13 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 
 - 目录扩容、封段和退役在状态写锁下完成。v0.3.1 用[原子操作](../docs/reads.md)固定缓存命中的槽位。未命中时仍先取状态锁再取缓存互斥锁。归还无需取得状态锁。禁止持缓存互斥锁回取状态锁。
 
-- `maintenance.serial` 串行化手动和后台维护。Writer 因容量触发检查点时通过 `building`、`io_active` 和 `thaw` 协调，不依赖维护线程释放串行锁。
+- `maintenance.serial` 串行化手动和后台维护。Writer 因容量触发检查点时通过 `building`、`io_active`、`pending` 和 `thaw` 协调，不依赖维护线程释放串行锁。
 - [持久根锁](../docs/reads.md) `root` 保护后端文件和目录的生命周期。Get 和 GC 的持久查询先释放状态锁，再取根读锁。检查点构建成功后先取得根写锁，再取得状态写锁。严禁持状态锁等待根锁。
 - `lock` 保护映射发布、段信息和打开的批次。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。v0.4.4 起，[直接复用 Batch](../docs/begin.md) 时调用线程同时持状态读锁和 `control`，状态统计也在这两把锁内读取开放批次数。段目录 pending 直接统计开放批次和待发布提交的引用。
 - [runtime.h](../src/engine/runtime.h) 中两个检查点相关的 `_locked` 函数均持写锁进入和返回，中途可能释放锁。调用后必须重新检查依赖的可变状态。
 
 ## 后续扩展
 
-改变组提交策略只动 Writer。改变回收收益估算只动 GC。新增记录类型时先定义编码、重放和校验语义，再接入写入端，并补齐重开、短尾、损坏和回收测试。上层对象如何拆分仍由业务决定。
+同步合并策略由 Flusher 负责，发布时机由 Writer 和 Publication 协调。改变回收收益估算只动 GC。新增记录类型时先定义编码、重放和校验语义，再接入写入端，并补齐重开、短尾、损坏和回收测试。上层对象如何拆分仍由业务决定。
 
 运行 `make check` 检查两套配置和[模块依赖表](../tools/check_modules.py)。跨文件内部函数用 `rsi_` 前缀，模块内函数用 `static`。检查覆盖头文件独立编译、目录依赖、公共符号归属、普通构建中可见的直接函数引用和依赖表中的环。另对 src 下的 C 源文件和头文件检查 batches、commits、history 三个字段的直接访问。该检查使用源码匹配，锁顺序、别名访问和指针寿命仍需代码审查及并发测试。

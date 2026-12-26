@@ -4,64 +4,19 @@
 #include "engine/channel.h"
 #include "transaction/commit.h"
 #include "transaction/batch.h"
-#include "base/budget.h"
-#include "storage/log.h"
 #include "base/io.h"
+#include "storage/log.h"
+#include "engine/publication.h"
 #include <assert.h>
 
-typedef struct {
-    channel_view *view;
-    reply *pending[COMMIT_GROUP_LIMIT];
-} group_replies;
-
-/* The Writer owns the immutable tail until it reacquires the state lock.
- * Keep checkpoints out of both early writes and commit synchronization.
- * An existing builder can install a new root, so stay locked in that case. */
-static rs_result flush_tail(rs_store *s, bool sync) {
-    if (s->maintenance.building)
-        return rsi_drain(s, sync);
-    if (s->failed)
-        return RS_IO;
-    rsi_writer_io_begin(s);
-    rs_result e = rsi_log_transfer(&s->log, sync);
-    rs_test_point(sync ? "publish-wait" : "tail-wait");
-    rsi_writer_io_end(s);
-    return rsi_log_complete(s, e);
-}
-
-static void sync_group(rs_store *s, group_replies *g, bool final) {
-    if (!rsi_commit_count(s))
-        return;
-    rs_test_point("before-commit-sync");
-    uint64_t start = rsi_now_ns();
-    if (flush_tail(s, true)) {
-        for (unsigned i = 0; i < rsi_commit_count(s); i++) {
-            assert(g->pending[i]);
-            g->pending[i]->rc = RS_UNKNOWN;
-        }
-        rsi_commit_release(s);
-    } else {
-        uint64_t elapsed = rsi_elapsed_ns(start);
-        s->writer.sync_ns += elapsed;
-        if (elapsed > s->writer.sync_max_ns)
-            s->writer.sync_max_ns = elapsed;
-        s->writer.synced_batches += rsi_commit_count(s);
-        rs_test_point("after-commit-sync");
-        rsi_commit_publish(s);
-        s->writer.sync_groups++;
-    }
-    /* A full group is settled even if the drain has more work. Keep
-     * ring storage pinned, but let these callers start their next batch. */
-    if (!final) {
-        rsi_channel_notify(s, g->view);
-        rs_test_point("group-replied");
-    }
-}
-
-static rs_result stage(rs_store *s, group_replies *g, rs_batch *b, reply *ack) {
+static rs_result stage(rs_store *s, publication *g, rs_batch *b, reply *ack) {
     size_t n = rsi_batch_size(b);
-    if (!rsi_commit_fits(s, n))
-        sync_group(s, g, false);
+    if (!rsi_commit_fits(s, n)) {
+        rsi_publication_fence(s, g);
+        rs_test_point("group-replied");
+        if (s->failed)
+            return RS_IO;
+    }
     if (n > s->format.delta_limit - s->index.active.used) {
         rsi_wait_for_snapshot_locked(s);
         if (s->failed)
@@ -72,13 +27,10 @@ static rs_result stage(rs_store *s, group_replies *g, rs_batch *b, reply *ack) {
                 return e;
         }
     }
-    rs_result e = rsi_batch_stage(b, &ack->value);
-    if (!e)
-        g->pending[rsi_commit_count(s) - 1] = ack;
-    return e;
+    return rsi_batch_stage(b, &ack->value);
 }
 
-static rs_result execute(rs_store *s, group_replies *g, space_sample *sample, const request *j,
+static rs_result execute(rs_store *s, publication *g, space_sample *sample, const request *j,
                          const void *data) {
     rs_batch *b = j->batch;
     switch (j->op) {
@@ -110,7 +62,7 @@ static rs_result execute(rs_store *s, group_replies *g, space_sample *sample, co
         e = rsi_batch_put(b, j->id, data, j->len, sample);
         /* The batch now owns the pending reference, even if transfer fails. */
         if (!e && s->log.buffered >= s->options.buffer_bytes)
-            e = flush_tail(s, false);
+            e = rsi_write_tail(s);
         if (!e && j->op == MOVE)
             e = rsi_batch_expect(b, j->id, j->arg);
         return e;
@@ -125,26 +77,28 @@ static rs_result execute(rs_store *s, group_replies *g, space_sample *sample, co
     }
 }
 
-static void process(rs_store *s, channel_view *view) {
-    /* No staged group may cross drains. */
-    assert(!rsi_commit_count(s));
-    group_replies group = {.view = view};
+static void process(rs_store *s, channel_view *view, publication *group) {
     space_sample sample = {0};
     const request *j;
     while ((j = rsi_channel_next(view))) {
-        rs_result e = execute(s, &group, &sample, j, j + 1);
+        rs_result e = execute(s, group, &sample, j, j + 1);
         /* execute may publish the preceding group before staging this
          * request. Only completed requests may enter the reply list. */
         if (j->ack) {
             j->ack->rc = e;
+            if (j->op == SUBMIT && rsi_commit_count(s)) {
+                rsi_publication_add(s, group, j->ack);
+                continue;
+            }
             j->ack->next = view->acks;
             view->acks = j->ack;
         } else if (e)
             rsi_batch_fail(j->batch, e);
-        if (rsi_commit_count(s) == COMMIT_GROUP_LIMIT)
-            sync_group(s, &group, false);
     }
-    sync_group(s, &group, true);
+    if (s->maintenance.waiters)
+        rsi_publication_fence(s, group);
+    else
+        rsi_publication_submit(s, group);
 }
 
 static bool expired(struct timespec end) {
@@ -157,16 +111,19 @@ void *rsi_writer_main(void *arg) {
     bool armed = false;
     struct timespec deadline = {0};
     channel_view view;
+    publication group = {0};
     while (rsi_channel_take(s, &view, armed ? &deadline : NULL)) {
         if (view.available)
             rs_test_point("writer-drained");
-        rs_test_point("drain-wait");
+        rs_test_point(view.completion ? "fence-wait" : "drain-wait");
         pthread_rwlock_wrlock(&s->lock);
         rs_test_point("writer-lock-start");
+        if (view.completion)
+            rsi_publication_collect(s, &group);
         if (s->log.buffered && expired(s->log.deadline))
-            flush_tail(s, false);
+            rsi_write_tail(s);
         if (view.available)
-            process(s, &view);
+            process(s, &view, &group);
         armed = s->log.buffered && !s->failed;
         deadline = s->log.deadline;
         rs_test_point("writer-lock-end");
@@ -174,5 +131,8 @@ void *rsi_writer_main(void *arg) {
         if (view.available)
             rsi_channel_release(s, &view);
     }
+    pthread_rwlock_wrlock(&s->lock);
+    rsi_publication_fence(s, &group);
+    pthread_rwlock_unlock(&s->lock);
     return NULL;
 }

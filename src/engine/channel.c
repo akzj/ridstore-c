@@ -66,18 +66,21 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     return rc;
 }
 
-/* False means shutdown. An empty view means the append timer expired. */
+/* False means shutdown. An empty view means the append timer expired or a sync completed. */
 bool rsi_channel_take(rs_store *s, channel_view *view, const struct timespec *deadline) {
     writer_state *w = &s->writer;
     pthread_mutex_lock(&s->control);
-    while (!w->queued && !w->stop) {
+    while (!w->queued && !w->stop && !w->completion) {
         if (!deadline)
             pthread_cond_wait(&w->ready, &s->control);
         else if (pthread_cond_timedwait(&w->ready, &s->control, deadline) == ETIMEDOUT)
             break;
     }
-    *view = (channel_view){
-        .ring = w->ring, .cursor = w->head, .wrap = w->wrap, .available = w->queued_bytes};
+    *view = (channel_view){.ring = w->ring,
+                           .cursor = w->head,
+                           .wrap = w->wrap,
+                           .available = w->queued_bytes,
+                           .completion = w->completion};
     bool run = w->queued || !w->stop;
     pthread_mutex_unlock(&s->control);
     return run;
@@ -99,17 +102,16 @@ const request *rsi_channel_next(channel_view *v) {
 
 /* Each reply lives on a caller's stack. Forget the list before any
  * caller can regain control and destroy its condition variable. */
-static void notify_locked(channel_view *view) {
-    for (reply *ack = view->acks; ack; ack = ack->next) {
+static void notify_locked(reply *acks) {
+    for (reply *ack = acks; ack; ack = ack->next) {
         ack->done = true;
         pthread_cond_signal(&ack->ready);
     }
-    view->acks = NULL;
 }
 
-void rsi_channel_notify(rs_store *s, channel_view *view) {
+void rsi_channel_notify(rs_store *s, reply *acks) {
     pthread_mutex_lock(&s->control);
-    notify_locked(view);
+    notify_locked(acks);
     pthread_mutex_unlock(&s->control);
 }
 
@@ -128,7 +130,8 @@ void rsi_channel_release(rs_store *s, channel_view *view) {
         w->head = w->wrap = 0;
     if (!w->queued)
         w->head = w->tail = 0;
-    notify_locked(view);
+    notify_locked(view->acks);
+    view->acks = NULL;
     pthread_cond_broadcast(&w->space);
     pthread_mutex_unlock(&s->control);
 }

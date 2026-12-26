@@ -18,10 +18,10 @@ CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 BASE_SRC = src/base/codec.c src/base/io.c src/base/budget.c
 MAP_SRC = $(BASE_SRC) src/mapping/delta.c src/mapping/mapping.c $(BACKEND_COMMON) src/mapping/$(MAPPING).c
-STORAGE_SRC = src/storage/segment.c src/storage/segment_cache.c src/storage/log.c \
+STORAGE_SRC = src/storage/flusher.c src/storage/segment.c src/storage/segment_cache.c src/storage/log.c \
               src/storage/manifest.c src/storage/admission.c src/storage/index.c
 TXN_SRC = src/transaction/allocator.c src/transaction/batch.c src/transaction/commit.c src/transaction/history.c
-ENGINE_SRC = src/engine/channel.c src/engine/writer.c src/engine/store.c src/engine/recovery.c \
+ENGINE_SRC = src/engine/publication.c src/engine/channel.c src/engine/writer.c src/engine/store.c src/engine/recovery.c \
              src/engine/checkpoint.c src/engine/gc.c src/engine/maintenance.c
 SRC = $(MAP_SRC) $(STORAGE_SRC) $(TXN_SRC) $(ENGINE_SRC) src/api/read.c src/api/write.c src/api/stats.c
 OBJ = $(SRC:src/%.c=$(OUT)/obj/%.o)

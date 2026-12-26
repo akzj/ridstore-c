@@ -24,7 +24,8 @@ bool rsi_commit_pending(const rs_store *s, uint64_t id) {
 }
 bool rsi_commit_fits(const rs_store *s, size_t count) {
     size_t total = count + s->commits.ends[s->commits.staged] / CHANGE_BYTES;
-    return total <= s->format.max_changes && total <= s->format.delta_limit - s->index.active.used;
+    return s->commits.staged < COMMIT_GROUP_LIMIT && total <= s->format.max_changes &&
+           total <= s->format.delta_limit - s->index.active.used;
 }
 rs_result rsi_commit_lookup(rs_store *s, uint64_t id, uint64_t *addr) {
     rs_test_point("commit-lookup");
@@ -142,17 +143,31 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
     return e;
 }
 
-void rsi_commit_publish(rs_store *s) {
-    for (unsigned i = 0; i < s->commits.staged; i++) {
+static void release_prefix(rs_store *s, unsigned count) {
+    commit_state *c = &s->commits;
+    uint32_t cut = c->ends[count], tail = c->ends[c->staged] - cut;
+    for (uint32_t pos = 0; pos < cut; pos += CHANGE_BYTES)
+        rsi_pending_release(&s->segments, rsi_u64(c->commit_buf + pos + 8));
+    c->staged -= count;
+    if (!c->staged)
+        return;
+    memmove(c->commit_buf, c->commit_buf + cut, tail);
+    memmove(c->prior_segments, c->prior_segments + cut / CHANGE_BYTES,
+            tail / CHANGE_BYTES * sizeof *c->prior_segments);
+    memmove(c->staged_ids, c->staged_ids + count, c->staged * sizeof *c->staged_ids);
+    for (unsigned i = 0; i <= c->staged; i++)
+        c->ends[i] = c->ends[i + count] - cut;
+}
+
+void rsi_commit_publish(rs_store *s, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
         uint32_t start = s->commits.ends[i];
         rsi_index_publish(s, s->commits.commit_buf + start, s->commits.ends[i + 1] - start,
                           s->commits.prior_segments + start / CHANGE_BYTES);
         rsi_remember(s, s->commits.staged_ids[i], s->index.seq);
     }
-    rsi_commit_release(s);
+    release_prefix(s, count);
 }
 void rsi_commit_release(rs_store *s) {
-    for (uint32_t pos = 0; pos < s->commits.ends[s->commits.staged]; pos += CHANGE_BYTES)
-        rsi_pending_release(&s->segments, rsi_u64(s->commits.commit_buf + pos + 8));
-    s->commits.staged = 0;
+    release_prefix(s, s->commits.staged);
 }

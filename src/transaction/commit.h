@@ -33,6 +33,6 @@ static inline uint64_t rsi_commit_visible_seq(const rs_store *s) {
 /* Writer only. Lookup includes staged changes in reverse submission order. */
 rs_result rsi_commit_lookup(rs_store *s, uint64_t id, uint64_t *addr);
 rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq);
-void rsi_commit_publish(rs_store *s);
+void rsi_commit_publish(rs_store *s, unsigned count);
 void rsi_commit_release(rs_store *s);
 #endif

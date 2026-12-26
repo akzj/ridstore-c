@@ -8,6 +8,7 @@
 #include "engine/channel.h"
 #include "base/budget.h"
 #include "storage/log.h"
+#include "storage/flusher.h"
 #include "base/io.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -40,6 +41,8 @@ static void release(rs_store *s) {
         close(s->dir);
     pthread_rwlock_destroy(&s->root);
     pthread_mutex_destroy(&s->maintenance.serial);
+    pthread_cond_destroy(&s->flusher.kick);
+    pthread_cond_destroy(&s->flusher.done);
     pthread_cond_destroy(&s->writer.ready);
     pthread_cond_destroy(&s->writer.space);
     pthread_cond_destroy(&s->maintenance.tick);
@@ -114,8 +117,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         free(s);
         return RS_IO;
     }
-    pthread_cond_t *conds[] = {&s->writer.ready, &s->writer.space, &s->maintenance.tick,
-                               &s->maintenance.thaw};
+    pthread_cond_t *conds[] = {&s->flusher.kick, &s->flusher.done,     &s->writer.ready,
+                               &s->writer.space, &s->maintenance.tick, &s->maintenance.thaw};
     for (size_t i = 0; i < sizeof conds / sizeof *conds; i++) {
         if (pthread_cond_init(conds[i], NULL)) {
             while (i)
@@ -186,6 +189,9 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         if (!e)
             rsi_cache_init(&s->index, options.mapping_cache_bytes);
 #endif
+        bool started = !e && !pthread_create(&s->flusher.thread, NULL, rsi_flusher_main, s);
+        if (!e && !started)
+            e = RS_IO;
         if (!e && pthread_create(&s->writer.thread, NULL, rsi_writer_main, s))
             e = RS_IO;
         else if (!e && options.maintenance_ms &&
@@ -197,6 +203,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
             pthread_join(s->writer.thread, NULL);
             e = RS_IO;
         }
+        if (e && started)
+            rsi_flusher_stop(s);
     }
     if (e)
         release(s);
@@ -230,6 +238,7 @@ rs_result rs_close(rs_store *s) {
     pthread_cond_signal(&s->writer.ready);
     pthread_mutex_unlock(&s->control);
     pthread_join(s->writer.thread, NULL);
+    rsi_flusher_stop(s);
     rs_result e = s->failed ? RS_IO : rsi_drain(s, true);
     release(s);
     return e;

@@ -26,15 +26,15 @@ static uint64_t now(clockid_t clock) {
 
 #ifdef RS_TESTING
 /* Producers keep private counters. With maintenance disabled all measured
- * writes and syncs run on the single Writer. Collect only after join. */
+ * Writer and Flusher may both perform syncs. Collect only after join. */
 typedef struct {
     uint64_t lock, space, copy, reads, copies;
 } producer_stats;
 static _Thread_local producer_stats *local;
 static _Thread_local uint64_t started;
 static struct {
-    uint64_t drains, encode, append, copies, admission, write_ns, sync_ns, reads, writes, syncs,
-        bytes;
+    uint64_t drains, encode, append, copies, admission, write_ns, reads, writes, bytes;
+    _Atomic uint64_t sync_ns, syncs;
 } writer;
 static _Atomic bool measuring;
 void rs_test_point(const char *p) {

@@ -14,8 +14,8 @@ static uint64_t locks, wait_start, hold_start, initial_wait, publish_wait, held;
 static bool publishing;
 void rs_test_point(const char *where) {
     if (!strcmp(where, "drain-wait") || !strcmp(where, "tail-wait") ||
-        !strcmp(where, "mapping-wait") || !strcmp(where, "publish-wait")) {
-        publishing = !strcmp(where, "publish-wait");
+        !strcmp(where, "mapping-wait") || !strcmp(where, "fence-wait")) {
+        publishing = !strcmp(where, "fence-wait");
         wait_start = now();
     } else if (!strcmp(where, "writer-lock-start")) {
         hold_start = now();
@@ -111,6 +111,9 @@ static void measure(rs_store *s, uint64_t first, unsigned batch) {
     while (ready < READERS) {
     }
 #ifdef RS_MIXED_PROFILE
+    /* Wait for the Writer to leave its last publication critical section. */
+    rs_stats st;
+    assert(!rs_status(s, &st));
     locks = initial_wait = publish_wait = held = 0;
     uint64_t begin = 0;
 #endif
@@ -143,6 +146,7 @@ static void measure(rs_store *s, uint64_t first, unsigned batch) {
     }
     double duration = (now() - start) / 1e9;
 #ifdef RS_MIXED_PROFILE
+    assert(!rs_status(s, &st));
     assert(seq);
     double us = 1e-3 / seq;
     printf("per_commit locks=%.2f begin_us=%.2f drain_wait_us=%.2f publish_wait_us=%.2f "

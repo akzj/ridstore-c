@@ -1,5 +1,6 @@
 #include "engine/internal.h"
 #include "storage/log.h"
+#include "storage/flusher.h"
 #include "storage/manifest.h"
 #include "base/budget.h"
 #include "base/io.h"
@@ -25,7 +26,9 @@ rs_result rsi_rotate(rs_store *s) {
      * Do not expose intermediate topology to readers or new checkpoints. */
     if (rotate)
         rsi_writer_io_begin(s);
-    rs_result e = rsi_segment_create(s->dir, &s->format, id, &fd);
+    rs_result e = rotate ? rsi_flusher_wait(s) : RS_OK;
+    if (!e)
+        e = rsi_segment_create(s->dir, &s->format, id, &fd);
     if (rotate) {
         if (!e) {
             uint8_t seal[SEAL_BYTES];
@@ -57,7 +60,7 @@ rs_result rsi_rotate(rs_store *s) {
     return rotate ? RS_OK : rsi_install(s, &s->index.base);
 }
 
-rs_result rsi_log_transfer(const log_state *log, bool sync) {
+static rs_result rsi_log_transfer(const log_state *log, bool sync) {
     if (log->buffered) {
         rs_test_point("buffer-write");
         rs_result e =
@@ -69,7 +72,7 @@ rs_result rsi_log_transfer(const log_state *log, bool sync) {
     return sync ? rsi_flush(log->fd) : RS_OK;
 }
 
-rs_result rsi_log_complete(rs_store *s, rs_result e) {
+static rs_result rsi_log_complete(rs_store *s, rs_result e) {
     if (e)
         s->failed = true;
     else if (s->log.buffered) {
@@ -82,7 +85,23 @@ rs_result rsi_log_complete(rs_store *s, rs_result e) {
 rs_result rsi_drain(rs_store *s, bool sync) {
     if (s->failed)
         return RS_IO;
+    if (sync && rsi_flusher_wait(s))
+        return rsi_log_complete(s, RS_IO);
     return rsi_log_complete(s, rsi_log_transfer(&s->log, sync));
+}
+
+rs_result rsi_write_tail(rs_store *s) {
+    if (s->maintenance.building)
+        return rsi_drain(s, false);
+    if (s->failed)
+        return RS_IO;
+    if (!s->log.buffered)
+        return RS_OK;
+    rsi_writer_io_begin(s);
+    rs_result e = rsi_log_transfer(&s->log, false);
+    rs_test_point("tail-wait");
+    rsi_writer_io_end(s);
+    return rsi_log_complete(s, e);
 }
 
 rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_t *addr) {
