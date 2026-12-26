@@ -1,0 +1,291 @@
+#include "ridstore.h"
+#include "inject.h"
+#include <assert.h>
+#include <stdio.h>
+
+#ifdef NDEBUG
+#error "Fault tests require assertions"
+#endif
+#define OK(expr) assert((expr) == RS_OK)
+static rs_store *s;
+static rs_options options;
+static char path[40];
+static unsigned serial, injections;
+static rs_batch *begin(void) {
+    rs_batch *b;
+    OK(rs_begin(s, &b));
+    return b;
+}
+static void update(char v, uint64_t seq) {
+    rs_batch *b = begin();
+    OK(rs_put(b, 1, &v, 1));
+    uint64_t actual;
+    OK(rs_commit(b, &actual));
+    assert(actual == seq);
+}
+static void audit(char v, bool deleted, uint64_t seq) {
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(!st.open_batches && !st.pinned_segments && st.commit_seq == seq);
+    assert(st.live_records == (deleted ? 1u : 2u));
+    char c;
+    size_t n = 1;
+    OK(rs_get(s, 1, &c, &n, NULL));
+    assert(n == 1 && c == v);
+    rs_result rc = rs_get(s, 2, &c, &n, NULL);
+    if (deleted)
+        assert(rc == RS_NOT_FOUND);
+    else
+        assert(rc == RS_OK && n == 1 && c == 'b');
+}
+static void close_store(rs_result expected) {
+    assert(rs_close(s) == expected);
+    s = NULL;
+    balanced();
+}
+static void reopen(void) {
+    OK(rs_open_ex(path, &options, &s));
+}
+/* Snapshot plus a later commit that references a Put in the preceding
+ * segment. RID 2 still lives only in the snapshot. */
+static void fixture(void) {
+    snprintf(path, sizeof path, "db-%u", ++serial);
+    OK(rs_create_ex(path, &options, &s));
+    rs_batch *b = begin();
+    uint64_t first;
+    OK(rs_allocate_range(b, 2, &first));
+    assert(first == 1);
+    OK(rs_put(b, 1, "a", 1));
+    OK(rs_put(b, 2, "b", 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_checkpoint(s));
+    update('c', 2);
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.active_segment == 2 && st.covered_seq == 1);
+}
+static void stopped(void) {
+    rs_batch *b = NULL;
+    assert(rs_begin(s, &b) == RS_IO && !b);
+    assert(rs_checkpoint(s) == RS_IO);
+    char c;
+    size_t n = 1;
+    assert(rs_get(s, 1, &c, &n, NULL) == RS_IO);
+    close_store(RS_IO);
+}
+static void verify(void) {
+    OK(rs_verify(path));
+    balanced();
+}
+/* Prove both continued service and durability of the next successful write. */
+static void resume_store(char v, bool deleted, uint64_t seq) {
+    audit(v, deleted, seq);
+    update('z', seq + 1);
+    OK(rs_checkpoint(s));
+    close_store(RS_OK);
+    verify();
+    reopen();
+    audit('z', deleted, seq + 1);
+    close_store(RS_OK);
+}
+static rs_result expected(enum fault kind) {
+    if (kind == ALLOC)
+        return RS_NOMEM;
+    if (kind == FULL)
+        return RS_NO_SPACE;
+    return RS_IO;
+}
+static bool recovery(enum fault kind, unsigned nth, bool offline) {
+    fixture();
+    close_store(RS_OK);
+    arm(kind, nth);
+    rs_result rc = offline ? rs_verify(path) : rs_open_ex(path, &options, &s);
+    bool fired = disarm();
+    assert(rc == (fired ? expected(kind) : RS_OK));
+    if (!offline && !fired)
+        close_store(RS_OK);
+    assert(!s);
+    balanced();
+    verify();
+    reopen();
+    resume_store('c', false, 2);
+    return fired;
+}
+static bool checkpoint(enum fault kind, unsigned nth) {
+    fixture();
+    arm(kind, nth);
+    rs_result rc = rs_checkpoint(s);
+    bool fired = disarm();
+    assert(rc == (fired ? expected(kind) : RS_OK));
+    /* Allocation of the sparse directory and delta precedes freezing.
+     * Manifest allocation happens after the freeze and requires reopen. */
+    if (fired && kind != FULL && !(kind == ALLOC && !frozen())) {
+        stopped();
+        reopen();
+    }
+    resume_store('c', false, 2);
+    return fired;
+}
+static bool rotate(enum fault kind, unsigned nth) {
+    fixture();
+    rs_batch *b = begin();
+    char value[256] = {0};
+    arm(kind, nth);
+    OK(rs_put(b, 1, value, sizeof value));
+    rs_result rc = rs_batch_wait(b);
+    bool fired = disarm();
+    assert(rc == (fired ? expected(kind) : RS_OK));
+    if (fired) {
+        assert(rs_abort(b) == RS_IO);
+        stopped();
+        reopen();
+    } else
+        OK(rs_abort(b));
+    resume_store('c', false, 2);
+    return fired;
+}
+static bool compact(enum fault kind, unsigned nth) {
+    fixture();
+    uint32_t retired;
+    arm(kind, nth);
+    rs_result rc = rs_compact(s, &retired);
+    bool fired = disarm();
+    if (!fired)
+        assert(rc == RS_OK && retired == 1 && relocated());
+    else {
+        assert(!retired);
+        assert(rc == (sync_pending() ? RS_UNKNOWN : expected(kind)));
+    }
+    /* A complete but unsynced relocation Commit is visible on reopen
+     * in the page cache. Its logical values must always be unchanged. */
+    uint64_t seq = 2 + (relocated() || (rc == RS_UNKNOWN && kind == SYNC));
+    rs_stats st;
+    rs_result status = rs_status(s, &st);
+    if (status == RS_IO) {
+        assert(fired);
+        stopped();
+        reopen();
+    } else {
+        assert(status == RS_OK && rc != RS_UNKNOWN);
+        audit('c', false, seq);
+        close_store(RS_OK);
+        reopen();
+    }
+    resume_store('c', false, seq);
+    return fired;
+}
+enum phase { OPEN_STORE, VERIFY_STORE, CHECKPOINT, ROTATE, COMPACT };
+static const char *const names[] = {"open", "verify", "checkpoint", "rotate", "compact"};
+static void sweep(enum phase phase, enum fault kind) {
+    for (unsigned nth = 1; nth <= 128; nth++) {
+        bool fired;
+        if (getenv("RS_FAULT_TRACE"))
+            fprintf(stderr, "%s fault=%d nth=%u\n", names[phase], kind, nth);
+        if (phase == COMPACT)
+            fired = compact(kind, nth);
+        else if (phase == ROTATE)
+            fired = rotate(kind, nth);
+        else if (phase == CHECKPOINT)
+            fired = checkpoint(kind, nth);
+        else
+            fired = recovery(kind, nth, phase == VERIFY_STORE);
+        if (!fired) {
+            assert(nth > 1);
+            injections += nth - 1;
+            return;
+        }
+    }
+    assert(!"fault sweep exceeded limit");
+}
+static void transaction(enum fault kind) {
+    fixture();
+    rs_batch *b = begin();
+    OK(rs_put(b, 1, "d", 1));
+    OK(rs_delete(b, 2));
+    OK(rs_batch_wait(b));
+    uint64_t seq = 999;
+    arm(kind, 1);
+    rs_result rc = rs_commit(b, &seq);
+    assert(disarm());
+    injections++;
+    if (kind == INTERRUPT || kind == SHORT_WRITE) {
+        assert(rc == RS_OK && seq == 3);
+        close_store(RS_OK);
+    } else {
+        assert(rc == RS_UNKNOWN && seq == 999);
+        stopped();
+    }
+    reopen();
+    /* Failed fsync leaves a complete record in this real filesystem's
+     * cache. Failed or partial pwrite leaves no complete Commit. */
+    if (kind == SYNC || kind == INTERRUPT || kind == SHORT_WRITE)
+        resume_store('d', true, 3);
+    else
+        resume_store('c', false, 2);
+}
+static void close_failure(enum fault kind) {
+    fixture();
+    rs_batch *b = begin();
+    OK(rs_put(b, 1, "x", 1));
+    OK(rs_abort(b));
+    arm(kind, 1);
+    close_store(RS_IO);
+    assert(disarm());
+    injections++;
+    reopen();
+    resume_store('c', false, 2);
+}
+static void retryable(void) {
+    fixture();
+    char c;
+    size_t n = 1;
+    arm(DESCRIPTOR, 1);
+    assert(rs_get(s, 2, &c, &n, NULL) == RS_IO && disarm());
+    audit('c', false, 2);
+    rs_batch *b = begin();
+    arm(FULL, 1);
+    OK(rs_put(b, 1, "x", 1));
+    assert(rs_batch_wait(b) == RS_NO_SPACE && disarm());
+    assert(rs_commit(b, NULL) == RS_NO_SPACE);
+    audit('c', false, 2);
+    OK(rs_checkpoint(s));
+    b = begin();
+    OK(rs_put(b, 1, "y", 1));
+    OK(rs_batch_wait(b));
+    arm(ALLOC, 1);
+    assert(rs_commit(b, NULL) == RS_NOMEM && disarm());
+    injections += 3;
+    resume_store('c', false, 2);
+}
+int main(int argc, char **argv) {
+    assert(argc == 2 && !chdir(argv[1]));
+    alarm(90);
+    options = rs_defaults();
+    options.maintenance_ms = 0;
+    options.flush_ms = 60000;
+    options.buffer_bytes = 4096;
+    options.max_open_segments = 1;
+    retryable();
+    close_failure(SYNC);
+    close_failure(WRITE);
+    transaction(WRITE);
+    transaction(PARTIAL);
+    transaction(SHORT_WRITE);
+    transaction(SYNC);
+    transaction(INTERRUPT);
+    for (enum phase phase = OPEN_STORE; phase <= COMPACT; phase++) {
+        unsigned before = injections;
+        sweep(phase, ALLOC);
+        sweep(phase, DESCRIPTOR);
+        if (phase != ROTATE)
+            sweep(phase, READ);
+        if (phase != VERIFY_STORE)
+            sweep(phase, SYNC);
+        if (phase >= CHECKPOINT)
+            sweep(phase, WRITE);
+        if (phase == CHECKPOINT || phase == COMPACT)
+            sweep(phase, FULL);
+        printf("%s: %u injections\n", names[phase], injections - before);
+    }
+    printf("faults PASS: %u injections, %u stores\n", injections, serial);
+}

@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent
+check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -174,3 +174,10 @@ concurrent: build/concurrent
 concurrent-tsan: | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=thread $(SRC) tests/concurrent.c -o build/concurrent-tsan
 	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/concurrent-tsan",d.name,sys.argv[1]],check=True)' "$(CONCURRENT_ROUNDS)"
+
+FAULT_SRC = tests/faults/inject.c tests/faults/driver.c
+.PHONY: faults
+build/faults: $(FAULT_SRC) tests/faults/hooks.h tests/faults/inject.h $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -include tests/faults/hooks.h $(SRC) $(FAULT_SRC) -o $@
+faults: build/faults
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/faults",d.name],check=True)'
