@@ -79,8 +79,9 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                 *live += n;
                 count++;
                 if (copy) {
-                    void *data = rsi_alloc(s, 1, r.len);
-                    if (!data) {
+                    /* Empty values still need checksum verification and relocation. */
+                    void *data = r.len ? rsi_alloc(s, 1, r.len) : NULL;
+                    if (r.len && !data) {
                         e = RS_NOMEM;
                         break;
                     }

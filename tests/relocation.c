@@ -60,7 +60,8 @@ static void prepare(void) {
         if (i % 64 == 0)
             OK(rs_begin(store, &b));
         OK(rs_allocate(b, &ids[i]));
-        OK(rs_put(b, ids[i], &i, sizeof i));
+        /* The last relocation group contains only an empty record. */
+        OK(rs_put(b, ids[i], &i, i == LIVE - 1 ? 0 : sizeof i));
         if (i % 64 == 63 || i + 1 == LIVE)
             OK(rs_commit(b, NULL));
     }
@@ -86,7 +87,9 @@ static void verify(void) {
             continue;
         }
         OK(e);
-        if (scenario == RACE && i == 0)
+        if (i == LIVE - 1)
+            assert(n == 0);
+        else if (scenario == RACE && i == 0)
             assert(n == 3 && !memcmp(&v, "new", 3));
         else
             assert(n == sizeof v && v == i);

@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency crash
+check: test check-modules relocation portable incremental channel-test space-test consistency crash state
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -156,3 +156,11 @@ build/crash: $(CRASH_SRC) tests/crash/hooks.h $(SRC) $(HEADERS) | build
 .PHONY: crash
 crash: build/crash
 	python3 tests/crash/model.py ./build/crash
+
+STATE_SEEDS ?= 1 16 42 20261225
+STATE_ROUNDS ?= 6
+.PHONY: state
+build/state: tests/state.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
+state: build/state
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./build/state",d.name+"/"+str(i),s,sys.argv[1]],check=True) for i,s in enumerate(sys.argv[2:])]' "$(STATE_ROUNDS)" $(STATE_SEEDS)
