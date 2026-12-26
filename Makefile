@@ -87,3 +87,9 @@ build/segmentbench: tests/readbench.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRIDSTORE_SEGMENT_SIZE=65536 -DRIDSTORE_MAX_RECORD_SIZE=4096 -DRIDSTORE_MAX_BATCH_MUTATIONS=128 $(SRC) $< -o $@
 segmentbench: build/segmentbench
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/segmentbench",d.name+"/db"],check=True)'
+
+.PHONY: readprofile
+build/readprofile: tests/readbench.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_PROFILE $(SRC) $< -o $@
+readprofile: build/readprofile
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/readprofile",d.name+"/db"],check=True)'

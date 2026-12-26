@@ -7,14 +7,19 @@
 #include <stdio.h>
 #include <unistd.h>
 
-/* The cache mutex serializes reference transitions, CLOCK and directory links.
- * Only state lock -> cache mutex is allowed. Unpin never needs the state lock. */
+/* High 32 bits identify the segment, low 32 bits count readers. A hit
+ * takes a reference only if the slot still names the requested segment.
+ * A zero tag blocks new pins while old readers finish retirement. */
 typedef struct segment_slot {
+    _Atomic uint64_t pins;
+    atomic_bool recent;
     int fd;
-    uint32_t id;
-    size_t readers;
-    bool recent, retired;
+    uint32_t id; /* Under the cache mutex, retained through retirement. */
 } segment_slot;
+
+static uint64_t tag(uint32_t id) {
+    return (uint64_t)id << 32;
+}
 
 rs_result rsi_segments_init(rs_store *s) {
     segment_directory *d = &s->segments;
@@ -24,6 +29,8 @@ rs_result rsi_segments_init(rs_store *s) {
         pthread_mutex_destroy(&d->mutex);
         return RS_IO;
     }
+    atomic_init(&d->hits, 0);
+    atomic_init(&d->notify, false);
     if (!s->verify) {
         d->slots = rsi_alloc(s, s->options.max_open_segments, sizeof(segment_slot));
         if (!d->slots) {
@@ -32,6 +39,10 @@ rs_result rsi_segments_init(rs_store *s) {
             return RS_NOMEM;
         }
         d->limit = s->options.max_open_segments;
+        for (uint32_t i = 0; i < d->limit; i++) {
+            atomic_init(&d->slots[i].pins, 0);
+            atomic_init(&d->slots[i].recent, false);
+        }
     }
     return RS_OK;
 }
@@ -56,9 +67,20 @@ rs_result rsi_segments_reserve(rs_store *s, uint32_t count) {
         capacity = d->capacity * 2;
     if (capacity > SIZE_MAX / sizeof *d->entries)
         return RS_NOMEM;
-    segment_entry *p = rsi_grow(s, d->entries, capacity * sizeof *p);
+    segment_entry *p = rsi_alloc(s, capacity, sizeof *p);
     if (!p)
         return RS_NOMEM;
+    /* Growth is exclusive under the state lock. Initialize each atomic
+     * explicitly rather than copying its object representation. */
+    for (size_t i = 0; i < capacity; i++) {
+        uint32_t handle = 0;
+        if (i < d->capacity) {
+            p[i].end = d->entries[i].end;
+            handle = atomic_load_explicit(&d->entries[i].handle, memory_order_relaxed);
+        }
+        atomic_init(&p[i].handle, handle);
+    }
+    rsi_free(d->entries);
     d->entries = p;
     d->capacity = capacity;
     return RS_OK;
@@ -68,7 +90,9 @@ static rs_result describe(rs_store *s, uint64_t addr, record_pin *out) {
     uint32_t id = addr >> 32, off = (uint32_t)addr;
     if (!id || id > s->log.seg || off < SEG_HEADER || off % 8)
         return RS_CORRUPT;
-    uint32_t end = id == s->log.seg ? s->log.end : s->segments.entries[id - 1].end;
+    /* Read-ahead must stop before the writer's unflushed tail. */
+    uint32_t end =
+        id == s->log.seg ? s->log.end - (uint32_t)s->log.buffered : s->segments.entries[id - 1].end;
     if (off > end || end - off < HEADER)
         return RS_CORRUPT;
     *out = (record_pin){.fd = -1, .end = end, .addr = addr};
@@ -88,13 +112,15 @@ rs_result rsi_segment_open(rs_store *s, uint64_t addr, record_pin *out) {
     return out->fd < 0 ? RS_IO : RS_OK;
 }
 
+/* Only the mutex owner can change fd or id. First invalidate the tag
+ * and establish that there are no readers. A delayed pin may still be
+ * examining the atomic fields, so never clear the entire slot. */
 static void discard(segment_directory *d, segment_slot *slot) {
     close(slot->fd);
-    *slot = (segment_slot){0};
+    slot->id = 0;
     d->open--;
 }
 
-/* Two passes give each unpinned entry one second chance. */
 static segment_slot *victim(segment_directory *d) {
     for (uint64_t n = 0; n < 2ull * d->limit; n++) {
         segment_slot *slot = d->slots + d->hand;
@@ -102,18 +128,69 @@ static segment_slot *victim(segment_directory *d) {
             d->hand = 0;
         if (!slot->id)
             return slot;
-        if (slot->readers)
+        uint64_t idle = tag(slot->id);
+        if (atomic_load(&slot->pins) != idle || atomic_exchange(&slot->recent, false))
             continue;
-        if (slot->recent) {
-            slot->recent = false;
+        if (!atomic_compare_exchange_strong(&slot->pins, &idle, 0))
             continue;
-        }
-        d->entries[slot->id - 1].handle = 0;
+        atomic_store(&d->entries[slot->id - 1].handle, 0);
         discard(d, slot);
         d->evictions++;
         return slot;
     }
     return NULL;
+}
+
+static bool try_pin(segment_directory *d, uint32_t id, record_pin *out) {
+    uint32_t handle = atomic_load(&d->entries[id - 1].handle);
+    if (!handle)
+        return false;
+    segment_slot *slot = &d->slots[handle - 1];
+    uint64_t state = atomic_load(&slot->pins);
+    rs_test_point("before-pin-cas");
+    while (state >> 32 == id && (uint32_t)state != UINT32_MAX) {
+        if (atomic_compare_exchange_weak(&slot->pins, &state, state + 1)) {
+            atomic_store_explicit(&slot->recent, true, memory_order_relaxed);
+            atomic_fetch_add_explicit(&d->hits, 1, memory_order_relaxed);
+            out->slot = slot;
+            out->fd = slot->fd;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Cache mutex held. Recheck after waiting for a competing fill. */
+static rs_result fill_slot(rs_store *s, uint32_t id, record_pin *out, uint64_t *epoch) {
+    segment_directory *d = &s->segments;
+    if (try_pin(d, id, out))
+        return RS_OK;
+    if (atomic_load(&d->entries[id - 1].handle))
+        return RS_LIMIT; /* Reader counter saturated. Never create a second slot. */
+    segment_slot *slot = victim(d);
+    if (!slot) {
+        /* Arm notifications before rechecking. A racing last unpin
+         * either makes a slot available or observes the flag. */
+        atomic_store(&d->notify, true);
+        slot = victim(d);
+    }
+    if (!slot) {
+        *epoch = d->epoch;
+        return RS_BUSY;
+    }
+    int fd = open_segment(s, id);
+    if (fd < 0)
+        return RS_IO;
+    slot->fd = fd;
+    slot->id = id;
+    atomic_store(&slot->recent, true);
+    atomic_store(&slot->pins, tag(id) + 1);
+    atomic_store(&d->entries[id - 1].handle, (uint32_t)(slot - d->slots) + 1);
+    d->open++;
+    d->misses++;
+    out->slot = slot;
+    out->fd = fd;
+    return RS_OK;
 }
 
 rs_result rsi_segment_pin(rs_store *s, uint64_t addr, record_pin *out, uint64_t *epoch) {
@@ -122,38 +199,14 @@ rs_result rsi_segment_pin(rs_store *s, uint64_t addr, record_pin *out, uint64_t 
         return e;
     uint32_t id = addr >> 32;
     segment_directory *d = &s->segments;
-    pthread_mutex_lock(&d->mutex);
-    if (!d->slots) { /* Offline verification never pins shared descriptors. */
-        pthread_mutex_unlock(&d->mutex);
+    if (!d->slots)
         return RS_INVALID;
-    }
-    segment_entry *entry = d->entries + id - 1;
-    segment_slot *slot = entry->handle ? &d->slots[entry->handle - 1] : NULL;
-    if (slot)
-        d->hits++;
-    else {
-        slot = victim(d);
-        if (!slot) {
-            *epoch = d->epoch;
-            pthread_mutex_unlock(&d->mutex);
-            return RS_BUSY;
-        }
-        int fd = open_segment(s, id);
-        if (fd < 0) {
-            pthread_mutex_unlock(&d->mutex);
-            return RS_IO;
-        }
-        *slot = (segment_slot){.fd = fd, .id = id};
-        entry->handle = (uint32_t)(slot - d->slots) + 1;
-        d->open++;
-        d->misses++;
-    }
-    slot->readers++;
-    slot->recent = true;
-    out->slot = slot;
-    out->fd = slot->fd;
+    if (try_pin(d, id, out))
+        return RS_OK;
+    pthread_mutex_lock(&d->mutex);
+    e = fill_slot(s, id, out, epoch);
     pthread_mutex_unlock(&d->mutex);
-    return RS_OK;
+    return e;
 }
 
 rs_result rsi_segment_wait(rs_store *s, uint64_t epoch, const struct timespec *deadline) {
@@ -169,11 +222,18 @@ rs_result rsi_segment_wait(rs_store *s, uint64_t epoch, const struct timespec *d
 
 void rsi_segment_unpin(rs_store *s, record_pin *pin) {
     segment_directory *d = &s->segments;
-    pthread_mutex_lock(&d->mutex);
     segment_slot *slot = pin->slot;
-    if (!--slot->readers) {
-        if (slot->retired)
-            discard(d, slot);
+    uint64_t before = atomic_fetch_sub(&slot->pins, 1);
+    if ((uint32_t)before != 1)
+        return;
+    /* For a live segment we no longer own the slot. Only a zero tag
+     * transfers the final close to this reader. */
+    if (before != 1 && !atomic_load(&d->notify))
+        return;
+    pthread_mutex_lock(&d->mutex);
+    if (before == 1)
+        discard(d, slot);
+    if (atomic_exchange(&d->notify, false)) {
         d->epoch++;
         pthread_cond_broadcast(&d->available);
     }
@@ -183,13 +243,11 @@ void rsi_segment_unpin(rs_store *s, record_pin *pin) {
 void rsi_segment_retire(rs_store *s, uint32_t id) {
     segment_directory *d = &s->segments;
     pthread_mutex_lock(&d->mutex);
-    uint32_t handle = d->entries[id - 1].handle;
+    uint32_t handle = atomic_exchange(&d->entries[id - 1].handle, 0);
     if (handle) {
         segment_slot *slot = &d->slots[handle - 1];
-        d->entries[id - 1].handle = 0;
-        if (slot->readers)
-            slot->retired = true;
-        else
+        uint64_t prior = atomic_fetch_and(&slot->pins, UINT32_MAX);
+        if (!(uint32_t)prior)
             discard(d, slot);
     }
     pthread_mutex_unlock(&d->mutex);
@@ -199,7 +257,7 @@ void rsi_segment_stats(rs_store *s, rs_stats *out) {
     segment_directory *d = &s->segments;
     pthread_mutex_lock(&d->mutex);
     out->open_segments = d->open;
-    out->segment_hits = d->hits;
+    out->segment_hits = atomic_load_explicit(&d->hits, memory_order_relaxed);
     out->segment_misses = d->misses;
     out->segment_evictions = d->evictions;
     out->segment_waits = d->waits;

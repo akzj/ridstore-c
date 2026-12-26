@@ -59,7 +59,8 @@ typedef struct {
 } maintenance_state;
 
 typedef struct {
-    uint32_t end, handle; /* 1-based slot index, zero when not cached */
+    uint32_t end;
+    _Atomic uint32_t handle; /* 1-based slot index, zero when not cached */
 } segment_entry;
 typedef struct {
     segment_entry *entries;
@@ -68,7 +69,9 @@ typedef struct {
     uint32_t hand, limit, open;
     pthread_mutex_t mutex;
     pthread_cond_t available;
-    uint64_t epoch, hits, misses, evictions, waits;
+    uint64_t epoch, misses, evictions, waits;
+    _Atomic uint64_t hits;
+    atomic_bool notify;
 } segment_directory;
 
 struct rs_store {

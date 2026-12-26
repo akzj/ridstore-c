@@ -346,11 +346,13 @@ static void cleanup(const char *path) {
     DIR *d = opendir(path);
     if (!d)
         return;
+    int fd = dirfd(d);
+    assert(fd >= 0);
     struct dirent *ent;
     while ((ent = readdir(d))) {
         if (ent->d_name[0] == '.')
             continue;
-        assert(!unlinkat(dirfd(d), ent->d_name, 0));
+        assert(!unlinkat(fd, ent->d_name, 0));
     }
     closedir(d);
     assert(!rmdir(path));
@@ -360,7 +362,10 @@ static void pause_point(const char *);
 static atomic_bool queued_wait;
 static _Atomic(const char *) crash_at;
 static _Atomic(const char *) inject;
+static _Thread_local unsigned reads;
 bool rs_test_fail(const char *point) {
+    if (!strcmp(point, "read"))
+        reads++;
     const char *name = atomic_load(&inject);
     return name && !strcmp(point, name) && atomic_compare_exchange_strong(&inject, &name, NULL);
 }
@@ -595,6 +600,19 @@ static void segment_cache(void) {
     assert(st.open_segments == 1 && st.segment_evictions == 3);
     OK(rs_close(s));
     OK(rs_verify("cache"));
+    /* Delay a hit between loading the tag and incrementing its count.
+     * Another reader reuses this same slot for a different segment. */
+    OK(rs_open_ex("cache", &o, &s));
+    check(s, 1, "old");
+    pause_on("before-pin-cas");
+    assert(!pthread_create(&held, NULL, reader, s));
+    wait_pause();
+    check(s, 2, "latest");
+    resume();
+    assert(!pthread_join(held, NULL));
+    OK(rs_status(s, &st));
+    assert(st.segment_misses == 3 && st.segment_evictions == 2);
+    OK(rs_close(s));
     o.max_open_segments = 0;
     OK(rs_open_ex("cache", &o, &s));
     check(s, 1, "old");
@@ -923,6 +941,61 @@ static void truncation(void) {
     cleanup("cut");
 }
 
+static void read_prefix(void) {
+    rs_store *s;
+    rs_options o = rs_defaults();
+    o.flush_ms = 60000;
+    o.maintenance_ms = 0;
+    OK(rs_create_ex("prefix", &o, &s));
+    rs_batch *b;
+    uint64_t id;
+    unsigned char data[4096], buf[4097];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (unsigned char)(i * 13);
+    const size_t lengths[] = {0, 1, 7, 255, 256, 257, 4096};
+    for (size_t k = 0; k < sizeof lengths / sizeof *lengths; k++) {
+        size_t n = lengths[k];
+        if (n > RIDSTORE_MAX_RECORD_SIZE)
+            continue;
+        OK(rs_begin(s, &b));
+        OK(rs_allocate(b, &id));
+        OK(rs_put(b, id, data, n));
+        OK(rs_commit(b, NULL));
+        memset(buf, 0xa5, sizeof buf);
+        if (n) {
+            size_t cap = n - 1;
+            assert(rs_get(s, id, buf, &cap, NULL) == RS_SMALL && cap == n);
+            for (size_t i = 0; i < n; i++)
+                assert(buf[i] == 0xa5);
+        }
+        size_t cap = sizeof buf;
+#ifdef RS_TESTING
+        reads = 0;
+#endif
+        OK(rs_get(s, id, buf, &cap, NULL));
+        assert(cap == n && !memcmp(buf, data, n) && buf[n] == 0xa5);
+#ifdef RS_TESTING
+        assert(reads == (n <= 256 ? 1u : 2u));
+#endif
+    }
+    /* Leave an unflushed Put behind a short committed record. */
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, id, data, 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, id, data, 2));
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.buffered_bytes);
+    size_t cap = sizeof buf;
+    OK(rs_get(s, id, buf, &cap, NULL));
+    assert(cap == 1 && buf[0] == data[0]);
+    OK(rs_abort(b));
+    OK(rs_close(s));
+    OK(rs_verify("prefix"));
+    cleanup("prefix");
+}
+
 static void checksums(void) {
     assert(rsi_crc(NULL, 0) == 0);
     assert(rsi_crc("123456789", 9) == 0xe3069283);
@@ -954,6 +1027,7 @@ int main(void) {
     backpressure();
     background();
 #endif
+    read_prefix();
     conflict();
     corruption();
     truncation();

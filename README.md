@@ -1,6 +1,6 @@
 # ridstore-c
 
-用纯 C 重新设计一个嵌入式记录存储引擎。v0.3.0 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。**升级时请用新头文件重新编译应用**，rs_options 和 rs_stats 已扩展，磁盘格式不变。参见[运行配置与实现边界](docs/v0.2.md)和[基础 API 用法](docs/v0.1.md)。
+用纯 C 重新设计一个嵌入式记录存储引擎。v0.3.1 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。本轮优化了[小记录读取与并发命中](docs/reads.md)。**从 v0.2 升级时请用新头文件重新编译应用**，rs_options 和 rs_stats 已扩展，磁盘格式不变。参见[运行配置与实现边界](docs/v0.2.md)和[基础 API 用法](docs/v0.1.md)。
 
 我们从一个简单的接口出发。应用拿着稳定的 64 位 ID 读写变长字节串，引擎可以在后台移动记录，应用无需更新引用。
 
@@ -17,6 +17,7 @@ make all
 ./build/basic "$(mktemp -d)/store"
 make check
 make readbench
+make readprofile
 make segmentbench
 make sanitize
 make tsan
