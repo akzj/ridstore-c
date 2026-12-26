@@ -13,11 +13,12 @@ typedef struct {
     reply *pending[COMMIT_GROUP_LIMIT];
 } group_replies;
 
-/* No checkpoint may freeze a cut between writing Commit and publishing its
- * mapping. During a snapshot build retain the original locked sync path. */
-static rs_result flush_group(rs_store *s) {
+/* The Writer owns the immutable tail until it reacquires the state lock.
+ * Keep checkpoints out of both early writes and commit synchronization.
+ * An existing builder can install a new root, so stay locked in that case. */
+static rs_result flush_tail(rs_store *s, bool sync) {
     if (s->maintenance.building)
-        return rsi_drain(s, true);
+        return rsi_drain(s, sync);
     if (s->failed)
         return RS_IO;
     pthread_mutex_lock(&s->control);
@@ -25,8 +26,8 @@ static rs_result flush_group(rs_store *s) {
     pthread_mutex_unlock(&s->control);
     rs_test_point("writer-lock-end");
     pthread_rwlock_unlock(&s->lock);
-    rs_result e = rsi_log_transfer(&s->log, true);
-    rs_test_point("publish-wait");
+    rs_result e = rsi_log_transfer(&s->log, sync);
+    rs_test_point(sync ? "publish-wait" : "tail-wait");
     pthread_rwlock_wrlock(&s->lock);
     rs_test_point("writer-lock-start");
     pthread_mutex_lock(&s->control);
@@ -41,7 +42,7 @@ static void sync_group(rs_store *s, group_replies *g) {
         return;
     rs_test_point("before-commit-sync");
     uint64_t start = rsi_now_ns();
-    if (flush_group(s)) {
+    if (flush_tail(s, true)) {
         for (unsigned i = 0; i < rsi_commit_count(s); i++) {
             assert(g->pending[i]);
             g->pending[i]->rc = RS_UNKNOWN;
@@ -107,14 +108,18 @@ static rs_result execute(rs_store *s, group_replies *g, space_sample *sample, co
     case ALLOCATE:
         return rsi_batch_allocate(b, (uint32_t)j->arg, &j->ack->value);
     case WRITE:
-        return rsi_batch_put(b, j->id, data, j->len, sample);
+    case MOVE:
+        e = rsi_batch_put(b, j->id, data, j->len, sample);
+        /* The batch now owns the pending reference, even if transfer fails. */
+        if (!e && s->log.buffered >= s->options.buffer_bytes)
+            e = flush_tail(s, false);
+        if (!e && j->op == MOVE)
+            e = rsi_batch_expect(b, j->id, j->arg);
+        return e;
     case DELETE_ID:
         return rsi_batch_delete(b, j->id);
     case EXPECT:
         return rsi_batch_expect(b, j->id, j->arg);
-    case MOVE:
-        e = rsi_batch_put(b, j->id, data, j->len, sample);
-        return e ? e : rsi_batch_expect(b, j->id, j->arg);
     case BARRIER:
         return RS_OK;
     default:
@@ -162,7 +167,7 @@ void *rsi_writer_main(void *arg) {
         pthread_rwlock_wrlock(&s->lock);
         rs_test_point("writer-lock-start");
         if (s->log.buffered && expired(s->log.deadline))
-            rsi_drain(s, false);
+            flush_tail(s, false);
         if (view.count)
             process(s, &view);
         armed = s->log.buffered && !s->failed;

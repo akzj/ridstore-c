@@ -16,7 +16,8 @@ static double now(void) {
 typedef struct {
     uint64_t start, total, calls, peak;
 } timer;
-static timer space, enqueue, append, held;
+static timer space, enqueue, append, held, transfer;
+static bool locked;
 static uint64_t nanos(void) {
     struct timespec ts;
 #ifdef CLOCK_MONOTONIC_RAW
@@ -46,10 +47,16 @@ void rs_test_point(const char *point) {
         enqueue.start = nanos();
     else if (!strcmp(point, "enqueue-copy-end"))
         stop(&enqueue);
-    else if (!strcmp(point, "writer-lock-start"))
+    else if (!strcmp(point, "writer-lock-start")) {
+        locked = true;
         held.start = nanos();
-    else if (!strcmp(point, "writer-lock-end"))
+    } else if (!strcmp(point, "writer-lock-end")) {
         stop(&held);
+        locked = false;
+    } else if (!strcmp(point, "buffer-write") && locked)
+        transfer.start = nanos();
+    else if (!strcmp(point, "buffer-write-end") && locked)
+        stop(&transfer);
 }
 bool rs_test_fail(const char *point) {
     (void)point;
@@ -74,7 +81,7 @@ int main(int argc, char **argv) {
     assert(!rs_commit(b, NULL));
 #ifdef RS_TESTING
     puts("bytes batch checks/put space_ns/put enqueue_copy_ns/put append_copy_ns/put "
-         "writer_lock_ns/put max_lock_us");
+         "writer_lock_ns/put max_lock_us locked_write_ns/put");
 #else
     puts("bytes batch put_ns/op begin_to_commit_ns/op");
 #endif
@@ -83,7 +90,7 @@ int main(int argc, char **argv) {
             double put_time = 0;
             int rounds = count == 1 ? 300 : 8192 / count;
 #ifdef RS_TESTING
-            space = enqueue = append = held = (timer){0};
+            space = enqueue = append = transfer = held = (timer){0};
 #else
             double start = now();
 #endif
@@ -100,9 +107,9 @@ int main(int argc, char **argv) {
 #ifdef RS_TESTING
             (void)put_time;
             double n = rounds * count;
-            printf("%zu %d %.4f %.1f %.1f %.1f %.1f %.1f\n", len, count, space.calls / n,
+            printf("%zu %d %.4f %.1f %.1f %.1f %.1f %.1f %.1f\n", len, count, space.calls / n,
                    space.total / n, enqueue.total / n, append.total / n, held.total / n,
-                   held.peak / 1000.);
+                   held.peak / 1000., transfer.total / n);
 #else
             double scale = 1e9 / (rounds * count);
             printf("%zu %d %.0f %.0f\n", len, count, put_time * scale, (now() - start) * scale);

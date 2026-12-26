@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
+static atomic_bool pause_write, at_write, fail_write;
 static atomic_bool hold, paused, fail_sync;
 static atomic_uint lookups, sorts;
 static atomic_uint writes, syncs, checks, drains;
@@ -36,8 +37,16 @@ void rs_test_point(const char *where) {
     }
 }
 bool rs_test_fail(const char *where) {
-    if (!strcmp(where, "write"))
+    if (!strcmp(where, "write")) {
         writes++;
+        if (pause_write) {
+            at_write = true;
+            while (pause_write)
+                tick();
+            at_write = false;
+            return atomic_exchange(&fail_write, false);
+        }
+    }
     if (!strcmp(where, "sync")) {
         syncs++;
         if (pause_sync) {
@@ -311,6 +320,45 @@ static void *checkpoint(void *arg) {
     return NULL;
 }
 
+/* Block an early Put transfer before pwrite. Readers still see the old
+ * address, and a checkpoint cannot consume the in-flight log tail. */
+static void early_write(const char *path, rs_options o, uint64_t id, bool fail, bool timer) {
+    o.buffer_bytes = timer ? 1024 : 40;
+    o.flush_ms = timer ? 5 : 60000;
+    rs_store *s;
+    rs_batch *b;
+    assert(!rs_open_ex(path, &o, &s));
+    uint64_t old = read_id(s, id, NULL), fresh = old + 1;
+    assert(!rs_begin(s, &b));
+    rs_stats before = stats(s);
+    checkpoint_waiting = false;
+    fail_write = fail;
+    pause_write = true;
+    assert(!rs_put(b, id, &fresh, sizeof fresh));
+    while (!at_write)
+        tick();
+    assert(read_id(s, id, NULL) == old);
+    rs_stats during = stats(s);
+    assert(during.buffered_bytes == 40 && during.buffer_writes == before.buffer_writes);
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, checkpoint, s));
+    while (!checkpoint_waiting)
+        tick();
+    assert(read_id(s, id, NULL) == old);
+    pause_write = false;
+    assert(!pthread_join(t, NULL));
+    assert(checkpoint_result == (fail ? RS_IO : RS_OK));
+    if (!fail) {
+        assert(read_id(s, id, NULL) == old);
+        assert(stats(s).buffer_writes == before.buffer_writes + 1);
+    }
+    assert(rs_commit(b, NULL) == (fail ? RS_IO : RS_OK));
+    assert(rs_close(s) == (fail ? RS_IO : RS_OK));
+    assert(!rs_open_ex(path, &o, &s));
+    assert(read_id(s, id, NULL) == (fail ? old : fresh));
+    assert(!rs_close(s));
+}
+
 /* Pause inside the actual sync call, after the commit bytes were written. */
 static void visibility(rs_store *s, uint64_t id) {
     job j = {0};
@@ -502,6 +550,10 @@ int main(int argc, char **argv) {
     failure(s, id);
     assert(!rs_verify(argv[1]));
     begin_window(argv[1], &o);
+    early_write(argv[1], o, id, false, false);
+    early_write(argv[1], o, id, false, true);
+    early_write(argv[1], o, id, true, false);
+    early_write(argv[1], o, id, true, true);
     assert(!rs_verify(argv[1]));
     puts("PASS channel (90 puts + 10 commits, 1 write, 1 sync)");
 }

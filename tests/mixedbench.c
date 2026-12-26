@@ -13,7 +13,8 @@ static uint64_t now(void);
 static uint64_t locks, wait_start, hold_start, initial_wait, publish_wait, held;
 static bool publishing;
 void rs_test_point(const char *where) {
-    if (!strcmp(where, "drain-wait") || !strcmp(where, "publish-wait")) {
+    if (!strcmp(where, "drain-wait") || !strcmp(where, "tail-wait") ||
+        !strcmp(where, "publish-wait")) {
         publishing = !strcmp(where, "publish-wait");
         wait_start = now();
     } else if (!strcmp(where, "writer-lock-start")) {
@@ -46,6 +47,11 @@ bool rs_test_fail(const char *where) {
 enum { SAMPLES = 65536 };
 #endif
 enum { READERS = 4, KEYS = 128 };
+static size_t value_bytes = sizeof(uint64_t);
+typedef struct {
+    uint64_t value;
+    unsigned char padding[4096 - sizeof(uint64_t)];
+} payload;
 typedef struct {
     rs_store *s;
     uint64_t first;
@@ -75,12 +81,13 @@ static void *run(void *arg) {
     for (int i = 0; i < SAMPLES; i++) {
         seed = seed * 1664525u + 1013904223u;
         unsigned key = seed >> 25;
-        uint64_t value;
-        size_t n = sizeof value;
+        payload data;
+        size_t n = value_bytes;
         uint64_t start = now();
-        assert(!rs_get(r->s, r->first + key, &value, &n, NULL));
+        assert(!rs_get(r->s, r->first + key, &data, &n, NULL));
         r->latency[i] = now() - start;
-        assert(n == sizeof value && value >= last[key] && value % KEYS == key);
+        uint64_t value = data.value;
+        assert(n == value_bytes && value >= last[key] && value % KEYS == key);
         last[key] = value;
     }
     finished++;
@@ -108,6 +115,7 @@ static void measure(rs_store *s, uint64_t first, unsigned batch) {
     uint64_t begin = 0;
 #endif
     uint64_t start = now(), seq = 0;
+    payload v = {0};
     go = true;
     while (finished < READERS) {
         rs_batch *b;
@@ -121,8 +129,8 @@ static void measure(rs_store *s, uint64_t first, unsigned batch) {
         seq++;
         for (unsigned j = 0; j < batch; j++) {
             unsigned k = (seq + j) % KEYS;
-            uint64_t v = seq * KEYS + k;
-            assert(!rs_put(b, first + k, &v, sizeof v));
+            v.value = seq * KEYS + k;
+            assert(!rs_put(b, first + k, &v, value_bytes));
         }
         assert(!rs_commit(b, NULL));
 #ifdef RS_MIXED_PACED
@@ -154,6 +162,8 @@ static void measure(rs_store *s, uint64_t first, unsigned batch) {
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
+    if (getenv("RS_MIXED_4K"))
+        value_bytes = sizeof(payload);
     rs_store *s;
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
@@ -164,8 +174,10 @@ int main(int argc, char **argv) {
         uint64_t first;
         assert(!rs_begin(s, &b));
         assert(!rs_allocate_range(b, KEYS, &first));
-        for (uint64_t i = 0; i < KEYS; i++)
-            assert(!rs_put(b, first + i, &i, sizeof i));
+        for (uint64_t i = 0; i < KEYS; i++) {
+            payload initial = {.value = i};
+            assert(!rs_put(b, first + i, &initial, value_bytes));
+        }
         assert(!rs_commit(b, NULL));
         measure(s, first, batch);
     }

@@ -48,6 +48,7 @@ rs_result rsi_log_transfer(const log_state *log, bool sync) {
         rs_test_point("buffer-write");
         rs_result e =
             rsi_transfer(log->fd, log->buffer, log->buffered, log->end - log->buffered, true);
+        rs_test_point("buffer-write-end");
         if (e)
             return e;
     }
@@ -103,7 +104,8 @@ rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_
     s->log.buffered += n;
     if (addr)
         *addr = a;
-    if (sync || s->log.buffered >= s->options.buffer_bytes) {
+    /* Put threshold writes belong to the Writer after Batch pins the address. */
+    if (sync || (r.type != PUT && s->log.buffered >= s->options.buffer_bytes)) {
         rs_result e = rsi_drain(s, sync);
         if (e)
             return r.type == COMMIT ? RS_UNKNOWN : e;
