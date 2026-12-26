@@ -27,6 +27,7 @@ bool rsi_commit_fits(const rs_store *s, size_t count) {
     return total <= s->format.max_changes && total <= s->format.delta_limit - s->index.active.used;
 }
 rs_result rsi_commit_lookup(rs_store *s, uint64_t id, uint64_t *addr) {
+    rs_test_point("commit-lookup");
     /* Only the Writer sees pending commits. Newer runs shadow older ones,
      * including tombstones. Each run is already sorted for recovery. */
     for (unsigned i = s->commits.staged; i; i--) {
@@ -59,13 +60,22 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
         return RS_IO;
     if (UINT64_MAX - s->index.seq <= s->commits.staged)
         return RS_LIMIT;
-    if (b->count > 1)
-        qsort(b->items, b->count, sizeof *b->items, compare);
+    /* Allocation ranges arrive in RID order, even with interleaved batches. */
+    for (size_t i = 1; i < b->count; i++) {
+        if (b->items[i - 1].change.id > b->items[i].change.id) {
+            rs_test_point("commit-sort");
+            qsort(b->items, b->count, sizeof *b->items, compare);
+            break;
+        }
+    }
     if (b->checks > 1)
         qsort(b->conditions, b->checks, sizeof(entry), compare);
     /* Merge both sets so a guarded write needs only one lookup. */
     size_t c = 0;
     uint32_t offset = s->commits.ends[s->commits.staged];
+    /* Only ends[staged] exposes encoded bytes. A rejected prefix is scratch
+     * and never transfers any Put references out of the batch. */
+    uint8_t *p = s->commits.commit_buf + offset;
     uint32_t n = 0;
     for (size_t i = 0; i < b->count || c < b->checks;) {
         mutation *m = i < b->count ? b->items + i : NULL;
@@ -80,10 +90,14 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
             c++;
         if (!cond && !m->changed)
             continue;
-        uint64_t old;
-        rs_result status = rsi_commit_lookup(s, m ? m->change.id : cond->id, &old);
-        if (status)
-            return status;
+        /* Only this batch can create its freshly issued IDs. Another batch
+         * can stage a delete, but the prior address is still zero. */
+        uint64_t old = 0;
+        if (!m || !m->allocated) {
+            rs_result status = rsi_commit_lookup(s, m ? m->change.id : cond->id, &old);
+            if (status)
+                return status;
+        }
         /* Relocations are independent copies. Only encode those still current.
          * A user batch must always pass every condition or fail as a whole. */
         if (b->relocation) {
@@ -98,6 +112,8 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
         if (!m || !m->changed)
             continue;
         s->commits.prior_segments[(offset + n) / CHANGE_BYTES] = old >> 32;
+        rsi_set64(p + n, m->change.id);
+        rsi_set64(p + n + 8, m->change.addr);
         n += CHANGE_BYTES;
     }
     if (!n)
@@ -105,15 +121,6 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
     rs_result e = rsi_index_reserve(s, (offset + n) / CHANGE_BYTES);
     if (e)
         return e;
-    uint8_t *p = s->commits.commit_buf + offset;
-    uint32_t pos = 0;
-    for (size_t i = 0; i < b->count; i++) {
-        if (!b->items[i].changed)
-            continue;
-        rsi_set64(p + pos, b->items[i].change.id);
-        rsi_set64(p + pos + 8, b->items[i].change.addr);
-        pos += CHANGE_BYTES;
-    }
     uint64_t next = s->index.seq + s->commits.staged + 1;
     e = rsi_append(s, (record){COMMIT, n, b->id, next}, p, false, NULL);
     if (!e) {

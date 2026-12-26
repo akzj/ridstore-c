@@ -9,12 +9,17 @@
 #include <unistd.h>
 
 static atomic_bool hold, paused, fail_sync;
+static atomic_uint lookups, sorts;
 static atomic_uint writes, syncs, checks, drains;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "commit-lookup"))
+        lookups++;
+    if (!strcmp(where, "commit-sort"))
+        sorts++;
     if (!strcmp(where, "checkpoint-wait"))
         checkpoint_waiting = true;
     if (!strcmp(where, "space-start"))
@@ -99,6 +104,7 @@ static uint64_t mixed(rs_store *s) {
     }
     rs_batch *guard = freeze(s);
     rs_stats before = stats(s);
+    lookups = sorts = 0;
     checks = 0;
     writes = syncs = 0;
     for (int i = 0; i < 90; i++) {
@@ -119,6 +125,7 @@ static uint64_t mixed(rs_store *s) {
     rs_stats after = stats(s);
     assert(after.synced_batches - before.synced_batches == 10 &&
            after.group_sync_ns >= after.group_sync_max_ns);
+    assert(!lookups && !sorts);
     assert(checks == 2); /* Separate guard drain, then all 90 business Puts. */
     assert(after.sync_groups == before.sync_groups + 1 &&
            after.buffer_writes == before.buffer_writes + 1);
@@ -127,6 +134,57 @@ static uint64_t mixed(rs_store *s) {
         assert(read_id(s, ids[i], NULL) == ids[i]);
     assert(!rs_abort(guard));
     return ids[0];
+}
+static uint64_t allocated_conditions(rs_store *s, uint64_t existing) {
+    job jobs[4] = {0};
+    for (unsigned i = 0; i < 4; i++)
+        assert(!rs_begin(s, &jobs[i].b));
+    rs_token token;
+    read_id(s, existing, &token);
+    uint64_t first, rejected, last;
+    assert(!rs_allocate_range(jobs[1].b, 3, &first));
+    assert(!rs_allocate_range(jobs[2].b, 2, &rejected));
+    assert(!rs_allocate(jobs[3].b, &last));
+    rs_batch *guard = freeze(s);
+    lookups = sorts = 0;
+    /* Earlier tombstone, fresh create, then conflict after encoding one item. */
+    assert(!rs_delete(jobs[0].b, first));
+    submit(s, jobs, 3);
+    assert(!rs_expect(jobs[1].b, first, NULL));
+    assert(!rs_put(jobs[1].b, first + 2, &first, sizeof first));
+    assert(!rs_put(jobs[1].b, first, &first, sizeof first));
+    submit(s, jobs + 1, 7);
+    assert(!rs_put(jobs[2].b, rejected, &first, sizeof first));
+    assert(!rs_put(jobs[2].b, rejected + 1, &first, sizeof first));
+    assert(!rs_expect(jobs[2].b, rejected + 1, &token));
+    submit(s, jobs + 2, 11);
+    /* Reuse the rejected scratch prefix in the same drain. */
+    assert(!rs_put(jobs[3].b, last, &last, sizeof last));
+    submit(s, jobs + 3, 13);
+    hold = false;
+    done(jobs, RS_OK);
+    done(jobs + 1, RS_OK);
+    done(jobs + 2, RS_CONFLICT);
+    done(jobs + 3, RS_OK);
+    assert(jobs[3].seq == jobs[1].seq + 1);
+    assert(read_id(s, last, NULL) == last);
+    assert(lookups == 1 && !sorts);
+    assert(read_id(s, first, NULL) == first);
+    assert(read_id(s, first + 2, NULL) == first);
+    size_t n = 0;
+    assert(rs_get(s, rejected, NULL, &n, NULL) == RS_NOT_FOUND);
+    assert(!rs_abort(guard));
+
+    /* An old key following a range must still be sorted and validated. */
+    rs_batch *b;
+    uint64_t fresh;
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate(b, &fresh));
+    assert(!rs_put(b, fresh, &fresh, sizeof fresh));
+    assert(!rs_delete(b, first + 2));
+    assert(!rs_commit(b, NULL));
+    assert(sorts == 1 && lookups == 2);
+    return first;
 }
 static void conditions(rs_store *s, uint64_t id) {
     job jobs[3] = {0};
@@ -420,6 +478,7 @@ int main(int argc, char **argv) {
     assert(!rs_abort(b));
     uint64_t id = mixed(s);
     assert(id == 3073);
+    uint64_t created = allocated_conditions(s, id);
     conditions(s, id);
     staged_delete(s, id + 2);
     split_group(s);
@@ -430,6 +489,10 @@ int main(int argc, char **argv) {
     assert(!rs_verify(argv[1]));
     o.queue_bytes = 31;
     assert(!rs_open_ex(argv[1], &o, &s));
+    assert(read_id(s, created, NULL) == created);
+    size_t n = 0;
+    assert(rs_get(s, created + 2, NULL, &n, NULL) == RS_NOT_FOUND);
+    assert(rs_get(s, created + 3, NULL, &n, NULL) == RS_NOT_FOUND);
     byte_limit(s, id);
     assert(read_id(s, id, NULL) == id + 1);
     visibility(s, id);
