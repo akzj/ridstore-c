@@ -16,11 +16,14 @@ static inline uint64_t rsi_backend_bytes(const backend_state *base, uint64_t cha
     /* A dense page can split into two sparse pages during a merge. */
     return (2ull * base->pages + (changes + ITEMS - 1) / ITEMS) * PAGE;
 #elif defined(RSI_RADIX)
-    return (base->pages + changes) * PAGE;
+    return (base->pages + base->extra_leaves + changes) * PAGE;
 #else
     return (base->pages + (changes + ITEMS - 1) / ITEMS) * PAGE;
 #endif
 }
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+void rsi_cache_init(rs_store *s);
+#endif
 void rsi_backend_name(char path[32], uint64_t generation);
 rs_result rsi_backend_open(rs_store *s);
 rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *addr);

@@ -11,11 +11,13 @@ enum { MAX_RUNS = 8 };
 typedef struct {
     uint64_t key;
     uint32_t crc;
+    uint32_t extra; /* consecutive additional Radix prefixes */
 } fence;
 typedef struct {
+    rs_store *owner;
     int fd;
     uint32_t pages, header_crc;
-    uint64_t gen, covered, last;
+    uint64_t gen, covered, last, extra_leaves;
     fence *index;
 #ifdef RSI_LSM
     uint64_t *filters;
@@ -26,6 +28,12 @@ typedef struct run_set {
     bool borrowed;
     run files[MAX_RUNS];
 } run_set;
+typedef struct cache_page {
+    atomic_bool busy;
+    uint64_t gen;
+    uint32_t number;
+    uint8_t data[PAGE];
+} cache_page;
 static inline uint32_t lower(const run *r, uint64_t key) {
     uint32_t l = 0, h = r->pages;
     while (l < h) {
@@ -47,6 +55,40 @@ static inline rs_result read_block(const run *r, uint32_t i, uint8_t *buf) {
     if (crc != r->index[i].crc || crc != rsi_crc(buf, PAGE) || rsi_u64(buf) != r->index[i].key)
         return RS_CORRUPT;
     return RS_OK;
+}
+/* Immutable generation numbers are unique within a store. Contention
+ * bypasses the slot. Never hold it across an I/O or a checksum. */
+static inline rs_result point_block(const run *r, uint32_t i, uint8_t *buf) {
+    rs_store *s = r->owner;
+    if (!s->cache)
+        return read_block(r, i, buf);
+    cache_page *p = &s->cache[(r->gen * UINT64_C(11400714819323198485) + i) % s->cache_slots];
+    if (!atomic_exchange(&p->busy, true)) {
+        bool hit = p->gen == r->gen && p->number == i;
+        if (hit)
+            memcpy(buf, p->data, PAGE);
+        atomic_store(&p->busy, false);
+        if (hit) {
+            atomic_fetch_add(&s->mapping_hits, 1);
+            return RS_OK;
+        }
+    }
+    atomic_fetch_add(&s->mapping_misses, 1);
+    rs_result e = read_block(r, i, buf);
+    if (!e && !atomic_exchange(&p->busy, true)) {
+        p->gen = r->gen;
+        p->number = i;
+        memcpy(p->data, buf, PAGE);
+        atomic_store(&p->busy, false);
+    }
+    return e;
+}
+static inline fence make_fence(const uint8_t *p, uint32_t crc) {
+    fence f = {.key = rsi_u64(p), .crc = crc};
+#ifdef RSI_RADIX
+    f.extra = rsi_u32(p + 8) >> 16;
+#endif
+    return f;
 }
 typedef struct {
     rs_store *owner;
@@ -80,7 +122,8 @@ static inline rs_result emit_block(run_writer *w, uint8_t *buf) {
     rsi_set32(buf + 12, 0);
     uint32_t crc = rsi_crc(buf, PAGE);
     rsi_set32(buf + 12, crc);
-    r->index[r->pages] = (fence){rsi_u64(buf), crc};
+    r->index[r->pages] = make_fence(buf, crc);
+    r->extra_leaves += r->index[r->pages].extra;
     rs_test_point("snapshot-page");
     if (!w->buf)
         return rsi_transfer(r->fd, buf, PAGE, PREFIX + (off_t)r->pages++ * PAGE, true);

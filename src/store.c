@@ -45,6 +45,7 @@ static void release(rs_store *s) {
     pthread_mutex_destroy(&s->control);
     pthread_rwlock_destroy(&s->lock);
     rsi_batch_dispose(s);
+    rsi_free(s->cache);
     rsi_free(s->txn.history);
     rsi_free(s->txn.commit_buf);
     rsi_free(s->txn.prior_segments);
@@ -71,6 +72,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     s->log.fd = s->dir = s->base.fd = -1;
     s->verify = verify;
     atomic_init(&s->budget.bytes, 0);
+    atomic_init(&s->mapping_hits, 0);
+    atomic_init(&s->mapping_misses, 0);
     atomic_init(&s->maintenance.scans, 0);
     atomic_init(&s->maintenance.scan_bytes, 0);
     atomic_init(&s->maintenance.copy_bytes, 0);
@@ -165,6 +168,10 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
             e = rsi_checkpoint_locked(s, 0);
             pthread_rwlock_unlock(&s->lock);
         }
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+        if (!e)
+            rsi_cache_init(s);
+#endif
         if (!e && pthread_create(&s->writer.thread, NULL, rsi_writer_main, s))
             e = RS_IO;
         else if (!e && options.maintenance_ms &&

@@ -48,6 +48,7 @@ typedef struct {
     int fd;
 #if defined(RSI_RADIX) || defined(RSI_LSM)
     struct run_set *set;
+    uint64_t extra_leaves;
 #else
     uint64_t last_id, *first;
     uint8_t *checksums; /* LE page CRCs in the same allocation as first. */
@@ -103,6 +104,9 @@ struct rs_store {
     log_state log;
     segment_directory segments;
     backend_state base;
+    struct cache_page *cache;
+    size_t cache_slots;
+    _Atomic uint64_t mapping_hits, mapping_misses;
     struct {
         delta_table active, frozen;
         uint64_t seq;

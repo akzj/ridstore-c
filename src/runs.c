@@ -6,6 +6,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+void rsi_cache_init(rs_store *s) {
+    size_t n = s->options.mapping_cache_bytes / sizeof(cache_page);
+    if (!n)
+        return;
+    s->cache = rsi_alloc(s, n, sizeof(cache_page));
+    if (!s->cache)
+        return;
+    s->cache_slots = n;
+    for (size_t i = 0; i < n; i++)
+        atomic_init(&s->cache[i].busy, false);
+}
+
 void rsi_backend_name(char p[32], uint64_t gen) {
     snprintf(p, 32, "map-%016llx", (unsigned long long)gen);
 }
@@ -117,14 +129,19 @@ static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, 
     struct stat st;
     if (fstat(r->fd, &st))
         return RS_IO;
+    r->owner = s;
     r->gen = gen;
     r->covered = rsi_u64(h + 32);
     r->pages = rsi_u32(h + 40);
     r->header_crc = rsi_u32(h + 60);
     *parent = rsi_u32(h + 52);
     *more = rsi_u32(h + 48) != 0;
-    if (memcmp(h, RSI_FORMAT_TAG "01", 8) || memcmp(h + 8, s->format.uuid, 16) ||
-        rsi_u64(h + 24) != gen || r->header_crc != rsi_crc(h, 60) ||
+    bool known = !memcmp(h, RSI_FORMAT_TAG "01", 8);
+#ifdef RSI_RADIX
+    known = known || !memcmp(h, RSI_FORMAT_TAG "02", 8);
+#endif
+    if (!known || memcmp(h + 8, s->format.uuid, 16) || rsi_u64(h + 24) != gen ||
+        r->header_crc != rsi_crc(h, 60) ||
         (head ? r->covered != s->base.covered : expected != r->header_crc) || rsi_u32(h + 48) > 1 ||
         (*more && gen == 1) || (!*more && *parent) || st.st_size != PREFIX + (off_t)r->pages * PAGE)
         return RS_CORRUPT;
@@ -147,11 +164,14 @@ static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, 
         rsi_set32(p + 12, 0);
         if (crc != rsi_crc(p, PAGE) || rsi_run_validate(p, &last, s->base.reserved_rid))
             return RS_CORRUPT;
-        r->index[i] = (fence){rsi_u64(p), crc};
+        r->index[i] = make_fence(p, crc);
+        r->extra_leaves += r->index[i].extra;
 #ifdef RSI_LSM
         rsi_filter_add(r, i, p);
 #endif
     }
+    if ((h[7] == '2') != (r->extra_leaves != 0))
+        return RS_CORRUPT;
     r->last = last;
     return index_crc(r) == rsi_u32(h + 44) ? RS_OK : RS_CORRUPT;
 }
@@ -176,6 +196,7 @@ rs_result rsi_backend_open(rs_store *s) {
         if ((i && r->covered > set->files[i - 1].covered) || r->pages > UINT32_MAX - b->pages)
             return RS_CORRUPT;
         b->pages += r->pages;
+        b->extra_leaves += r->extra_leaves;
     }
     visitor v = {s, false, 0};
     return rsi_run_walk(set, inspect, &v);
@@ -193,6 +214,7 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
     r->fd = openat(in->dir, path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (r->fd < 0)
         return RS_IO;
+    r->owner = in->owner;
     r->gen = out->generation;
     r->covered = out->covered;
     run_writer w = {.owner = in->owner, .dest = r, .buf = in->output};
@@ -203,6 +225,9 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
         return e;
     uint8_t h[PREFIX] = {0};
     memcpy(h, RSI_FORMAT_TAG "01", 8);
+    if (r->extra_leaves)
+        h[7] = '2';
+    out->extra_leaves = r->extra_leaves;
     memcpy(h + 8, in->uuid, 16);
     rsi_set64(h + 24, r->gen);
     rsi_set64(h + 32, r->covered);
@@ -213,6 +238,7 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
         if (out->pages > UINT32_MAX - in->base->pages)
             return RS_LIMIT;
         out->pages += in->base->pages;
+        out->extra_leaves += in->base->extra_leaves;
         rsi_set32(h + 48, 1);
         rsi_set32(h + 52, old->files[0].header_crc);
     }

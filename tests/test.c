@@ -1132,6 +1132,46 @@ static void checksums(void) {
     }
 }
 
+static void packed(void) {
+#ifdef RSI_RADIX
+    if (RIDSTORE_MAX_BATCH_MUTATIONS < 4080)
+        return;
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    o.mapping_cache_bytes = 8192;
+    rs_store *s;
+    rs_batch *b;
+    uint64_t first;
+    OK(rs_create_ex("packed", &o, &s));
+    OK(rs_begin(s, &b));
+    OK(rs_allocate_range(b, 4080, &first));
+    for (unsigned i = 0; i < 8; i++)
+        OK(rs_put(b, first + 510 * i, "v", 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_checkpoint(s));
+    struct stat st;
+    assert(!stat("packed/map-0000000000000001", &st) && st.st_size == 64 + 4096);
+    check(s, 1, "v");
+    check(s, 511, "v");
+    rs_stats stats;
+    OK(rs_status(s, &stats));
+    assert(stats.mapping_hits && stats.mapping_misses);
+    OK(rs_begin(s, &b));
+    OK(rs_delete(b, 1));
+    OK(rs_delete(b, 511));
+    OK(rs_put(b, 1021, "z", 1));
+    OK(rs_commit(b, NULL));
+    for (int i = 0; i < 9; i++)
+        OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    OK(rs_verify("packed"));
+    OK(rs_open_ex("packed", &o, &s));
+    for (unsigned i = 0; i < 8; i++)
+        check(s, first + 510 * i, i < 2 ? NULL : i == 2 ? "z" : "v");
+    OK(rs_close(s));
+    cleanup("packed");
+#endif
+}
 static void scattered(void) {
     if (RIDSTORE_MAX_BATCH_MUTATIONS < 512 || RIDSTORE_MAX_BATCH_CONDITIONS < 512)
         return;
@@ -1274,6 +1314,7 @@ int main(void) {
     corruption();
     truncation();
     model();
+    packed();
     scattered();
     history();
     guards();

@@ -67,7 +67,7 @@ rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *a
         if (r->filters && !bloom(r->filters + i * WORDS, id, false))
             continue;
         uint8_t p[PAGE];
-        rs_result e = read_block(r, i, p);
+        rs_result e = point_block(r, i, p);
         if (e)
             return e;
         uint32_t lo = 0, hi = count(p);

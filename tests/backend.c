@@ -22,12 +22,16 @@ static void audit(rs_store *s) {
     rs_stats st;
     OK(rs_status(s, &st));
     assert(st.live_records == live);
+#if defined(RSI_LSM) || defined(RSI_RADIX)
+    assert(st.mapping_hits && st.mapping_misses);
+#endif
     printf("%llu %llu\n", (unsigned long long)st.commit_seq, (unsigned long long)live);
 }
 int main(int argc, char **argv) {
     assert(argc == 3);
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
+    o.mapping_cache_bytes = 65536;
     rs_store *s;
     if (!strcmp(argv[1], "reject")) {
         assert(rs_open(argv[2], &s) == RS_INCOMPATIBLE && !s);

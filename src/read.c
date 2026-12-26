@@ -66,6 +66,8 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.buffered_bytes = s->log.buffered;
     st.memory_bytes = atomic_load(&s->budget.bytes);
     st.buffer_writes = s->log.writes;
+    st.mapping_hits = atomic_load(&s->mapping_hits);
+    st.mapping_misses = atomic_load(&s->mapping_misses);
     st.space_available = s->budget.available;
     st.space_rejections = s->budget.rejections;
     st.gc_scans = atomic_load(&s->maintenance.scans);
