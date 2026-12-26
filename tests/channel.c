@@ -8,6 +8,9 @@
 #include <time.h>
 #include <unistd.h>
 
+static _Thread_local bool cold_reader;
+static atomic_uint paused_pages;
+static atomic_bool release_pages, installing, pause_before_root, before_root;
 static atomic_bool pause_write, at_write, fail_write;
 static atomic_bool hold, paused, fail_sync;
 static atomic_uint lookups, sorts;
@@ -17,6 +20,19 @@ static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (cold_reader && pause_before_root && !strcmp(where, "before-root-read")) {
+        before_root = true;
+        while (pause_before_root)
+            tick();
+    }
+    if (cold_reader && !strcmp(where, "snapshot-lookup-page")) {
+        cold_reader = false;
+        paused_pages++;
+        while (!release_pages)
+            tick();
+    }
+    if (!strcmp(where, "before-root-lock"))
+        installing = true;
     if (!strcmp(where, "commit-lookup"))
         lookups++;
     if (!strcmp(where, "commit-sort"))
@@ -320,6 +336,84 @@ static void *checkpoint(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    rs_store *s;
+    uint64_t id, value;
+    rs_result rc;
+} cold_get;
+static void *read_cold(void *arg) {
+    cold_get *r = arg;
+    size_t n = sizeof r->value;
+    cold_reader = true;
+    r->rc = rs_get(r->s, r->id, &r->value, &n, NULL);
+    assert(r->rc || n == sizeof r->value);
+    return NULL;
+}
+
+/* Stop inside backend page reads. Freeze a replacement and a tombstone,
+ * then commit again while the installer is waiting for the old readers. */
+static void cold_visibility(rs_store *s) {
+    rs_batch *b;
+    uint64_t first;
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate_range(b, 4, &first));
+    for (uint64_t i = 0; i < 4; i++)
+        assert(!rs_put(b, first + i, &i, sizeof i));
+    assert(!rs_commit(b, NULL));
+    assert(!rs_checkpoint(s));
+    rs_stats before = stats(s);
+    installing = release_pages = false;
+    paused_pages = 0;
+    cold_get gets[4];
+    pthread_t readers[4], installer;
+    for (unsigned i = 0; i < 4; i++) {
+        gets[i] = (cold_get){.s = s, .id = first + i};
+        assert(!pthread_create(readers + i, NULL, read_cold, gets + i));
+    }
+    while (paused_pages < 4)
+        tick();
+    uint64_t frozen = 11, active = 22;
+    assert(!rs_begin(s, &b));
+    assert(!rs_put(b, first, &frozen, sizeof frozen));
+    assert(!rs_delete(b, first + 1));
+    assert(!rs_put(b, first + 2, &frozen, sizeof frozen));
+    assert(!rs_commit(b, NULL));
+    assert(!pthread_create(&installer, NULL, checkpoint, s));
+    while (!installing)
+        tick();
+    assert(!rs_begin(s, &b));
+    assert(!rs_put(b, first + 2, &active, sizeof active));
+    assert(!rs_commit(b, NULL));
+    rs_stats during = stats(s);
+    assert(during.commit_seq == before.commit_seq + 2);
+    assert(during.covered_seq == before.covered_seq && during.frozen_entries == 3);
+    assert(read_id(s, first + 2, NULL) == active);
+    release_pages = true;
+    for (unsigned i = 0; i < 4; i++)
+        assert(!pthread_join(readers[i], NULL));
+    assert(!pthread_join(installer, NULL) && checkpoint_result == RS_OK);
+    assert(!gets[0].rc && gets[0].value == frozen);
+    assert(gets[1].rc == RS_NOT_FOUND);
+    assert(!gets[2].rc && gets[2].value == active);
+    assert(!gets[3].rc && gets[3].value == 3);
+    assert(stats(s).covered_seq == before.commit_seq + 1);
+
+    /* A replacement may also finish between the delta miss and root lock.
+     * The reader must use the new root even when both deltas are empty. */
+    pause_before_root = true;
+    assert(!pthread_create(readers, NULL, read_cold, gets + 3));
+    while (!before_root)
+        tick();
+    assert(!rs_begin(s, &b));
+    assert(!rs_put(b, first + 3, &active, sizeof active));
+    assert(!rs_commit(b, NULL));
+    assert(!rs_checkpoint(s));
+    assert(!stats(s).delta_entries);
+    pause_before_root = false;
+    assert(!pthread_join(readers[0], NULL));
+    assert(!gets[3].rc && gets[3].value == active);
+}
+
 /* Block an early Put transfer before pwrite. Readers still see the old
  * address, and a checkpoint cannot consume the in-flight log tail. */
 static void early_write(const char *path, rs_options o, uint64_t id, bool fail, bool timer) {
@@ -533,6 +627,7 @@ int main(int argc, char **argv) {
     blocks(s);
     parallel_begin(s);
     begin_order(s);
+    cold_visibility(s);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
     o.queue_bytes = 31;

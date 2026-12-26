@@ -94,7 +94,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
         if (r.type == PUT) {
             pthread_rwlock_rdlock(&s->lock);
             uint64_t now = 0;
-            e = rsi_index_get(s, r.arg, &now);
+            e = rsi_index_read_locked(s, r.arg, &now);
             pthread_rwlock_unlock(&s->lock);
             if (e)
                 break;

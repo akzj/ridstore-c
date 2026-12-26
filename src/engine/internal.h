@@ -21,7 +21,9 @@ struct rs_store {
     space_state space;
     /* lock protects publication, log topology and open batches. control
      * protects the FIFO and worker conditions. Never take lock under control. */
-    pthread_rwlock_t lock;
+    /* root protects immutable backend handles during unlocked lookups.
+     * When both locks are needed, take root before lock. */
+    pthread_rwlock_t root, lock;
     pthread_mutex_t control;
     writer_state writer;
     maintenance_state maintenance;

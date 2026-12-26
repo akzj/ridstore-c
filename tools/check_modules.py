@@ -32,11 +32,11 @@ allowed = {
     "checkpoint": "mapping segment segment_cache io log manifest admission",
     "channel": "budget",
     "writer": "batch channel checkpoint io log commit",
-    "read": "segment_cache log mapping io",
+    "read": "segment_cache log index io",
     "write": "batch channel",
     "stats": "segment_cache batch",
     "recovery": "history segment budget codec io log manifest mapping index snapshot",
-    "gc": "segment batch budget checkpoint io log mapping channel",
+    "gc": "segment batch budget checkpoint io log index channel",
     "maintenance": "checkpoint io gc",
     "store": "log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping",
 }

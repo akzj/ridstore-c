@@ -40,6 +40,7 @@ static void release(rs_store *s) {
     rsi_mapping_destroy(&s->index);
     if (s->dir >= 0)
         close(s->dir);
+    pthread_rwlock_destroy(&s->root);
     pthread_mutex_destroy(&s->maintenance.serial);
     pthread_cond_destroy(&s->writer.ready);
     pthread_cond_destroy(&s->writer.space);
@@ -107,12 +108,21 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         free(s);
         return RS_IO;
     }
+    if (pthread_rwlock_init(&s->root, NULL)) {
+        pthread_mutex_destroy(&s->maintenance.serial);
+        pthread_mutex_destroy(&s->control);
+        pthread_rwlock_destroy(&s->lock);
+        rsi_segments_destroy(&s->segments);
+        free(s);
+        return RS_IO;
+    }
     pthread_cond_t *conds[] = {&s->writer.ready, &s->writer.space, &s->maintenance.tick,
                                &s->maintenance.thaw};
     for (size_t i = 0; i < sizeof conds / sizeof *conds; i++) {
         if (pthread_cond_init(conds[i], NULL)) {
             while (i)
                 pthread_cond_destroy(conds[--i]);
+            pthread_rwlock_destroy(&s->root);
             pthread_mutex_destroy(&s->maintenance.serial);
             pthread_mutex_destroy(&s->control);
             pthread_rwlock_destroy(&s->lock);

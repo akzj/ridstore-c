@@ -1,6 +1,33 @@
 #include "storage/index.h"
 #include "storage/log.h"
 #include "storage/segment.h"
+
+rs_result rsi_index_read_locked(rs_store *s, uint64_t id, uint64_t *out) {
+    if (s->failed)
+        return RS_IO;
+    if (rsi_mapping_overlay(&s->index, id, out))
+        return RS_OK;
+    if (id > s->index.base.reserved_rid) {
+        *out = 0;
+        return RS_OK;
+    }
+
+    /* A checkpoint may replace the root before we acquire it. Always
+     * query the root we actually locked, then recheck both delta tables
+     * while the root is still pinned. No generation retry is needed. */
+    pthread_rwlock_unlock(&s->lock);
+    rs_test_point("before-root-read");
+    pthread_rwlock_rdlock(&s->root);
+    rs_result e = rsi_backend_lookup(&s->index.base, id, out);
+    pthread_rwlock_rdlock(&s->lock);
+    pthread_rwlock_unlock(&s->root);
+    if (s->failed)
+        return RS_IO;
+    if (!e)
+        rsi_mapping_overlay(&s->index, id, out);
+    return e;
+}
+
 typedef struct {
     rs_store *store;
     segment_entry *last;

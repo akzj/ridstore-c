@@ -12,7 +12,7 @@ rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *len, rs_token *t) 
     rs_result e;
     for (;;) {
         pthread_rwlock_rdlock(&s->lock);
-        e = rsi_index_get(s, id, &a);
+        e = rsi_index_read_locked(s, id, &a);
         if (!e)
             e = a ? rsi_segment_pin(&s->segments, s->dir, &s->log, a, &pin, &epoch) : RS_NOT_FOUND;
         pthread_rwlock_unlock(&s->lock);

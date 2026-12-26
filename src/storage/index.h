@@ -2,6 +2,10 @@
 #define RSI_INDEX_H
 #include "engine/internal.h"
 #include "mapping/mapping.h"
+/* Enter and leave with the state read lock. May drop it during lookup.
+ * Never retain directory entries across this call. */
+rs_result rsi_index_read_locked(rs_store *s, uint64_t id, uint64_t *out);
+/* Writer validation cannot drop the state lock mid-batch. */
 static inline rs_result rsi_index_get(rs_store *s, uint64_t id, uint64_t *out) {
     return s->failed ? RS_IO : rsi_mapping_get(&s->index, id, out);
 }

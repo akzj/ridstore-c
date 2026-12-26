@@ -90,6 +90,13 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     uint64_t started = rsi_now_ns();
     e = rsi_mapping_build(&s->index, &candidate, retire);
     uint64_t build_ns = rsi_elapsed_ns(started);
+    /* Drain old-root readers without blocking ordinary commits. Once we
+     * hold both locks, no reader can race retirement of borrowed runs. */
+    if (!e) {
+        rs_test_point("before-root-lock");
+        pthread_rwlock_wrlock(&s->root);
+    }
+    bool root_locked = !e;
     pthread_rwlock_wrlock(&s->lock);
     pthread_mutex_lock(&s->control);
     s->maintenance.building = false;
@@ -106,6 +113,8 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     if (!e)
         e = rsi_install(s, retire, &candidate.next);
     if (e) {
+        if (root_locked)
+            pthread_rwlock_unlock(&s->root);
         rsi_mapping_discard(&candidate);
         /* A frozen layer may still be needed for reads. Fail closed and
          * let replay reconstruct both layers from the last valid cut. */
@@ -117,6 +126,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     s->maintenance.install_ns += rsi_elapsed_ns(started);
     s->maintenance.build_ns += build_ns;
     rsi_mapping_publish(&s->index, &candidate);
+    pthread_rwlock_unlock(&s->root);
     s->maintenance.checkpoints++;
     return retire ? remove_segment(s, retire) : RS_OK;
 }

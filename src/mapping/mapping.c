@@ -16,14 +16,19 @@ void rsi_mapping_destroy(mapping *m) {
 rs_result rsi_mapping_reserve(mapping *m, size_t extra, uint32_t limit) {
     return extra > limit ? RS_LIMIT : rsi_delta_reserve(m->budget, &m->active, extra);
 }
-rs_result rsi_mapping_get(const mapping *s, uint64_t id, uint64_t *out) {
+bool rsi_mapping_overlay(const mapping *s, uint64_t id, uint64_t *out) {
     entry *v = s->active.slots ? rsi_delta_slot(s->active.items, s->active.slots, id) : NULL;
     if ((!v || !v->id) && s->frozen.slots)
         v = rsi_delta_slot(s->frozen.items, s->frozen.slots, id);
     if (v && v->id) {
         *out = v->addr;
-        return RS_OK;
+        return true;
     }
+    return false;
+}
+rs_result rsi_mapping_get(const mapping *s, uint64_t id, uint64_t *out) {
+    if (rsi_mapping_overlay(s, id, out))
+        return RS_OK;
     return rsi_backend_lookup(&s->base, id, out);
 }
 void rsi_mapping_apply(mapping *s, const uint8_t *p, uint32_t n) {

@@ -40,7 +40,7 @@ static rs_result profile_get(reader *r, uint64_t id, uint64_t *value, size_t *si
     uint64_t t0 = now();
     pthread_rwlock_rdlock(&s->lock);
     uint64_t t1 = now();
-    assert(rsi_index_get(s, id, &addr) == RS_OK && addr);
+    assert(rsi_index_read_locked(s, id, &addr) == RS_OK && addr);
     uint64_t t2 = now();
     assert(rsi_segment_pin(&s->segments, s->dir, &s->log, addr, &pin, &epoch) == RS_OK);
     uint64_t t3 = now();
