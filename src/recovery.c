@@ -33,7 +33,7 @@ static rs_result replay_commit(rs_store *s, record r, uint64_t addr, const uint8
         return RS_CORRUPT;
     rs_result e = rsi_mapping_reserve(s, r.len / 16);
     if (!e)
-        rsi_mapping_apply(s, p, r.len);
+        rsi_mapping_apply(s, p, r.len, NULL);
     return e;
 }
 
@@ -194,6 +194,9 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     }
     if (s->verify)
         return rsi_snapshot_verify(s);
+    e = rsi_mapping_recount_delta(s);
+    if (e)
+        return e;
     /* The previous process may have stopped just after renaming CURRENT.
      * Persist that directory entry before unlinking any older dependencies. */
     if (rsi_flush(s->log.fd) || rsi_flush(s->dir))

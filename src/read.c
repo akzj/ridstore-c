@@ -47,7 +47,7 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     pthread_rwlock_rdlock(&s->lock);
     rs_stats st = {.commit_seq = s->index.seq,
                    .covered_seq = s->base.covered,
-                   .live_records = s->base.live,
+                   .live_records = s->segments.entries[s->segments.count - 1].live,
                    .active_segment = s->log.seg,
                    .delta_entries = s->index.active.used,
                    .log_bytes = s->log.end,
@@ -56,6 +56,7 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.sealed_segments = s->segments.count - 1;
     for (uint32_t i = 0; i < st.sealed_segments; i++) {
         segment_entry *entry = &s->segments.entries[i];
+        st.live_records += entry->live;
         st.log_bytes += entry->end;
         if (rsi_batch_pins(s, entry->id))
             st.pinned_segments++;
@@ -74,8 +75,6 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.queued_bytes = s->writer.queued_bytes;
     st.queue_waits = s->writer.waits;
     pthread_mutex_unlock(&s->control);
-    if (!e)
-        e = rsi_mapping_count(s, &st.live_records);
     if (!e)
         *out = st;
     pthread_rwlock_unlock(&s->lock);

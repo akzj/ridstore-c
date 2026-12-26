@@ -144,21 +144,28 @@ static bool rotate(enum fault kind, unsigned nth) {
     resume_store('c', false, 2);
     return fired;
 }
-static bool compact(enum fault kind, unsigned nth) {
+static bool compact(enum fault kind, unsigned nth, bool empty) {
     fixture();
+    if (empty) {
+        rs_batch *b = begin();
+        OK(rs_put(b, 1, "c", 1));
+        OK(rs_put(b, 2, "b", 1));
+        OK(rs_commit(b, NULL));
+        OK(rs_checkpoint(s));
+    }
     uint32_t retired;
     arm(kind, nth);
     rs_result rc = rs_compact(s, &retired);
     bool fired = disarm();
     if (!fired)
-        assert(rc == RS_OK && retired == 1 && relocated());
+        assert(rc == RS_OK && retired == 1 && relocated() == !empty);
     else {
         assert(!retired);
         assert(rc == (sync_pending() ? RS_UNKNOWN : expected(kind)));
     }
     /* A complete but unsynced relocation Commit is visible on reopen
      * in the page cache. Its logical values must always be unchanged. */
-    uint64_t seq = 2 + (relocated() || (rc == RS_UNKNOWN && kind == SYNC));
+    uint64_t seq = empty ? 3 : 2 + (relocated() || (rc == RS_UNKNOWN && kind == SYNC));
     rs_stats st;
     rs_result status = rs_status(s, &st);
     if (status == RS_IO) {
@@ -174,15 +181,15 @@ static bool compact(enum fault kind, unsigned nth) {
     resume_store('c', false, seq);
     return fired;
 }
-enum phase { OPEN_STORE, VERIFY_STORE, CHECKPOINT, ROTATE, COMPACT };
-static const char *const names[] = {"open", "verify", "checkpoint", "rotate", "compact"};
+enum phase { OPEN_STORE, VERIFY_STORE, CHECKPOINT, ROTATE, COMPACT, EMPTY };
+static const char *const names[] = {"open", "verify", "checkpoint", "rotate", "compact", "empty"};
 static void sweep(enum phase phase, enum fault kind) {
     for (unsigned nth = 1; nth <= 128; nth++) {
         bool fired;
         if (getenv("RS_FAULT_TRACE"))
             fprintf(stderr, "%s fault=%d nth=%u\n", names[phase], kind, nth);
-        if (phase == COMPACT)
-            fired = compact(kind, nth);
+        if (phase >= COMPACT)
+            fired = compact(kind, nth, phase == EMPTY);
         else if (phase == ROTATE)
             fired = rotate(kind, nth);
         else if (phase == CHECKPOINT)
@@ -273,17 +280,17 @@ int main(int argc, char **argv) {
     transaction(SHORT_WRITE);
     transaction(SYNC);
     transaction(INTERRUPT);
-    for (enum phase phase = OPEN_STORE; phase <= COMPACT; phase++) {
+    for (enum phase phase = OPEN_STORE; phase <= EMPTY; phase++) {
         unsigned before = injections;
         sweep(phase, ALLOC);
         sweep(phase, DESCRIPTOR);
-        if (phase != ROTATE)
+        if (phase != ROTATE && phase != EMPTY)
             sweep(phase, READ);
         if (phase != VERIFY_STORE)
             sweep(phase, SYNC);
         if (phase >= CHECKPOINT)
             sweep(phase, WRITE);
-        if (phase == CHECKPOINT || phase == COMPACT)
+        if (phase == CHECKPOINT || phase >= COMPACT)
             sweep(phase, FULL);
         printf("%s: %u injections\n", names[phase], injections - before);
     }

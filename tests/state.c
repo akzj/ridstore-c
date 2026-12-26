@@ -1,6 +1,6 @@
 /* Only the reference model survives a worker exit. The parent never opens
  * the store or starts a thread, so each fork gets fresh engine state. */
-#include "ridstore.h"
+#include "internal.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -73,11 +73,16 @@ static void fill(value v, unsigned char *buf) {
 }
 static void audit(unsigned batches) {
     unsigned live = 0;
+    /* The driver is single-threaded with background maintenance disabled. */
+    uint32_t count = store->segments.count;
+    uint32_t *refs = calloc(count, sizeof *refs);
+    assert(refs);
     for (unsigned i = 0; i < m->count; i++) {
         value v = m->rows[i];
         unsigned char expected[256], got[256];
         size_t len = sizeof got;
-        rs_result rc = rs_get(store, v.id, got, &len, NULL);
+        rs_token token;
+        rs_result rc = rs_get(store, v.id, got, &len, &token);
         if (!v.live) {
             assert(rc == RS_NOT_FOUND);
             continue;
@@ -85,7 +90,15 @@ static void audit(unsigned batches) {
         live++;
         fill(v, expected);
         assert(rc == RS_OK && len == v.len && !memcmp(got, expected, len));
+        uint32_t pos = 0;
+        while (pos < count && store->segments.entries[pos].id != token.addr >> 32)
+            pos++;
+        assert(pos < count);
+        refs[pos]++;
     }
+    for (uint32_t i = 0; i < count; i++)
+        assert(store->segments.entries[i].live == refs[i]);
+    free(refs);
     rs_stats st;
     OK(rs_status(store, &st));
     assert(st.commit_seq == m->seq && st.live_records == live && st.open_batches == batches);

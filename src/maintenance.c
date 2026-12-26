@@ -47,6 +47,7 @@ static rs_result relocate(rs_store *s, rs_batch **pending, uint32_t limit, uint6
 /* The maintenance mutex serializes retirement; the file stays open while
  * the foreground writer continues to publish newer versions. */
 static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy, uint64_t *live) {
+    rs_test_point("gc-source-scan");
     char path[32];
     rsi_segment_name(path, seg);
     int fd = openat(s->dir, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -126,23 +127,27 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
         pthread_rwlock_rdlock(&s->lock);
         uint32_t i = s->segments.entries[pos].id;
         uint32_t end = s->segments.entries[pos].end;
-        bool skip = !end || rsi_batch_pins(s, i);
+        uint32_t refs = s->segments.entries[pos].live;
+        /* Even empty values need a Put header. A concurrent overwrite
+         * can only make a skipped candidate cheaper on the next pass. */
+        bool skip = !end || refs * rsi_span(PUT, 0) * 2 > end - SEG_HEADER || rsi_batch_pins(s, i);
         pthread_rwlock_unlock(&s->lock);
         if (skip)
             continue;
-        uint64_t live;
-        rs_result e = walk_source(s, i, end, false, &live);
-        if (e)
-            return e;
-        if (live && live * 2 > end - SEG_HEADER)
-            continue;
-        pthread_rwlock_wrlock(&s->lock);
-        if (i >= s->base.cut >> 32)
-            e = rsi_checkpoint_locked(s, 0);
-        pthread_rwlock_unlock(&s->lock);
-        if (e)
-            return e;
-        if (live) {
+        rs_result e = RS_OK;
+        if (refs) {
+            uint64_t live;
+            e = walk_source(s, i, end, false, &live);
+            if (e)
+                return e;
+            if (live * 2 > end - SEG_HEADER)
+                continue;
+            pthread_rwlock_wrlock(&s->lock);
+            if (i >= s->base.cut >> 32)
+                e = rsi_checkpoint_locked(s, 0);
+            pthread_rwlock_unlock(&s->lock);
+            if (e)
+                return e;
             e = walk_source(s, i, end, true, &live);
             if (e)
                 return e;

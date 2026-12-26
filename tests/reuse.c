@@ -15,12 +15,15 @@
 #define OK(expr) assert((expr) == RS_OK)
 enum { TAIL = 17 };
 static bool fallback, cloned, fail_trim, crash_trim, corrupt_clone;
-static unsigned pages;
+static unsigned pages, scans;
+static unsigned char pad[1 << 20];
 static rs_options options;
 static uint64_t keep;
 static rs_store *s;
 
 void rs_test_point(const char *point) {
+    if (!strcmp(point, "gc-source-scan"))
+        scans++;
     if (!strcmp(point, "snapshot-page"))
         pages++;
     if (!strcmp(point, "snapshot-cloned"))
@@ -67,7 +70,6 @@ static void audit(void) {
 static void seed(void) {
     OK(rs_create_ex("db", &options, &s));
     /* Only RID 1 survives in the first segment. Relocation changes page 0. */
-    static unsigned char pad[1 << 20];
     for (uint64_t first = 1; first <= keep + TAIL;) {
         rs_batch *b;
         OK(rs_begin(s, &b));
@@ -77,8 +79,9 @@ static void seed(void) {
         assert(first == start);
         for (unsigned j = 0; j < n; j++, first++) {
             if (first == 2) {
-                OK(rs_put(b, first, pad, sizeof pad));
-                OK(rs_put(b, first, pad, sizeof pad));
+                /* Leave segment 2 with only an obsolete Put. */
+                for (unsigned i = 0; i < 3; i++)
+                    OK(rs_put(b, first, pad, sizeof pad));
             }
             OK(rs_put(b, first, &first, sizeof first));
         }
@@ -169,8 +172,72 @@ static void shift_suffix(bool supported) {
             check(id);
     }
 }
+/* A Commit after the cut can still depend on a pre-cut Put, even if the
+ * RID has already been overwritten. Reopening must replay neither Commit. */
+static void replay_dependency(bool checkpoint) {
+    const char *path = checkpoint ? "precut" : "uncut";
+    OK(rs_create_ex(path, &options, &s));
+    rs_batch *long_batch, *other;
+    uint64_t id, unused;
+    OK(rs_begin(s, &long_batch));
+    OK(rs_allocate(long_batch, &id));
+    OK(rs_put(long_batch, id, pad, sizeof pad));
+    OK(rs_begin(s, &other));
+    OK(rs_allocate(other, &unused));
+    OK(rs_put(other, unused, pad, sizeof pad));
+    OK(rs_abort(other));
+    if (checkpoint)
+        OK(rs_checkpoint(s));
+    uint32_t retired;
+    scans = 0;
+    assert(rs_compact(s, &retired) == RS_NOT_FOUND && !retired && !scans);
+    OK(rs_commit(long_batch, NULL));
+    OK(rs_begin(s, &other));
+    OK(rs_put(other, id, &id, sizeof id));
+    OK(rs_commit(other, NULL));
+    OK(rs_close(s));
+    OK(rs_open_ex(path, &options, &s));
+    assert(!s->segments.entries[0].live && s->segments.entries[1].live == 1);
+    uint64_t generation = s->base.generation;
+    OK(rs_compact(s, &retired));
+    assert(retired == 1 && !scans && s->base.generation == generation + 1);
+    assert(s->base.covered == 2);
+    OK(rs_close(s));
+    OK(rs_verify(path));
+    OK(rs_open_ex(path, &options, &s));
+    check(id);
+    OK(rs_close(s));
+}
+/* 22,528 empty Put frames plus their Commits occupy over 1 MiB.
+ * Their headers alone rule out reclamation after rotation. */
+static void dense_segment(void) {
+    OK(rs_create_ex("dense", &options, &s));
+    rs_batch *b;
+    uint64_t first;
+    for (unsigned i = 0; i < 22; i++) {
+        OK(rs_begin(s, &b));
+        OK(rs_allocate_range(b, 1024, &first));
+        for (unsigned j = 0; j < 1024; j++)
+            OK(rs_put(b, first + j, NULL, 0));
+        OK(rs_commit(b, NULL));
+    }
+    OK(rs_begin(s, &b));
+    OK(rs_allocate(b, &first));
+    OK(rs_put(b, first, pad, sizeof pad));
+    OK(rs_abort(b));
+    assert(s->segments.count == 2 && s->segments.entries[0].live == 22528);
+    scans = 0;
+    uint32_t retired;
+    assert(rs_compact(s, &retired) == RS_NOT_FOUND && !retired && !scans);
+    OK(rs_close(s));
+}
+
 static void run(bool full, bool bench) {
     fallback = full;
+    if (!bench) {
+        replay_dependency(false);
+        replay_dependency(true);
+    }
     seed();
     refuse_live();
     bool supported = cloned;
@@ -181,6 +248,13 @@ static void run(bool full, bool bench) {
     OK(rs_compact(s, &retired));
     assert(retired == 1 && cloned == supported);
     report("retire", start, 1);
+    uint64_t generation = s->base.generation;
+    pages = scans = 0;
+    cloned = false;
+    start = now();
+    OK(rs_compact(s, &retired));
+    assert(retired == 2 && !scans && !pages && !cloned && generation == s->base.generation);
+    printf("empty scans=%u pages=%u ms=%.3f\n", scans, pages, (now() - start) / 1e6);
     check(1);
     if (supported && !bench)
         interrupted();
@@ -210,6 +284,8 @@ int main(int argc, char **argv) {
     unsigned long count = strtoul(argv[2], &end, 10);
     assert(!*end && count >= 32 && count <= 400000);
     keep = count * ITEMS;
+    if (count == 32)
+        dense_segment();
     for (unsigned i = 0; i < 2; i++) {
         const char *dir = i ? "auto" : "full";
         assert(!mkdir(dir, 0700) && !chdir(dir));

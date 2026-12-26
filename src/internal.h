@@ -61,6 +61,7 @@ typedef struct {
 
 typedef struct {
     uint32_t id, end;
+    uint32_t live;           /* Published RID references, protected by the state lock. */
     _Atomic uint32_t handle; /* 1-based slot index, zero when not cached */
 } segment_entry;
 typedef struct {
@@ -100,6 +101,7 @@ struct rs_store {
         rs_batch *pins, *pool;
         size_t batches;
         uint8_t *commit_buf;
+        uint32_t *prior_segments; /* Parallel to encoded mutations, never persisted. */
         /* Each sorted Commit occupies [ends[i], ends[i+1]) in commit_buf. */
         uint32_t ends[COMMIT_GROUP_LIMIT + 1];
         unsigned staged;

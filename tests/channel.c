@@ -203,7 +203,7 @@ static void staged_delete(rs_store *s, uint64_t id) {
     for (int i = 0; i < 3; i++)
         assert(!rs_begin(s, &jobs[i].b));
     rs_batch *guard = freeze(s);
-    uint64_t groups = stats(s).sync_groups;
+    rs_stats before = stats(s);
     assert(!rs_put(jobs[0].b, id, &id, sizeof id));
     submit(s, jobs, 3);
     assert(!rs_delete(jobs[1].b, id));
@@ -214,7 +214,9 @@ static void staged_delete(rs_store *s, uint64_t id) {
     done(jobs, RS_OK);
     done(jobs + 1, RS_OK);
     done(jobs + 2, RS_NOT_FOUND);
-    assert(stats(s).sync_groups == groups + 1);
+    rs_stats after = stats(s);
+    assert(after.sync_groups == before.sync_groups + 1 &&
+           after.live_records + 1 == before.live_records);
     size_t n = 0;
     assert(rs_get(s, id, NULL, &n, NULL) == RS_NOT_FOUND);
     assert(!rs_abort(guard));

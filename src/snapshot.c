@@ -92,6 +92,7 @@ rs_result rsi_snapshot_open(rs_store *s) {
                 (seg < s->log.seg && off >= segment->end))
                 return RS_CORRUPT;
             prev = v.id;
+            segment->live++;
             s->base.live++;
         }
     }

@@ -3,6 +3,7 @@
 #include "budget.h"
 #include "codec.h"
 #include "snapshot.h"
+#include "segment.h"
 
 /* Linear probing, zero key denotes an unused slot. Deleted keys keep their slot. */
 static entry *find(entry *map, size_t slots, uint64_t id) {
@@ -50,37 +51,40 @@ rs_result rsi_mapping_reserve(rs_store *s, size_t extra) {
     s->index.active.slots = cap;
     return RS_OK;
 }
-void rsi_mapping_apply(rs_store *s, const uint8_t *p, uint32_t n) {
+static void replace_reference(rs_store *s, uint32_t old, uint32_t next) {
+    if (old == next)
+        return;
+    if (old)
+        rsi_segment_find(&s->segments, old)->live--;
+    if (next)
+        rsi_segment_find(&s->segments, next)->live++;
+}
+
+void rsi_mapping_apply(rs_store *s, const uint8_t *p, uint32_t n, const uint32_t *prior) {
     for (uint32_t i = 0; i < n; i += 16) {
         uint64_t id = rsi_u64(p + i);
         entry *v = find(s->index.active.items, s->index.active.slots, id);
         if (!v->id)
             s->index.active.used++;
         *v = (entry){id, rsi_u64(p + i + 8)};
+        if (prior)
+            replace_reference(s, prior[i / 16], v->addr >> 32);
     }
     s->index.seq++;
 }
 
-rs_result rsi_mapping_count(rs_store *s, uint64_t *count) {
-    rs_result e = RS_OK;
-    *count = s->base.live;
-    for (int layer = 0; layer < 2; layer++) {
-        size_t slots = layer ? s->index.active.slots : s->index.frozen.slots;
-        entry *map = layer ? s->index.active.items : s->index.frozen.items;
-        for (size_t i = 0; !e && i < slots; i++) {
-            entry v = map[i];
-            if (!v.id)
-                continue;
-            if (!layer && s->index.active.slots &&
-                find(s->index.active.items, s->index.active.slots, v.id)->id)
-                continue;
-            uint64_t old = 0;
-            e = rsi_snapshot_lookup(&s->base, v.id, &old);
-            if (old && !v.addr)
-                (*count)--;
-            if (!old && v.addr)
-                (*count)++;
-        }
+/* Both snapshot and replay addresses have been validated. Account for
+ * each distinct replayed key once, even after repeated overwrites. */
+rs_result rsi_mapping_recount_delta(rs_store *s) {
+    for (size_t i = 0; i < s->index.active.slots; i++) {
+        entry v = s->index.active.items[i];
+        if (!v.id)
+            continue;
+        uint64_t old;
+        rs_result e = rsi_snapshot_lookup(&s->base, v.id, &old);
+        if (e)
+            return e;
+        replace_reference(s, old >> 32, v.addr >> 32);
     }
-    return e;
+    return RS_OK;
 }

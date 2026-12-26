@@ -1,6 +1,7 @@
 #include "internal.h"
 #include "snapshot.h"
 #include "runtime.h"
+#include "batch.h"
 #include "manifest.h"
 #include "log.h"
 #include "io.h"
@@ -22,10 +23,44 @@ void rsi_wait_for_snapshot_locked(rs_store *s) {
             return;
     }
 }
+
+static bool can_retire(rs_store *s, uint32_t id) {
+    segment_entry *entry = rsi_segment_find(&s->segments, id);
+    return entry && id < s->log.seg && !entry->live && !rsi_batch_pins(s, id);
+}
+
+/* CURRENT is durable before either the directory or the file changes. */
+static rs_result remove_segment(rs_store *s, uint32_t retire) {
+    rsi_segment_retire(s, retire);
+    s->maintenance.reclaimed++;
+    char path[32];
+    rsi_segment_name(path, retire);
+    rs_test_point("before-unlink");
+    if (unlinkat(s->dir, path, 0) || rsi_flush(s->dir))
+        return RS_IO;
+    return RS_OK;
+}
+
 rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     rsi_wait_for_snapshot_locked(s);
     if (s->failed)
         return RS_IO;
+    if (retire && !can_retire(s, retire))
+        return RS_BUSY;
+    /* A later Commit can reference a pre-cut Put even if another Commit
+     * superseded it. Only reuse the cut when replay has no Commits. */
+    if (retire && retire < (s->base.cut >> 32) && s->index.seq == s->base.covered) {
+        rs_result e =
+            rsi_space(s, true, rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
+        if (e)
+            return e;
+        e = rsi_install(s, retire);
+        if (e) {
+            s->failed = true;
+            return e;
+        }
+        return remove_segment(s, retire);
+    }
     if (s->base.generation == UINT64_MAX)
         return RS_LIMIT;
     uint64_t max_pages = s->base.pages + (s->index.active.used + ITEMS - 1) / ITEMS;
@@ -84,6 +119,8 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
 
     /* Only rebase the snapshot fields: segment rotation may have advanced
      * while the builder ran. Keep the old fd and directory until install. */
+    if (!e && retire && !can_retire(s, retire))
+        e = RS_BUSY;
     snapshot_state old = s->base;
     if (!e) {
         s->base = next;
@@ -112,16 +149,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     rsi_free(s->index.frozen.items);
     s->index.frozen = (delta_table){0};
     s->maintenance.checkpoints++;
-    if (retire) {
-        rsi_segment_retire(s, retire);
-        s->maintenance.reclaimed++;
-        char path[32];
-        rsi_segment_name(path, retire);
-        rs_test_point("before-unlink");
-        if (unlinkat(s->dir, path, 0) || rsi_flush(s->dir))
-            return RS_IO;
-    }
-    return RS_OK;
+    return retire ? remove_segment(s, retire) : RS_OK;
 }
 
 rs_result rs_checkpoint(rs_store *s) {

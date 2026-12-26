@@ -297,6 +297,9 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
         return RS_IO;
     if (UINT64_MAX - s->index.seq <= s->txn.staged)
         return RS_LIMIT;
+    if (b->count > 1)
+        qsort(b->items, b->count, sizeof *b->items, compare);
+    uint32_t offset = s->txn.ends[s->txn.staged];
     uint32_t n = 0;
     for (size_t i = 0; i < b->count; i++) {
         mutation *m = b->items + i;
@@ -318,16 +321,15 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
         } else if ((m->conditional && old != m->expected) ||
                    (!m->allocated && m->change.addr && !old))
             return RS_CONFLICT;
+        s->txn.prior_segments[(offset + n) / 16] = old >> 32;
         n += 16;
     }
     if (!n)
         return b->relocation ? RS_CONFLICT : RS_INVALID;
-    uint32_t offset = s->txn.ends[s->txn.staged];
     rs_result e = rsi_mapping_reserve(s, (offset + n) / 16);
     if (e)
         return e;
     uint8_t *p = s->txn.commit_buf + offset;
-    qsort(b->items, b->count, sizeof *b->items, compare);
     uint32_t pos = 0;
     for (size_t i = 0; i < b->count; i++) {
         if (!b->items[i].changed)
@@ -348,7 +350,8 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
 void rsi_batch_publish(rs_store *s) {
     for (unsigned i = 0; i < s->txn.staged; i++) {
         uint32_t start = s->txn.ends[i];
-        rsi_mapping_apply(s, s->txn.commit_buf + start, s->txn.ends[i + 1] - start);
+        rsi_mapping_apply(s, s->txn.commit_buf + start, s->txn.ends[i + 1] - start,
+                          s->txn.prior_segments + start / 16);
     }
     s->txn.staged = 0;
 }

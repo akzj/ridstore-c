@@ -43,6 +43,7 @@ static void release(rs_store *s) {
     pthread_rwlock_destroy(&s->lock);
     rsi_batch_dispose(s);
     rsi_free(s->txn.commit_buf);
+    rsi_free(s->txn.prior_segments);
     rsi_free(s->log.buffer);
     rsi_free(s->index.frozen.items);
     rsi_free(s->base.first);
@@ -139,7 +140,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
             s->log.buffer_size = options.buffer_bytes;
         s->log.buffer = rsi_alloc(s, 1, s->log.buffer_size);
         s->txn.commit_buf = rsi_alloc(s, 16, s->format.max_changes);
-        if (!s->log.buffer || !s->txn.commit_buf)
+        s->txn.prior_segments = rsi_alloc(s, s->format.max_changes, sizeof(uint32_t));
+        if (!s->log.buffer || !s->txn.commit_buf || !s->txn.prior_segments)
             e = RS_NOMEM;
         if (!e && s->index.active.used > s->format.delta_limit) {
             pthread_rwlock_wrlock(&s->lock);

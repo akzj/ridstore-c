@@ -8,13 +8,15 @@
 
 #define OK(call) assert((call) == RS_OK)
 static bool disable_clone, cloned;
-static unsigned pages, lookups;
+static unsigned pages, lookups, scans;
 static const char *crash;
 
 bool rs_test_fail(const char *point) {
     return !strcmp(point, "clone-unavailable") && disable_clone;
 }
 void rs_test_point(const char *point) {
+    if (!strcmp(point, "gc-source-scan"))
+        scans++;
     if (!strcmp(point, "snapshot-lookup-page"))
         lookups++;
     if (!strcmp(point, "snapshot-cloned"))
@@ -106,6 +108,10 @@ int main(int argc, char **argv) {
     check(s, 8193, 8193);
     /* RID 257 starts page 1. Both the prefix and the partial last page survive. */
     update(s, 257, 9000);
+    rs_stats before, after;
+    lookups = 0;
+    OK(rs_status(s, &before));
+    assert(!lookups && before.live_records == 8192);
     checkpoint(s);
     bool supported = cloned;
     assert(pages == (supported ? 1u : 33u));
@@ -136,8 +142,11 @@ int main(int argc, char **argv) {
     pages = 0;
     cloned = false;
     uint32_t retired;
+    OK(rs_status(s, &before));
     OK(rs_compact(s, &retired));
-    assert(retired == 1 && cloned == supported && pages == (supported ? 0u : 34u));
+    OK(rs_status(s, &after));
+    assert(retired == 1 && !scans && !cloned && !pages);
+    assert(after.checkpoints == before.checkpoints && after.live_records == 8493);
     check(s, 1, 1);
     disable_clone = true;
     update(s, 128, 12345);
