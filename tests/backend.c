@@ -65,6 +65,26 @@ int main(int argc, char **argv) {
     OK(rs_commit(b, NULL));
     OK(rs_checkpoint(s));
     audit(s);
+    /* Multi-page sparse run containing both tombstones and replacements.
+     * A filter must include deleted keys, also when rebuilt on open. */
+    OK(rs_begin(s, &b));
+    for (unsigned i = 1; i < N; i += 3) {
+        if (!model[i])
+            continue;
+        if (i % 2) {
+            model[i] = 0;
+            OK(rs_delete(b, i + 1));
+        } else {
+            model[i] += N;
+            OK(rs_put(b, i + 1, &model[i], 8));
+        }
+    }
+    OK(rs_commit(b, NULL));
+    OK(rs_checkpoint(s));
+    audit(s);
+    OK(rs_close(s));
+    OK(rs_open_ex(argv[2], &o, &s));
+    audit(s);
     for (unsigned r = 1; r <= ROUNDS; r++) {
         OK(rs_begin(s, &b));
         for (unsigned j = 0; j < 150; j++) {

@@ -1,6 +1,8 @@
 # ridstore-c
 
-用纯 C 重新设计一个嵌入式记录存储引擎。v0.6.4 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。本轮[批量校验退役时的克隆快照页](docs/retirement-reads.md)，复用现有的 64 KiB 缓冲区。
+用纯 C 重新设计一个嵌入式记录存储引擎。v0.9.0 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。支持[编译期选择 Snapshot、Radix 或整数 LSM](docs/backends.md)。默认 Snapshot 兼容原有库。新建库时选定后端，重开时必须使用同一后端。
+
+v0.6.4 [批量校验退役时的克隆快照页](docs/retirement-reads.md)，复用现有的 64 KiB 缓冲区。
 
 [Mapping 持久化结构评估](docs/mapping-layout.md)比较 Go Radix Tree、当前快照和两种分块方案，附可复算的写入量模型。
 
@@ -12,7 +14,7 @@ v0.6.1 优化[快照 Mapping 查询与连续装载](docs/mapping-scale.md)，新
 
 v0.6.0 引入[稀疏段目录、清单和有预算的后台回收](docs/sparse.md)。
 
-**升级前请保留旧库备份。** 新版能读 RIDLOG02 和 RIDLOG03。首次写入 RIDLOG03 清单后，v0.5.x 无法直接打开该清单。公共 API、段地址和快照格式不变。
+**升级前请保留旧库备份。** 默认构建能读 RIDLOG02 和 RIDLOG03。首次写入 RIDLOG03 清单后，v0.5.x 无法直接打开该清单。公共 API、段地址和快照格式不变。
 
 v0.5.4 新增[稳态负载与写放大测量](docs/steady.md)，记录清单增长和后台回收积压。
 
@@ -38,6 +40,10 @@ v0.2.5 支持[按页复用快照](docs/incremental.md)，保留公共 API 和磁
 
 ```sh
 make all
+make MAPPING=radix all
+make MAPPING=lsm all
+make check-backends
+make compare-backends
 ./build/basic "$(mktemp -d)/store"
 make check
 make consistency
@@ -66,7 +72,7 @@ make soak SOAK_SECONDS=120
 
 `make check` 运行快照复用、稀疏目录回归、短稳态回归、故障注入、共享 RID 并发验证、随机状态机、崩溃回放、崩溃一致性、混合组提交、双配置测试、软件 CRC32C 回归、批量搬迁、增量检查点测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
 
-产物为 `build/libridstore.a` 和 `build/basic`。应用链接时加 `-pthread`。示例涵盖创建、提交、检查点、离线校验、重开和读回。详见[公共头文件](include/ridstore.h)、[示例](examples/basic.c)和[测试](tests/test.c)。
+默认产物为 `build/libridstore.a` 和 `build/basic`。其他构建输出到 `build/radix/` 和 `build/lsm/`。应用链接时加 `-pthread`。示例涵盖创建、提交、检查点、离线校验、重开和读回。详见[公共头文件](include/ridstore.h)、[示例](examples/basic.c)和[测试](tests/test.c)。
 
 ## 已确定的架构基础
 
@@ -91,7 +97,7 @@ make soak SOAK_SECONDS=120
 | [03 · Mapping 与段重写](design/03-mapping.md) | 活动和冻结增量表、只读有序快照、按旧地址验证搬迁 |
 | [04 · 恢复与验证](design/04-recovery.md) | 恢复边界、空间预算、故障注入、分阶段验收 |
 
-最需要尽早验证的是全量快照的写放大，特别是小范围更新和频繁回收。首版选择它是为了用一条归并路径验证正确性。没有实测前不承诺容量或吞吐。
+[三种后端的实测](docs/backends.md)涵盖局部与分散更新。上线前请按实际 RID 分布、内存上限和检查点频率复测。
 
 ## 早期讨论记录
 

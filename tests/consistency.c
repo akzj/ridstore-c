@@ -193,6 +193,7 @@ static void stale_page(void) {
     assert(verify == RS_CORRUPT && opened == RS_CORRUPT);
 }
 
+#if !defined(RSI_RADIX) && !defined(RSI_LSM)
 static void legacy(void) {
     rs_store *s = seed("legacy");
     OK(rs_checkpoint(s));
@@ -215,6 +216,49 @@ static void legacy(void) {
     OK(rs_verify("legacy"));
 }
 
+#else
+#include "runs.h"
+static void merge_crash(const char *path, const char *point) {
+    rs_store *s = seed(path);
+    for (unsigned i = 0; i < MAX_RUNS; i++)
+        OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        rs_options o = opts();
+        OK(rs_open_ex(path, &o, &s));
+        rs_batch *b;
+        OK(rs_begin(s, &b));
+        OK(rs_delete(b, 1));
+        OK(rs_commit(b, NULL));
+        crash = point;
+        rs_checkpoint(s);
+        _exit(1);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 73);
+    OK(rs_verify(path));
+    OK(rs_open(path, &s));
+    value(s, 1, 0);
+    value(s, 2, 2);
+    OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    OK(rs_verify(path));
+    char file[80];
+    snprintf(file, sizeof file, "%s/map-0000000000000001", path);
+    assert(access(file, F_OK) != 0);
+}
+static void missing_parent(void) {
+    rs_store *s = seed("missing");
+    OK(rs_checkpoint(s));
+    OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    assert(!unlink("missing/map-0000000000000001"));
+    assert(rs_open("missing", &s) == RS_CORRUPT && !s);
+    assert(rs_verify("missing") == RS_CORRUPT);
+}
+#endif
 static void long_batch(const char *point, bool committed) {
     pid_t child = fork();
     assert(child >= 0);
@@ -287,7 +331,14 @@ int main(int argc, char **argv) {
     assert(argc == 2 && !chdir(argv[1]));
     alarm(120);
     stale_page();
+#if !defined(RSI_RADIX) && !defined(RSI_LSM)
     legacy();
+#else
+    missing_parent();
+    merge_crash("pre", "before-install");
+    merge_crash("post", "after-rename");
+    merge_crash("partial", "merge-unlink");
+#endif
     long_batch("abort", false);
     long_batch("after-rename", false);
     long_batch("before-commit-sync", false);

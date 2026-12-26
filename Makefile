@@ -3,21 +3,21 @@ ifeq ($(MAPPING),snapshot)
 OUT = build
 else ifeq ($(MAPPING),radix)
 OUT = build/radix
-CPPFLAGS += -DRSI_RADIX
-EXTRA = src/runs.c
+override CPPFLAGS += -DRSI_RADIX
+BACKEND_COMMON = src/runs.c
 else ifeq ($(MAPPING),lsm)
 OUT = build/lsm
-CPPFLAGS += -DRSI_LSM
-EXTRA = src/runs.c
+override CPPFLAGS += -DRSI_LSM
+BACKEND_COMMON = src/runs.c
 else
 $(error Unknown MAPPING=$(MAPPING))
 endif
 CC ?= cc
-CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
+override CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 SRC = src/codec.c src/segment.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
-      $(EXTRA) src/$(MAPPING).c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
+      $(BACKEND_COMMON) src/$(MAPPING).c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
       src/maintenance.c src/read.c src/store.c
 OBJ = $(SRC:src/%.c=$(OUT)/%.o)
 HEADERS = include/ridstore.h $(wildcard src/*.h)
@@ -64,7 +64,7 @@ soak-tsan: | $(OUT)
 .PHONY: check check-modules portable
 check: test check-modules relocation portable channel-test crash state concurrent faults steady-test
 ifeq ($(MAPPING),snapshot)
-check: incremental space-test consistency sparse reuse
+check: incremental reuse
 endif
 $(OUT)/portable: tests/test.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
@@ -228,4 +228,16 @@ $(OUT)/backend-test: tests/backend.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
 backend-test: $(OUT)/backend-test
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/backend-test","run",d.name+"/db"],check=True,stdout=subprocess.DEVNULL); print("backend PASS $(MAPPING)")'
-check: backend-test
+check: backend-test space-test consistency sparse
+
+.PHONY: check-backends compare-backends backend-binaries
+$(OUT)/mapping-bench: tests/mapping_bench.c $(SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRSI_MEASURE_HEAP $(SRC) $< -o $@
+backend-binaries: $(OUT)/backend-test $(OUT)/mapping-bench
+check-backends:
+	@for m in snapshot radix lsm; do $(MAKE) MAPPING=$$m all check || exit 1; done
+	python3 tools/backends.py
+COMPARE_RECORDS ?= 1000000
+compare-backends:
+	@for m in snapshot radix lsm; do $(MAKE) MAPPING=$$m backend-binaries || exit 1; done
+	python3 tools/backends.py $(COMPARE_RECORDS)

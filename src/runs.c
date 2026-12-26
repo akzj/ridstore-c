@@ -23,6 +23,9 @@ void rsi_backend_close(backend_state *b) {
         if (r->fd >= 0)
             close(r->fd);
         rsi_free(r->index);
+#ifdef RSI_LSM
+        rsi_free(r->filters);
+#endif
     }
     rsi_free(b->set);
     b->set = NULL;
@@ -37,8 +40,10 @@ void rsi_backend_retire(rs_store *s, backend_state *old) {
     if (!old->set)
         return;
     if (s->base.set->n == 1) {
-        for (unsigned i = 0; i < old->set->n; i++)
+        for (unsigned i = 0; i < old->set->n; i++) {
             remove_generation(s->dir, old->set->files[i].gen);
+            rs_test_point("merge-unlink");
+        }
     } else {
         /* Ownership of every unchanged run moved to the installed root. */
         old->set->n = 0;
@@ -128,6 +133,10 @@ static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, 
         if (!r->index)
             return RS_NOMEM;
     }
+#ifdef RSI_LSM
+    if (*more)
+        rsi_filter_init(s, r, r->pages);
+#endif
     uint64_t last = 0;
     for (uint32_t i = 0; i < r->pages; i++) {
         uint8_t p[PAGE];
@@ -139,6 +148,9 @@ static rs_result load_run(rs_store *s, run *r, uint64_t gen, uint32_t expected, 
         if (crc != rsi_crc(p, PAGE) || rsi_run_validate(p, &last, s->base.reserved_rid))
             return RS_CORRUPT;
         r->index[i] = (fence){rsi_u64(p), crc};
+#ifdef RSI_LSM
+        rsi_filter_add(r, i, p);
+#endif
     }
     r->last = last;
     return index_crc(r) == rsi_u32(h + 44) ? RS_OK : RS_CORRUPT;

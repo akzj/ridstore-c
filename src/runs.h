@@ -17,6 +17,9 @@ typedef struct {
     uint32_t pages, header_crc;
     uint64_t gen, covered, last;
     fence *index;
+#ifdef RSI_LSM
+    uint64_t *filters;
+#endif
 } run;
 typedef struct run_set {
     unsigned n;
@@ -86,6 +89,10 @@ static inline rs_result emit_block(run_writer *w, uint8_t *buf) {
     return ++w->pending == SNAPSHOT_BATCH_PAGES ? flush_run(w) : RS_OK;
 }
 typedef rs_result (*visit_ref)(void *, uint64_t, uint64_t);
+#ifdef RSI_LSM
+void rsi_filter_init(rs_store *s, run *r, uint32_t pages);
+void rsi_filter_add(run *r, uint32_t page, const uint8_t *p);
+#endif
 rs_result rsi_run_walk(const run_set *set, visit_ref visit, void *ctx);
 rs_result rsi_run_build(const backend_input *in, const entry *delta, run_writer *w, bool merge);
 rs_result rsi_run_validate(const uint8_t *p, uint64_t *last, uint64_t high);

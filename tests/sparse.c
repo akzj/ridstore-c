@@ -1,4 +1,5 @@
 #include "codec.h"
+#include "internal.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <fcntl.h>
@@ -39,7 +40,7 @@ static void exercise(const char *path, uint32_t high, bool dense) {
     OK(rs_close(s));
     assert(!chdir(path));
     uint8_t p[1024] = {0}, h[64];
-    assert(load("CURRENT", p, sizeof p) == 92 && !memcmp(p, "RIDLOG02", 8));
+    assert(load("CURRENT", p, sizeof p) == 92 && !memcmp(p, RSI_FORMAT_TAG "02", 8));
     assert(load("seg-00000001", h, sizeof h) == 64);
     rsi_set32(h + 12, high);
     char name[32];
@@ -51,7 +52,7 @@ static void exercise(const char *path, uint32_t high, bool dense) {
     if (dense)
         save("CURRENT", p, 88 + 4 * high);
     else {
-        memcpy(p, "RIDLOG03", 8);
+        memcpy(p, RSI_FORMAT_TAG "03", 8);
         rsi_set32(p + 84, high);
         save("CURRENT", p, 96);
     }
@@ -60,7 +61,7 @@ static void exercise(const char *path, uint32_t high, bool dense) {
     OK(rs_open_ex(".", &o, &s));
     assert(access("seg-00000001", F_OK));
     OK(rs_checkpoint(s));
-    assert(load("CURRENT", p, sizeof p) == 96 && !memcmp(p, "RIDLOG03", 8));
+    assert(load("CURRENT", p, sizeof p) == 96 && !memcmp(p, RSI_FORMAT_TAG "03", 8));
     rs_batch *b;
     uint64_t id;
     OK(rs_begin(s, &b));

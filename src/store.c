@@ -67,6 +67,9 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     s->log.fd = s->dir = s->base.fd = -1;
     s->verify = verify;
     atomic_init(&s->budget.bytes, 0);
+#ifdef RSI_MEASURE_HEAP
+    atomic_init(&s->budget.peak, 0);
+#endif
     s->options = options;
     s->budget.limit = options.memory_limit;
     s->budget.reserve = options.reserve_bytes;

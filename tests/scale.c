@@ -111,8 +111,8 @@ static uint64_t snapshot_bytes(void) {
         if (strncmp(p->d_name, "map-", 4))
             continue;
         struct stat st;
-        CHECK(!bytes && !fstatat(dirfd(d), p->d_name, &st, 0));
-        bytes = st.st_size;
+        CHECK(!fstatat(dirfd(d), p->d_name, &st, 0));
+        bytes += st.st_size;
     }
     CHECK(!closedir(d) && bytes);
     return bytes;
@@ -222,7 +222,10 @@ static void measure(uint64_t count) {
         double checkpoint = ms(start);
         uint64_t bytes = snapshot_bytes();
         uint64_t written = 64 + 4096 * written_pages;
-        CHECK(written <= bytes && (cloned || written == bytes));
+        CHECK(written <= bytes);
+#if !defined(RSI_RADIX) && !defined(RSI_LSM)
+        CHECK(cloned || written == bytes);
+#endif
         printf(" replay_ms=%.3f replay_heap=%zu checkpoint_ms=%.3f snapshot=%" PRIu64
                " cloned=%d written=%" PRIu64 " amp=%.2f\n",
                replay, st.memory_bytes, checkpoint, bytes, cloned, written,

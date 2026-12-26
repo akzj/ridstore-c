@@ -120,6 +120,9 @@ struct rs_store {
     } txn;
     struct {
         atomic_size_t bytes;
+#ifdef RSI_MEASURE_HEAP
+        atomic_size_t peak;
+#endif
         size_t limit;
         uint64_t reserve;
     } budget;

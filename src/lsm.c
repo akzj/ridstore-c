@@ -25,6 +25,35 @@ rs_result rsi_run_validate(const uint8_t *p, uint64_t *last, uint64_t high) {
     return RS_OK;
 }
 
+/* One optional 256-byte Bloom filter per incremental page, at most
+ * 64 KiB per run. A missing filter always falls back to a verified read. */
+enum { WORDS = 32 };
+void rsi_filter_init(rs_store *s, run *r, uint32_t pages) {
+    if (pages >= 2 && pages <= 256)
+        r->filters = rsi_alloc(s, pages, WORDS * sizeof(uint64_t));
+}
+static bool bloom(uint64_t *bits, uint64_t id, bool insert) {
+    uint64_t h = id * UINT64_C(11400714819323198485);
+    h ^= h >> 31;
+    h *= UINT64_C(0x94d049bb133111eb);
+    for (unsigned i = 0; i < 5; i++, h >>= 11) {
+        uint64_t *word = bits + ((h >> 6) & 31);
+        uint64_t mask = UINT64_C(1) << (h & 63);
+        if (insert)
+            *word |= mask;
+        else if (!(*word & mask))
+            return false;
+    }
+    return true;
+}
+void rsi_filter_add(run *r, uint32_t page, const uint8_t *p) {
+    if (!r->filters)
+        return;
+    uint32_t n = count(p);
+    for (uint32_t i = 0; i < n; i++)
+        bloom(r->filters + page * WORDS, at(p, i).id, true);
+}
+
 rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *addr) {
     const run_set *set = base->set;
     *addr = 0;
@@ -35,6 +64,8 @@ rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *a
         uint32_t i = lower(r, id);
         if (i == r->pages || r->index[i].key != id)
             i--;
+        if (r->filters && !bloom(r->filters + i * WORDS, id, false))
+            continue;
         uint8_t p[PAGE];
         rs_result e = read_block(r, i, p);
         if (e)
@@ -85,6 +116,7 @@ static rs_result emit(output *o) {
             rsi_set64(p + 24 + 16 * i, v.addr);
         }
     }
+    rsi_filter_add(o->w->dest, o->w->dest->pages, p);
     o->w->dest->last = o->buffer[o->n - 1].id;
     o->n = 0;
     return emit_block(o->w, p);
@@ -144,28 +176,48 @@ static rs_result merge_all(const run_set *set, const entry *delta, size_t n, vis
     }
     size_t k = 0;
     for (;;) {
+        /* Drain the leading cursor until another source can compete.
+         * Equality stops the fast path so every duplicate is consumed. */
         entry winner = k < n ? delta[k] : (entry){0};
+        unsigned source = runs;
         for (unsigned i = 0; i < runs; i++) {
             entry v = cursors[i].current;
-            if (v.id && (!winner.id || v.id < winner.id))
+            if (v.id && (!winner.id || v.id < winner.id)) {
                 winner = v;
+                source = i;
+            }
         }
         if (!winner.id)
             return RS_OK;
-        if (k < n && delta[k].id == winner.id)
-            k++;
+        uint64_t limit = source != runs && k < n ? delta[k].id : 0;
         for (unsigned i = 0; i < runs; i++) {
+            if (i == source)
+                continue;
             if (cursors[i].current.id == winner.id) {
                 rs_result e = advance(&cursors[i]);
                 if (e)
                     return e;
             }
+            uint64_t next = cursors[i].current.id;
+            if (next && (!limit || next < limit))
+                limit = next;
         }
-        if (winner.addr) {
-            rs_result e = visit(ctx, winner.id, winner.addr);
-            if (e)
-                return e;
-        }
+        do {
+            if (winner.addr) {
+                rs_result e = visit(ctx, winner.id, winner.addr);
+                if (e)
+                    return e;
+            }
+            if (source == runs) {
+                k++;
+                winner = k < n ? delta[k] : (entry){0};
+            } else {
+                rs_result e = advance(&cursors[source]);
+                if (e)
+                    return e;
+                winner = cursors[source].current;
+            }
+        } while (winner.id && (!limit || winner.id < limit));
     }
 }
 rs_result rsi_run_walk(const run_set *set, visit_ref visit, void *ctx) {
@@ -175,6 +227,8 @@ rs_result rsi_run_build(const backend_input *in, const entry *delta, run_writer 
     output o = {.w = w, .retire = in->retire};
     size_t n = in->frozen->used;
     rs_result e = RS_OK;
+    if (!merge)
+        rsi_filter_init(w->owner, w->dest, (uint32_t)((n + ITEMS - 1) / ITEMS));
     if (merge)
         e = merge_all(in->base->set, delta, n, append, &o);
     else

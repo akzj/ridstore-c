@@ -25,6 +25,11 @@ void *rsi_alloc(rs_store *s, size_t count, size_t width) {
         if (used > s->budget.limit || n > s->budget.limit - used)
             return NULL;
     } while (!atomic_compare_exchange_weak(&s->budget.bytes, &used, used + n));
+#ifdef RSI_MEASURE_HEAP
+    size_t peak = atomic_load(&s->budget.peak);
+    while (peak < used + n && !atomic_compare_exchange_weak(&s->budget.peak, &peak, used + n)) {
+    }
+#endif
     block *b = calloc(1, n);
     if (!b) {
         atomic_fetch_sub(&s->budget.bytes, n);
