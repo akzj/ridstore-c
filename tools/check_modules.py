@@ -1,0 +1,71 @@
+"""Check direct module dependencies and public symbol ownership in a normal C build."""
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# Each line lists the providers a consumer may call, including public API calls.
+allowed = {
+    "codec": "",
+    "io": "",
+    "budget": "",
+    "manifest": "budget codec io",
+    "log": "budget codec io manifest",
+    "snapshot": "budget codec io log",
+    "mapping": "budget codec snapshot",
+    "batch": "budget codec mapping log",
+    "checkpoint": "budget io log manifest snapshot",
+    "writer": "batch checkpoint io log",
+    "read": "batch log mapping",
+    "recovery": "budget codec io log manifest mapping snapshot",
+    "maintenance": "batch budget checkpoint io log mapping writer",
+    "store": "batch budget checkpoint io log maintenance recovery writer",
+}
+
+sources = {path.stem for path in Path("src").glob("*.c")}
+if sources != set(allowed):
+    sys.exit(f"unaccounted sources: {sources ^ set(allowed)}")
+
+# Keep the allowed graph acyclic even when optimization removes a call.
+pending = dict(allowed)
+while pending:
+    leaves = [name for name, deps in pending.items() if pending.keys().isdisjoint(deps.split())]
+    if not leaves:
+        sys.exit(f"cyclic module dependencies among {sorted(pending)}")
+    for name in leaves:
+        del pending[name]
+
+public = set(re.findall(r"\b(rs_\w+)\s*\(", Path("include/ridstore.h").read_text()))
+owners = {}
+imports = {}
+for path in map(Path, sys.argv[1:]):
+    imports[path.stem] = set()
+    for line in subprocess.check_output(["nm", "-g", str(path)], text=True).splitlines():
+        match = re.search(r"\b([UT]) _?(\w+)$", line)
+        if not match:
+            continue
+        kind, symbol = match.groups()
+        if kind == "U":
+            imports[path.stem].add(symbol)
+        else:
+            if symbol in owners:
+                sys.exit(f"duplicate symbol {symbol}")
+            if symbol not in public and not symbol.startswith("rsi_"):
+                sys.exit(f"{path}: undeclared external function {symbol}")
+            owners[symbol] = path.stem
+
+if set(imports) != set(allowed):
+    sys.exit(f"unaccounted modules: {set(imports) ^ set(allowed)}")
+if public - owners.keys():
+    sys.exit(f"missing public functions: {public - owners.keys()}")
+for name, symbols in imports.items():
+    for symbol in symbols - owners.keys():
+        if symbol.startswith(("rs_", "rsi_")):
+            sys.exit(f"{name}: unresolved internal dependency {symbol}")
+    for symbol in symbols & owners.keys():
+        provider = owners[symbol]
+        if provider != name and provider not in allowed[name].split():
+            sys.exit(f"{name} -> {provider} via {symbol} violates module boundary")
+
+print(f"PASS: {len(imports)} modules, {len(public)} public functions")

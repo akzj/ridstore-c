@@ -1,4 +1,9 @@
-#include "internal.h"
+#include "ridstore.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
+#include "codec.h"
+#include "io.h"
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -48,9 +53,11 @@ static void transactions(void) {
     memset(data, 0x55, RIDSTORE_MAX_RECORD_SIZE);
     assert(rs_put(b, z, data, RIDSTORE_MAX_RECORD_SIZE + 1) == RS_LIMIT);
     OK(rs_put(b, z, data, RIDSTORE_MAX_RECORD_SIZE));
-    if (RIDSTORE_SEGMENT_SIZE == 352)
-        assert(s->end == 352);
     OK(rs_commit(b, &seq));
+    if (RIDSTORE_SEGMENT_SIZE == 352) {
+        struct stat st;
+        assert(!stat("db/seg-00000002", &st) && st.st_size == 352);
+    }
     assert(seq == 1);
     check(s, x, NULL);
     OK(rs_put(a, x, "after", 5));
@@ -139,17 +146,21 @@ static void integrity(void) {
     OK(rs_allocate(b, &id));
     OK(rs_put(b, id, "X", 1));
     OK(rs_commit(b, NULL));
-    uint32_t end = s->end;
-    assert(pwrite(s->fd, "tail", 4, end) == 4);
     OK(rs_close(s));
+    int fd = open("bad/seg-00000001", O_RDWR);
+    assert(fd >= 0);
+    off_t end = lseek(fd, 0, SEEK_END);
+    assert(end > 0 && pwrite(fd, "tail", 4, end) == 4);
+    close(fd);
     OK(rs_open("bad", &s));
-    assert(s->end == end);
-    struct stat st;
-    assert(!fstat(s->fd, &st) && st.st_size == end);
     check(s, id, "X");
-    /* Two Reserve records precede the first Put. */
-    assert(pwrite(s->fd, "Y", 1, 64 + 32 + 32 + 32) == 1);
     OK(rs_close(s));
+    struct stat st;
+    fd = open("bad/seg-00000001", O_RDWR);
+    assert(fd >= 0 && !fstat(fd, &st) && st.st_size == end);
+    /* Two Reserve records precede the first Put. */
+    assert(pwrite(fd, "Y", 1, 64 + 32 + 32 + 32) == 1);
+    close(fd);
     assert(rs_open("bad", &s) == RS_CORRUPT);
 }
 
@@ -326,6 +337,7 @@ static void cleanup(const char *path) {
 }
 #ifdef RS_TESTING
 static void pause_point(const char *);
+static atomic_bool queued_wait;
 static _Atomic(const char *) crash_at;
 static _Atomic(const char *) inject;
 bool rs_test_fail(const char *point) {
@@ -333,6 +345,10 @@ bool rs_test_fail(const char *point) {
     return name && !strcmp(point, name) && atomic_compare_exchange_strong(&inject, &name, NULL);
 }
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "queue-wait")) {
+        atomic_store(&queued_wait, true);
+        return;
+    }
     pause_point(where);
     if (crash_at && !strcmp(where, crash_at))
         _exit(73);
@@ -396,7 +412,7 @@ static void pause_on(const char *where) {
 }
 static void wait_pause(void) {
     pthread_mutex_lock(&gate);
-    struct timespec until = after_ms(10000);
+    struct timespec until = rsi_after_ms(10000);
     while (!paused)
         assert(!pthread_cond_timedwait(&event, &gate, &until));
     pthread_mutex_unlock(&gate);
@@ -570,6 +586,7 @@ static void backpressure(void) {
         OK(rs_allocate(b[i], &id));
         OK(rs_put(b[i], id, "x", 1));
     }
+    atomic_store(&queued_wait, false);
     pause_on("before-commit-sync");
     pthread_t t[3];
     assert(!pthread_create(&t[0], NULL, queue_submit, b[0]));
@@ -578,9 +595,7 @@ static void backpressure(void) {
         assert(!pthread_create(&t[i], NULL, queue_submit, b[i]));
     bool blocked = false;
     for (int i = 0; i < 2000 && !blocked; i++) {
-        pthread_mutex_lock(&s->queue);
-        blocked = s->queued == 1 && s->waits;
-        pthread_mutex_unlock(&s->queue);
+        blocked = atomic_load(&queued_wait);
         nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
     assert(blocked);
@@ -753,13 +768,18 @@ static void truncation(void) {
     OK(rs_allocate(b, &y));
     OK(rs_put(b, x, "one", 3));
     OK(rs_put(b, y, "two", 3));
-    uint32_t off = s->end;
+    rs_stats stats;
+    OK(rs_status(s, &stats));
+    off_t off = (off_t)stats.log_bytes;
     OK(rs_commit(b, NULL));
-    size_t n = s->end - off;
-    uint8_t saved[64];
-    assert(n == sizeof saved && s->seg == 1);
-    assert(pread(s->fd, saved, n, off) == (ssize_t)n);
+    OK(rs_status(s, &stats));
     OK(rs_close(s));
+    size_t n = stats.log_bytes - (uint64_t)off;
+    uint8_t saved[64];
+    assert(n == sizeof saved && stats.active_segment == 1);
+    int source = open("cut/seg-00000001", O_RDONLY);
+    assert(source >= 0 && pread(source, saved, n, off) == (ssize_t)n);
+    close(source);
     /* Recreate possible partial tails of an unacknowledged two-RID Commit. */
     for (size_t k = 0; k <= n; k++) {
         int fd = open("cut/seg-00000001", O_RDWR);
@@ -777,7 +797,7 @@ static void truncation(void) {
 }
 
 int main(void) {
-    assert(crc("123456789", 9) == 0xe3069283);
+    assert(rsi_crc("123456789", 9) == 0xe3069283);
     char path[] = "/tmp/ridstore-test-XXXXXX";
     assert(mkdtemp(path) && !chdir(path));
 #ifdef RS_TESTING

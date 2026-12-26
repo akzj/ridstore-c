@@ -1,0 +1,13 @@
+#ifndef RIDSTORE_PRIVATE_RUNTIME_H
+#define RIDSTORE_PRIVATE_RUNTIME_H
+#include "ridstore.h"
+#include <stdbool.h>
+
+void *rsi_writer_main(void *arg);
+void *rsi_maintenance_main(void *arg);
+rs_result rsi_relocation_begin(rs_store *s, rs_batch **out);
+rs_result rsi_recovery_open(rs_store *s, bool create);
+/* Enter and leave with state write lock; both may temporarily release it. */
+void rsi_wait_for_snapshot_locked(rs_store *s);
+rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire);
+#endif

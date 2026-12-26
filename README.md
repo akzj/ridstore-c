@@ -6,16 +6,20 @@
 
 B+ 树的节点和独立存放的变长值都可以是普通记录，共用一套 ID 映射。这个选择源于[早期 B+ 树与 Blob 存储的实践](docs/02-wal.md)。
 
+v0.2.1 保留 v0.2.0 的公共 API 和磁盘格式。修改引擎前先读[模块边界与状态发布](design/05-modules.md)，了解每个模块负责的状态、提交何时可见、旧段何时能删除。
+
 ## 构建与运行
 
 ```sh
 make all
 ./build/basic "$(mktemp -d)/store"
-make test
+make check
 make sanitize
 make tsan
 make soak SOAK_SECONDS=120
 ```
+
+`make check` 运行双配置测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
 
 产物为 `build/libridstore.a` 和 `build/basic`。应用链接时加 `-pthread`。示例涵盖创建、提交、检查点、离线校验、重开和读回。详见[公共头文件](include/ridstore.h)、[示例](examples/basic.c)和[测试](tests/test.c)。
 

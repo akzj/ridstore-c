@@ -1,0 +1,86 @@
+#include "internal.h"
+#include "mapping.h"
+#include "budget.h"
+#include "codec.h"
+#include "snapshot.h"
+
+/* Linear probing, zero key denotes an unused slot. Deleted keys keep their slot. */
+static entry *find(entry *map, size_t slots, uint64_t id) {
+    size_t i = (id * UINT64_C(11400714819323198485)) & (slots - 1);
+    while (map[i].id && map[i].id != id)
+        i = (i + 1) & (slots - 1);
+    return map + i;
+}
+rs_result rsi_mapping_get(rs_store *s, uint64_t id, uint64_t *out) {
+    if (s->failed)
+        return RS_IO;
+    entry *v =
+        s->index.active.slots ? find(s->index.active.items, s->index.active.slots, id) : NULL;
+    if ((!v || !v->id) && s->index.frozen.slots)
+        v = find(s->index.frozen.items, s->index.frozen.slots, id);
+    if (v && v->id) {
+        *out = v->addr;
+        return RS_OK;
+    }
+    return rsi_snapshot_lookup(&s->base, id, out);
+}
+rs_result rsi_mapping_reserve(rs_store *s, size_t extra) {
+    if (extra > s->format.delta_limit)
+        return RS_LIMIT;
+    size_t cap = s->index.active.slots ? s->index.active.slots : 64;
+    if (extra > SIZE_MAX - s->index.active.used)
+        return RS_LIMIT;
+    while (cap / 2 < s->index.active.used + extra) {
+        if (cap > SIZE_MAX / 2 / sizeof(entry))
+            return RS_LIMIT;
+        cap *= 2;
+    }
+    if (cap == s->index.active.slots)
+        return RS_OK;
+    entry *map = rsi_alloc(s, cap, sizeof *map);
+    if (!map)
+        return RS_NOMEM;
+    for (size_t i = 0; i < s->index.active.slots; i++) {
+        entry v = s->index.active.items[i];
+        if (v.id)
+            *find(map, cap, v.id) = v;
+    }
+    rsi_free(s->index.active.items);
+    s->index.active.items = map;
+    s->index.active.slots = cap;
+    return RS_OK;
+}
+void rsi_mapping_apply(rs_store *s, const uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i += 16) {
+        uint64_t id = rsi_u64(p + i);
+        entry *v = find(s->index.active.items, s->index.active.slots, id);
+        if (!v->id)
+            s->index.active.used++;
+        *v = (entry){id, rsi_u64(p + i + 8)};
+    }
+    s->index.seq++;
+}
+
+rs_result rsi_mapping_count(rs_store *s, uint64_t *count) {
+    rs_result e = RS_OK;
+    *count = s->base.live;
+    for (int layer = 0; layer < 2; layer++) {
+        size_t slots = layer ? s->index.active.slots : s->index.frozen.slots;
+        entry *map = layer ? s->index.active.items : s->index.frozen.items;
+        for (size_t i = 0; !e && i < slots; i++) {
+            entry v = map[i];
+            if (!v.id)
+                continue;
+            if (!layer && s->index.active.slots &&
+                find(s->index.active.items, s->index.active.slots, v.id)->id)
+                continue;
+            uint64_t old = 0;
+            e = rsi_snapshot_lookup(&s->base, v.id, &old);
+            if (old && !v.addr)
+                (*count)--;
+            if (!old && v.addr)
+                (*count)++;
+        }
+    }
+    return e;
+}

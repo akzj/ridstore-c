@@ -1,0 +1,253 @@
+#include "internal.h"
+#include "batch.h"
+#include "log.h"
+#include "mapping.h"
+#include "budget.h"
+#include <stdlib.h>
+
+typedef struct {
+    entry change;
+    uint64_t expected;
+    bool allocated, changed, conditional;
+} mutation;
+struct rs_batch {
+    rs_store *s;
+    uint64_t id;
+    size_t count, capacity;
+    mutation *items;
+    rs_batch *next;
+    bool relocation;
+};
+
+rs_store *rsi_batch_store(const rs_batch *b) {
+    return b ? b->s : NULL;
+}
+size_t rsi_batch_size(const rs_batch *b) {
+    return b->count;
+}
+void rsi_batch_dispose(rs_store *s) {
+    while (s->txn.pool) {
+        rs_batch *b = s->txn.pool;
+        s->txn.pool = b->next;
+        rsi_free(b->items);
+        rsi_free(b);
+    }
+}
+static rs_result current_address(rs_store *s, uint64_t id, uint64_t *addr) {
+    rs_result e = rsi_mapping_get(s, id, addr);
+    if (e)
+        s->failed = true;
+    return e;
+}
+static rs_result issue(rs_store *s, bool batch, uint64_t *out) {
+    if (s->failed)
+        return RS_IO;
+    uint64_t *v = batch ? &s->ids.bid : &s->ids.rid;
+    uint64_t *high = batch ? &s->ids.bid_high : &s->ids.rid_high;
+    if (*v == *high) {
+        if (*high > UINT64_MAX - 1024)
+            return RS_LIMIT;
+        record r = {RESERVE, 0, s->ids.rid_high, s->ids.bid_high};
+        if (batch)
+            r.arg += 1024;
+        else
+            r.batch += 1024;
+        rs_result e = rsi_append(s, r, NULL, true, NULL);
+        if (e)
+            return e;
+        *high += 1024;
+    }
+    *out = ++*v;
+    return RS_OK;
+}
+
+rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
+    if (!s || !out)
+        return RS_INVALID;
+    *out = NULL;
+    if (s->txn.batches >= RIDSTORE_MAX_BATCHES)
+        return RS_BUSY;
+    rs_batch *b = s->txn.pool;
+    if (b)
+        s->txn.pool = b->next;
+    else
+        b = rsi_alloc(s, 1, sizeof *b);
+    if (!b)
+        return RS_NOMEM;
+    rs_result e = issue(s, true, &b->id);
+    if (e) {
+        rsi_free(b->items);
+        rsi_free(b);
+        return e;
+    }
+    b->count = 0;
+    b->relocation = relocation;
+    b->s = s;
+    b->next = s->txn.open;
+    s->txn.open = b;
+    s->txn.batches++;
+    *out = b;
+    return RS_OK;
+}
+
+static mutation *item(rs_batch *b, uint64_t id) {
+    for (size_t i = 0; i < b->count; i++)
+        if (b->items[i].change.id == id)
+            return b->items + i;
+    return NULL;
+}
+static rs_result reserve_item(rs_batch *b) {
+    if (b->count >= b->s->format.max_changes)
+        return RS_LIMIT;
+    if (b->count == b->capacity) {
+        size_t n = b->capacity ? 2 * b->capacity : 8;
+        mutation *p = rsi_grow(b->s, b->items, n * sizeof *p);
+        if (!p)
+            return RS_NOMEM;
+        b->items = p;
+        b->capacity = n;
+    }
+    return RS_OK;
+}
+rs_result rsi_batch_allocate(rs_batch *b, uint64_t *id) {
+    if (!b || !id)
+        return RS_INVALID;
+    rs_result e = reserve_item(b);
+    if (!e)
+        e = issue(b->s, false, id);
+    if (!e)
+        b->items[b->count++] = (mutation){.allocated = true, .change.id = *id};
+    return e;
+}
+static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, bool del) {
+    if (!b || !id || (len && !data))
+        return RS_INVALID;
+    rs_store *s = b->s;
+    if (s->failed)
+        return RS_IO;
+    if (len > s->format.max_value)
+        return RS_LIMIT;
+    mutation *m = item(b, id);
+    if (!m) {
+        if (id > s->ids.rid_high)
+            return RS_NOT_FOUND;
+        if (!del) {
+            uint64_t addr;
+            rs_result status = current_address(s, id, &addr);
+            if (status || !addr)
+                return status ? status : RS_NOT_FOUND;
+        }
+        rs_result e = reserve_item(b);
+        if (e)
+            return e;
+    }
+    uint64_t a = 0;
+    if (!del) {
+        rs_result admission = rsi_admit_put(s, b->relocation, (uint32_t)len);
+        if (admission)
+            return admission;
+        rs_result e = rsi_append(s, (record){PUT, (uint32_t)len, b->id, id}, data, false, &a);
+        if (e)
+            return e;
+    }
+    if (!m) {
+        m = b->items + b->count++;
+        *m = (mutation){.change.id = id};
+    }
+    m->changed = true;
+    m->change.addr = a;
+    return RS_OK;
+}
+rs_result rsi_batch_put(rs_batch *b, uint64_t id, const void *p, size_t n) {
+    return change(b, id, p, n, false);
+}
+rs_result rsi_batch_delete(rs_batch *b, uint64_t id) {
+    return change(b, id, NULL, 0, true);
+}
+rs_result rsi_batch_expect(rs_batch *b, uint64_t id, const rs_token *t) {
+    if (!b || !id || (t && (!t->addr || memcmp(t->store, b->s->format.uuid, 16))))
+        return RS_INVALID;
+    mutation *m = item(b, id);
+    uint64_t a = t ? t->addr : 0;
+    if (!m || !m->changed || (m->conditional && m->expected != a))
+        return RS_INVALID;
+    m->expected = a;
+    m->conditional = true;
+    return RS_OK;
+}
+
+void rsi_batch_finish(rs_batch *b) {
+    rs_batch **at = &b->s->txn.open;
+    while (*at != b)
+        at = &(*at)->next;
+    *at = b->next;
+    b->s->txn.batches--;
+    if (b->capacity > 64) {
+        rsi_free(b->items);
+        b->items = NULL;
+        b->capacity = 0;
+    }
+    b->next = b->s->txn.pool;
+    b->s->txn.pool = b;
+}
+rs_result rsi_batch_abort(rs_batch *b) {
+    if (!b)
+        return RS_INVALID;
+    rs_result e = rsi_append(b->s, (record){ABORT, 0, b->id, 0}, NULL, false, NULL);
+    rsi_batch_finish(b);
+    return e;
+}
+static int compare(const void *a, const void *b) {
+    uint64_t x = ((const mutation *)a)->change.id, y = ((const mutation *)b)->change.id;
+    return (x > y) - (x < y);
+}
+rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
+    rs_store *s = b->s;
+    if (s->failed)
+        return RS_IO;
+    if (s->index.seq == UINT64_MAX)
+        return RS_LIMIT;
+    uint32_t n = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        mutation *m = b->items + i;
+        if (!m->changed)
+            continue;
+        uint64_t old;
+        rs_result status = current_address(s, m->change.id, &old);
+        if (status)
+            return status;
+        if ((m->conditional && old != m->expected) || (!m->allocated && m->change.addr && !old))
+            return RS_CONFLICT;
+        n += 16;
+    }
+    if (!n)
+        return RS_INVALID;
+    rs_result e = rsi_mapping_reserve(s, n / 16);
+    if (e)
+        return e;
+    uint8_t *p = s->txn.commit_buf;
+    qsort(b->items, b->count, sizeof *b->items, compare);
+    uint32_t pos = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        if (!b->items[i].changed)
+            continue;
+        rsi_set64(p + pos, b->items[i].change.id);
+        rsi_set64(p + pos + 8, b->items[i].change.addr);
+        pos += 16;
+    }
+    e = rsi_append(s, (record){COMMIT, n, b->id, s->index.seq + 1}, p, false, NULL);
+    if (!e) {
+        rsi_mapping_apply(s, p, n);
+        if (seq)
+            *seq = s->index.seq;
+    }
+    return e;
+}
+
+bool rsi_batch_pins(rs_store *s, uint32_t id) {
+    for (rs_batch *b = s->txn.open; b; b = b->next)
+        for (size_t i = 0; i < b->count; i++)
+            if ((b->items[i].change.addr >> 32) == id)
+                return true;
+    return false;
+}
