@@ -33,7 +33,8 @@ typedef enum {
     RS_IO,
     RS_CORRUPT,
     RS_INCOMPATIBLE,
-    RS_UNKNOWN
+    RS_UNKNOWN,
+    RS_NO_SPACE
 } rs_result;
 
 #ifndef RIDSTORE_DELTA_LIMIT
@@ -42,6 +43,20 @@ typedef enum {
 #ifndef RIDSTORE_MAX_BATCHES
 #define RIDSTORE_MAX_BATCHES 256u
 #endif
+
+typedef struct {
+    size_t memory_limit;     /* bytes of engine heap per store */
+    size_t queue_bytes;      /* borrowed inputs admitted to the FIFO */
+    size_t buffer_bytes;     /* append buffer, rounded up to fit one record */
+    uint64_t reserve_bytes;  /* keep free when accepting new puts */
+    uint32_t flush_ms;       /* maximum buffering delay before write, not sync */
+    uint32_t maintenance_ms; /* zero disables periodic maintenance */
+    uint32_t queue_depth;
+} rs_options;
+
+rs_options rs_defaults(void);
+rs_result rs_create_ex(const char *path, const rs_options *options, rs_store **out);
+rs_result rs_open_ex(const char *path, const rs_options *options, rs_store **out);
 
 /* Store calls may overlap. A batch belongs to one caller at a time.
  * Quiesce all callers before close. Do not share handles across fork.
@@ -65,7 +80,10 @@ rs_result rs_abort(rs_batch *b);
 typedef struct {
     uint64_t commit_seq, covered_seq, live_records, log_bytes, sync_groups;
     uint32_t active_segment, sealed_segments, pinned_segments;
-    size_t open_batches, delta_entries;
+    size_t open_batches, delta_entries, frozen_entries, buffered_bytes, memory_bytes;
+    size_t queued_bytes, queued_requests;
+    uint64_t queue_waits, buffer_writes, checkpoints, reclaimed_segments;
+    rs_result maintenance_error;
 } rs_stats;
 rs_result rs_status(rs_store *s, rs_stats *stats);
 rs_result rs_checkpoint(rs_store *s);

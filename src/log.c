@@ -16,7 +16,16 @@ _Static_assert(RIDSTORE_SEGMENT_SIZE <= UINT32_MAX &&
 rs_result transfer(int fd, void *buf, size_t n, off_t off, bool write_mode) {
     uint8_t *p = buf;
     while (n) {
-        ssize_t k = write_mode ? pwrite(fd, p, n, off) : pread(fd, p, n, off);
+        if (rs_test_fail(write_mode ? "write" : "read"))
+            return RS_IO;
+        size_t count = n;
+        if (rs_test_fail("short"))
+            count = 1;
+        if (rs_test_fail("interrupt")) {
+            errno = EINTR;
+            continue;
+        }
+        ssize_t k = write_mode ? pwrite(fd, p, count, off) : pread(fd, p, count, off);
         if (k < 0 && errno == EINTR)
             continue;
         if (k < 0)
@@ -30,6 +39,8 @@ rs_result transfer(int fd, void *buf, size_t n, off_t off, bool write_mode) {
     return RS_OK;
 }
 rs_result flush(int fd) {
+    if (rs_test_fail("sync"))
+        return RS_IO;
     while (fsync(fd) < 0)
         if (errno != EINTR)
             return RS_IO;
@@ -51,7 +62,7 @@ static void segment_header(rs_store *s, uint32_t id, uint8_t *h) {
 /* CURRENT has a sealed end per segment. Zero denotes retired or active. */
 rs_result install(rs_store *s) {
     size_t n = 88 + 4ull * s->seg;
-    uint8_t *p = calloc(1, n);
+    uint8_t *p = rs_alloc(s, 1, n);
     if (!p)
         return RS_NOMEM;
     memcpy(p, "RIDLOG02", 8);
@@ -71,13 +82,15 @@ rs_result install(rs_store *s) {
     set32(p + n - 4, crc(p, n - 4));
     int fd = openat(s->dir, "CURRENT.tmp", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     rs_result e = fd < 0 ? RS_IO : transfer(fd, p, n, 0, true);
-    free(p);
+    rs_free(p);
     if (!e)
         e = flush(fd);
     if (fd >= 0 && close(fd))
         e = RS_IO;
     if (!e)
         rs_test_point("before-install");
+    if (!e && rs_test_fail("rename"))
+        e = RS_IO;
     if (!e && renameat(s->dir, "CURRENT.tmp", s->dir, "CURRENT"))
         e = RS_IO;
     if (!e)
@@ -99,7 +112,7 @@ static rs_result load(rs_store *s) {
     }
     size_t n = 88 + 4ull * s->seg;
     uint8_t *p = NULL;
-    if (!e && !(p = malloc(n)))
+    if (!e && !(p = rs_alloc(s, 1, n)))
         e = RS_NOMEM;
     if (!e)
         e = transfer(fd, p, n, 0, false);
@@ -128,7 +141,7 @@ static rs_result load(rs_store *s) {
                  s->delta_limit > RIDSTORE_DELTA_LIMIT)
             e = RS_INCOMPATIBLE;
     }
-    if (!e && !(s->ends = calloc(s->seg, sizeof *s->ends)))
+    if (!e && !(s->ends = rs_alloc(s, s->seg, sizeof *s->ends)))
         e = RS_NOMEM;
     if (!e) {
         for (uint32_t i = 0; i < s->seg; i++)
@@ -136,7 +149,7 @@ static rs_result load(rs_store *s) {
         if (s->ends[s->seg - 1])
             e = RS_CORRUPT;
     }
-    free(p);
+    rs_free(p);
     return e;
 }
 
@@ -144,7 +157,7 @@ static rs_result rotate(rs_store *s) {
     if (s->seg == UINT32_MAX)
         return RS_LIMIT;
     uint32_t id = s->seg + 1;
-    uint32_t *ends = realloc(s->ends, sizeof *ends * (size_t)id);
+    uint32_t *ends = rs_grow(s, s->ends, sizeof *ends * (size_t)id);
     if (!ends)
         return RS_NOMEM;
     s->ends = ends;
@@ -181,56 +194,85 @@ static rs_result rotate(rs_store *s) {
     return RS_OK;
 }
 
-rs_result append(rs_store *s, record r, const void *data, bool sync, uint64_t *addr) {
+rs_result drain(rs_store *s, bool sync) {
     if (s->failed)
         return RS_IO;
-    size_t n = span(r.type, r.len);
-    if (n > s->capacity - SEG_HEADER)
-        return RS_LIMIT;
-    uint8_t *p = malloc(n);
-    if (!p)
-        return RS_NOMEM;
     rs_result e = RS_OK;
-    if (n > s->capacity - s->end)
-        e = rotate(s);
-    if (!e) {
-        uint64_t a = address(s->seg, s->end);
-        encode(p, a, r, data);
-        size_t h = header_size(r.type);
-        if (r.len)
-            memcpy(p + h, data, r.len);
-        memset(p + h + r.len, 0, n - h - r.len);
-        e = transfer(s->fd, p, n, s->end, true);
-        if (!e && sync)
-            e = flush(s->fd);
+    if (s->buffered) {
+        rs_test_point("buffer-write");
+        e = transfer(s->fd, s->buffer, s->buffered, s->end - s->buffered, true);
         if (!e) {
-            s->end += (uint32_t)n;
-            if (addr)
-                *addr = a;
-        } else if (r.type == COMMIT)
-            e = RS_UNKNOWN;
+            s->buffered = 0;
+            s->writes++;
+        }
     }
-    free(p);
+    if (!e && sync)
+        e = flush(s->fd);
     if (e)
         s->failed = true;
     return e;
 }
 
-rs_result read_put(rs_store *s, uint64_t addr, uint64_t rid, uint64_t bid, void *buf, size_t *len) {
+rs_result append(rs_store *s, record r, const void *data, bool sync, uint64_t *addr) {
+    if (s->failed)
+        return RS_IO;
+    size_t n = span(r.type, r.len);
+    if (n > s->buffer_size || n > s->capacity - SEG_HEADER)
+        return RS_LIMIT;
+    if (n > s->capacity - s->end) {
+        rs_result e = drain(s, false);
+        if (!e)
+            e = rotate(s);
+        if (e) {
+            s->failed = true;
+            return e;
+        }
+    }
+    if (n > s->buffer_size - s->buffered && drain(s, false))
+        return RS_IO;
+    if (!s->buffered)
+        s->deadline = after_ms(s->options.flush_ms);
+    uint8_t *p = s->buffer + s->buffered;
+    uint64_t a = address(s->seg, s->end);
+    encode(p, a, r, data);
+    size_t h = header_size(r.type);
+    if (r.len)
+        memcpy(p + h, data, r.len);
+    memset(p + h + r.len, 0, n - h - r.len);
+    s->end += (uint32_t)n;
+    s->buffered += n;
+    if (addr)
+        *addr = a;
+    if (sync || s->buffered >= s->options.buffer_bytes) {
+        rs_result e = drain(s, sync);
+        if (e)
+            return r.type == COMMIT ? RS_UNKNOWN : e;
+    }
+    return RS_OK;
+}
+
+static rs_result get_record(rs_store *s, uint64_t addr, uint64_t rid, uint64_t bid, void *buf,
+                            size_t *len, bool pin) {
     uint32_t id = (uint32_t)(addr >> 32), off = (uint32_t)addr;
-    if (!id || id > s->seg || off < SEG_HEADER || off % 8)
-        return RS_CORRUPT;
-    uint32_t end = id == s->seg ? s->end : s->ends[id - 1];
-    if (off > end || end - off < HEADER)
-        return RS_CORRUPT;
+    uint32_t end = id && id <= s->seg ? (id == s->seg ? s->end : s->ends[id - 1]) : 0;
     int fd = s->fd;
-    if (id != s->seg) {
+    rs_result err = RS_OK;
+    bool owned = pin || id != s->seg;
+    if (!id || off < SEG_HEADER || off % 8 || off > end || end - off < HEADER)
+        err = RS_CORRUPT;
+    else if (owned) {
         char path[32];
         name(path, id);
         fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0)
-            return RS_IO;
+            err = RS_IO;
     }
+    if (pin)
+        pthread_rwlock_unlock(&s->lock);
+    if (err)
+        return err;
+    if (pin)
+        rs_test_point("reader-pinned");
     uint8_t h[HEADER];
     record r;
     rs_result e = transfer(fd, h, sizeof h, off, false);
@@ -246,23 +288,30 @@ rs_result read_put(rs_store *s, uint64_t addr, uint64_t rid, uint64_t bid, void 
     }
     /* References across a checkpoint can point before the replay cut. */
     if (!e && !len && (addr < s->cut || s->verify)) {
-        uint8_t *tmp = r.len ? malloc(r.len) : NULL;
+        uint8_t *tmp = r.len ? rs_alloc(s, 1, r.len) : NULL;
         if (r.len && !tmp)
             e = RS_NOMEM;
         if (!e)
             e = transfer(fd, tmp, r.len, off + HEADER, false);
         if (!e && crc(tmp, r.len) != u32(h + 8))
             e = RS_CORRUPT;
-        free(tmp);
+        rs_free(tmp);
     }
     if (!e && len) {
         e = transfer(fd, buf, r.len, off + HEADER, false);
         if (!e && crc(buf, r.len) != u32(h + 8))
             e = RS_CORRUPT;
     }
-    if (id != s->seg)
+    if (owned)
         close(fd);
     return e;
+}
+
+rs_result read_put(rs_store *s, uint64_t addr, uint64_t rid, uint64_t bid, void *buf, size_t *len) {
+    return get_record(s, addr, rid, bid, buf, len, false);
+}
+rs_result pinned_get(rs_store *s, uint64_t addr, uint64_t rid, void *buf, size_t *len) {
+    return get_record(s, addr, rid, 0, buf, len, true);
 }
 
 static rs_result scan(rs_store *s, uint32_t id, uint32_t end) {
@@ -300,7 +349,7 @@ static rs_result scan(rs_store *s, uint32_t id, uint32_t end) {
             return RS_CORRUPT;
         if (span(type, r.len) > left)
             break;
-        uint8_t *data = r.len ? malloc(r.len) : NULL;
+        uint8_t *data = r.len ? rs_alloc(s, 1, r.len) : NULL;
         if (r.len && !data)
             return RS_NOMEM;
         e = transfer(s->fd, data, r.len, off + header_size(type), false);
@@ -320,7 +369,7 @@ static rs_result scan(rs_store *s, uint32_t id, uint32_t end) {
             if (!e && type == COMMIT)
                 e = replay_commit(s, r, addr, data);
         }
-        free(data);
+        rs_free(data);
         if (e)
             return e;
         off += (uint32_t)span(type, r.len);

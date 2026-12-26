@@ -46,7 +46,7 @@ rs_result snapshot_open(rs_store *s) {
         u64(h + 32) != s->covered || u32(h + 60) != crc(h, 60) ||
         st.st_size != PREFIX + (off_t)s->pages * PAGE)
         return RS_CORRUPT;
-    s->first = calloc(s->pages, sizeof(uint64_t));
+    s->first = rs_alloc(s, s->pages, sizeof(uint64_t));
     if (s->pages && !s->first)
         return RS_NOMEM;
     uint64_t prev = 0;
@@ -130,7 +130,7 @@ static rs_result merge(rs_store *s, builder *b, entry *delta, uint32_t retire) {
     uint8_t p[PAGE];
     uint32_t page = 0, i = 0, n = 0;
     size_t k = 0;
-    while (page < s->pages || i < n || k < s->used) {
+    while (page < s->pages || i < n || k < s->frozen_used) {
         if (i == n && page < s->pages) {
             rs_result e = read_page(s, page++, p);
             if (e)
@@ -139,7 +139,7 @@ static rs_result merge(rs_store *s, builder *b, entry *delta, uint32_t retire) {
             n = u32(p + 8);
         }
         entry v = i < n ? at(p, i) : (entry){0};
-        if (k < s->used && (!v.id || delta[k].id <= v.id)) {
+        if (k < s->frozen_used && (!v.id || delta[k].id <= v.id)) {
             if (v.id == delta[k].id)
                 i++;
             v = delta[k++];
@@ -162,7 +162,22 @@ static rs_result merge(rs_store *s, builder *b, entry *delta, uint32_t retire) {
     return emit_page(b);
 }
 
+/* Enter and return holding the state write lock. Never wait for a builder
+ * with this lock held: it needs the lock to install the new manifest. */
+void wait_for_snapshot(rs_store *s) {
+    while (s->building && !s->failed) {
+        pthread_mutex_lock(&s->queue);
+        pthread_rwlock_unlock(&s->lock);
+        while (s->building)
+            pthread_cond_wait(&s->thaw, &s->queue);
+        pthread_mutex_unlock(&s->queue);
+        pthread_rwlock_wrlock(&s->lock);
+        if (s->failed)
+            return;
+    }
+}
 rs_result checkpoint(rs_store *s, uint32_t retire) {
+    wait_for_snapshot(s);
     if (s->failed)
         return RS_IO;
     if (s->generation == UINT64_MAX)
@@ -170,23 +185,44 @@ rs_result checkpoint(rs_store *s, uint32_t retire) {
     uint64_t max_pages = s->pages + (s->used + ITEMS - 1) / ITEMS;
     if (max_pages > UINT32_MAX)
         return RS_LIMIT;
+    rs_result e = rs_space(s, true, PREFIX + max_pages * PAGE + 4ull * s->seg + 4096);
+    if (e)
+        return e;
     builder b = {.fd = -1};
-    b.first = calloc(max_pages + 1, sizeof(uint64_t));
-    entry *delta = calloc(s->used + 1, sizeof(entry));
+    b.first = rs_alloc(s, max_pages + 1, sizeof(uint64_t));
+    entry *delta = rs_alloc(s, s->used + 1, sizeof(entry));
     if (!b.first || !delta) {
-        free(b.first);
-        free(delta);
+        rs_free(b.first);
+        rs_free(delta);
         return RS_NOMEM;
     }
+    if (drain(s, true)) {
+        rs_free(b.first);
+        rs_free(delta);
+        return RS_IO;
+    }
+    const uint64_t cut = address(s->seg, s->end), covered = s->seq;
+    const uint64_t rid = s->rid_high, bid = s->bid_high;
+    s->frozen = s->map;
+    s->frozen_slots = s->slots;
+    s->frozen_used = s->used;
+    s->map = NULL;
+    s->slots = 0;
+    s->used = 0;
+    pthread_mutex_lock(&s->queue);
+    s->building = true;
+    pthread_mutex_unlock(&s->queue);
+    pthread_rwlock_unlock(&s->lock);
+    rs_test_point("frozen");
     size_t k = 0;
-    for (size_t i = 0; i < s->slots; i++)
-        if (s->map[i].id)
-            delta[k++] = s->map[i];
+    for (size_t i = 0; i < s->frozen_slots; i++)
+        if (s->frozen[i].id)
+            delta[k++] = s->frozen[i];
     qsort(delta, k, sizeof *delta, order);
     char path[32], old[32];
     filename(path, s->generation + 1);
     filename(old, s->generation);
-    rs_result e = flush(s->fd);
+
     if (!e && unlinkat(s->dir, path, 0) && errno != ENOENT)
         e = RS_IO;
     if (!e) {
@@ -196,13 +232,13 @@ rs_result checkpoint(rs_store *s, uint32_t retire) {
     }
     if (!e)
         e = merge(s, &b, delta, retire);
-    free(delta);
+    rs_free(delta);
     if (!e) {
         uint8_t h[PREFIX] = {0};
         memcpy(h, "RIDMAP01", 8);
         memcpy(h + 8, s->uuid, 16);
         set64(h + 24, s->generation + 1);
-        set64(h + 32, s->seq);
+        set64(h + 32, covered);
         set64(h + 40, b.total);
         set32(h + 48, b.pages);
         set32(h + 60, crc(h, 60));
@@ -212,11 +248,18 @@ rs_result checkpoint(rs_store *s, uint32_t retire) {
         e = flush(b.fd);
     if (!e)
         e = flush(s->dir);
+    pthread_rwlock_wrlock(&s->lock);
+    pthread_mutex_lock(&s->queue);
+    s->building = false;
+    pthread_cond_broadcast(&s->thaw);
+    pthread_mutex_unlock(&s->queue);
+    if (s->failed)
+        e = RS_IO;
     if (!e) {
-        s->cut = address(s->seg, s->end);
-        s->covered = s->seq;
-        s->base_rid = s->rid_high;
-        s->base_bid = s->bid_high;
+        s->cut = cut;
+        s->covered = covered;
+        s->base_rid = rid;
+        s->base_bid = bid;
         s->generation++;
         if (retire)
             s->ends[retire - 1] = 0;
@@ -227,9 +270,10 @@ rs_result checkpoint(rs_store *s, uint32_t retire) {
     if (e) {
         if (b.fd >= 0)
             close(b.fd);
-        free(b.first);
-        if (e == RS_IO || e == RS_CORRUPT)
-            s->failed = true;
+        rs_free(b.first);
+        /* A frozen layer may still be needed for reads. Fail closed and
+         * let replay reconstruct both layers from the last valid cut. */
+        s->failed = true;
         return e;
     }
     if (s->snap >= 0) {
@@ -237,13 +281,16 @@ rs_result checkpoint(rs_store *s, uint32_t retire) {
         unlinkat(s->dir, old, 0);
     }
     s->snap = b.fd;
-    free(s->first);
+    rs_free(s->first);
     s->pages = b.pages;
     s->first = b.first;
     s->live = b.total;
-    s->used = 0;
-    if (s->slots)
-        memset(s->map, 0, s->slots * sizeof(entry));
+    rs_free(s->frozen);
+    s->frozen = NULL;
+    s->frozen_used = s->frozen_slots = 0;
+    s->checkpoints++;
+    if (retire)
+        s->reclaimed++;
     if (retire) {
         snprintf(path, sizeof path, "seg-%08x", retire);
         rs_test_point("before-unlink");

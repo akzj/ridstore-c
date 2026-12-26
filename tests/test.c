@@ -325,8 +325,15 @@ static void cleanup(const char *path) {
     assert(!rmdir(path));
 }
 #ifdef RS_TESTING
-static const char *crash_at;
+static void pause_point(const char *);
+static _Atomic(const char *) crash_at;
+static _Atomic(const char *) inject;
+bool rs_test_fail(const char *point) {
+    const char *name = atomic_load(&inject);
+    return name && !strcmp(point, name) && atomic_compare_exchange_strong(&inject, &name, NULL);
+}
 void rs_test_point(const char *where) {
+    pause_point(where);
     if (crash_at && !strcmp(where, crash_at))
         _exit(73);
 }
@@ -373,6 +380,265 @@ static void failpoints(void) {
         OK(rs_verify("fault"));
         cleanup("fault");
     }
+}
+#endif
+
+#ifdef RS_TESTING
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
+static const char *pause_at;
+static bool paused;
+static void pause_on(const char *where) {
+    pthread_mutex_lock(&gate);
+    pause_at = where;
+    paused = false;
+    pthread_mutex_unlock(&gate);
+}
+static void wait_pause(void) {
+    pthread_mutex_lock(&gate);
+    struct timespec until = after_ms(10000);
+    while (!paused)
+        assert(!pthread_cond_timedwait(&event, &gate, &until));
+    pthread_mutex_unlock(&gate);
+}
+static void resume(void) {
+    pthread_mutex_lock(&gate);
+    pause_at = NULL;
+    pthread_cond_broadcast(&event);
+    pthread_mutex_unlock(&gate);
+}
+static void pause_point(const char *name) {
+    pthread_mutex_lock(&gate);
+    if (pause_at && !paused && !strcmp(name, pause_at)) {
+        paused = true;
+        pthread_cond_broadcast(&event);
+        while (pause_at)
+            pthread_cond_wait(&event, &gate);
+    }
+    pthread_mutex_unlock(&gate);
+}
+static void *snap_worker(void *arg) {
+    OK(rs_checkpoint(arg));
+    return NULL;
+}
+static void *gc_worker(void *arg) {
+    OK(rs_compact(arg, NULL));
+    return NULL;
+}
+static void *reader(void *arg) {
+    check(arg, 1, "old");
+    return NULL;
+}
+static void write_value(rs_store *s, const char *data, bool create) {
+    rs_batch *b;
+    uint64_t id = 1;
+    OK(rs_begin(s, &b));
+    if (create)
+        OK(rs_allocate(b, &id));
+    OK(rs_put(b, id, data, strlen(data)));
+    OK(rs_commit(b, NULL));
+}
+static void races(void) {
+    for (int i = 0; i < 3; i++) {
+        rs_store *s;
+        rs_options o = rs_defaults();
+        o.maintenance_ms = 0;
+        OK(rs_create_ex("race", &o, &s));
+        write_value(s, "old", true);
+        rs_batch *b;
+        uint64_t id;
+        OK(rs_begin(s, &b));
+        OK(rs_allocate(b, &id));
+        char v[256] = {0};
+        OK(rs_put(b, id, v, sizeof v));
+        OK(rs_abort(b));
+        pthread_t t;
+        if (i == 0) {
+            pause_on("frozen");
+            assert(!pthread_create(&t, NULL, snap_worker, s));
+            wait_pause();
+            check(s, 1, "old");
+            write_value(s, "new", false);
+            rs_stats st;
+            OK(rs_status(s, &st));
+            assert(st.frozen_entries == 1 && st.delta_entries == 1 && st.live_records == 1);
+        } else if (i == 1) {
+            pause_on("reader-pinned");
+            assert(!pthread_create(&t, NULL, reader, s));
+            wait_pause();
+            write_value(s, "new", false);
+            OK(rs_compact(s, NULL));
+            assert(access("race/seg-00000001", F_OK) != 0);
+        } else {
+            pause_on("before-relocate");
+            assert(!pthread_create(&t, NULL, gc_worker, s));
+            wait_pause();
+            write_value(s, "new", false);
+        }
+        resume();
+        assert(!pthread_join(t, NULL));
+        check(s, 1, "new");
+        OK(rs_close(s));
+        OK(rs_verify("race"));
+        OK(rs_open("race", &s));
+        check(s, 1, "new");
+        OK(rs_close(s));
+        cleanup("race");
+    }
+}
+static void io_faults(void) {
+    const char *faults[] = {"write", "sync", "rename", "short", "interrupt", "read"};
+    for (unsigned i = 0; i < 6; i++) {
+        rs_store *s;
+        rs_options options = rs_defaults();
+        options.flush_ms = 60000;
+        options.maintenance_ms = 0;
+        OK(rs_create_ex("io", &options, &s));
+        write_value(s, "old", true);
+        rs_batch *b;
+        OK(rs_begin(s, &b));
+        OK(rs_put(b, 1, "new", 3));
+        if (i == 2 || i == 5)
+            OK(rs_commit(b, NULL));
+        atomic_store(&inject, faults[i]);
+        if (i == 2)
+            assert(rs_checkpoint(s) == RS_IO);
+        else if (i == 5) {
+            char v[4];
+            size_t n = 4;
+            assert(rs_get(s, 1, v, &n, NULL) == RS_IO);
+        } else if (i < 2) {
+            assert(rs_commit(b, NULL) == RS_UNKNOWN);
+            assert(rs_begin(s, &b) == RS_IO);
+        } else
+            OK(rs_commit(b, NULL));
+        assert(!atomic_load(&inject));
+        if (i <= 2)
+            assert(rs_close(s) == RS_IO);
+        else
+            OK(rs_close(s));
+        OK(rs_open("io", &s));
+        check(s, 1, i == 0 ? "old" : "new");
+        OK(rs_close(s));
+        OK(rs_verify("io"));
+        cleanup("io");
+    }
+}
+static void frozen_crash(void) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        rs_store *s;
+        rs_options o = rs_defaults();
+        o.maintenance_ms = 0;
+        OK(rs_create_ex("two", &o, &s));
+        for (unsigned i = 0; i < 16; i++)
+            write_value(s, "v", true);
+        pause_on("frozen");
+        pthread_t t;
+        assert(!pthread_create(&t, NULL, snap_worker, s));
+        wait_pause();
+        for (unsigned i = 0; i < 16; i++)
+            write_value(s, "w", true);
+        _exit(42);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    rs_store *s;
+    OK(rs_verify("two"));
+    OK(rs_open("two", &s));
+    for (uint64_t i = 1; i <= 32; i++)
+        check(s, i, i <= 16 ? "v" : "w");
+    OK(rs_close(s));
+    OK(rs_verify("two"));
+    cleanup("two");
+}
+static void *queue_submit(void *p) {
+    OK(rs_commit(p, NULL));
+    return NULL;
+}
+static void backpressure(void) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    o.queue_depth = 1;
+    rs_store *s;
+    OK(rs_create_ex("pressure", &o, &s));
+    rs_batch *b[3];
+    for (int i = 0; i < 3; i++) {
+        uint64_t id;
+        OK(rs_begin(s, &b[i]));
+        OK(rs_allocate(b[i], &id));
+        OK(rs_put(b[i], id, "x", 1));
+    }
+    pause_on("before-commit-sync");
+    pthread_t t[3];
+    assert(!pthread_create(&t[0], NULL, queue_submit, b[0]));
+    wait_pause();
+    for (int i = 1; i < 3; i++)
+        assert(!pthread_create(&t[i], NULL, queue_submit, b[i]));
+    bool blocked = false;
+    for (int i = 0; i < 2000 && !blocked; i++) {
+        pthread_mutex_lock(&s->queue);
+        blocked = s->queued == 1 && s->waits;
+        pthread_mutex_unlock(&s->queue);
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(blocked);
+    resume();
+    for (int i = 0; i < 3; i++)
+        assert(!pthread_join(t[i], NULL));
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.queue_waits && st.live_records == 3 && !st.queued_requests);
+    OK(rs_close(s));
+    OK(rs_verify("pressure"));
+    cleanup("pressure");
+}
+
+static void background(void) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 20;
+    o.flush_ms = 3;
+    o.queue_depth = 1;
+    o.queue_bytes = 256;
+    rs_store *s;
+    OK(rs_create_ex("auto", &o, &s));
+    rs_batch *b;
+    uint64_t id;
+    OK(rs_begin(s, &b));
+    OK(rs_allocate(b, &id));
+    OK(rs_put(b, id, "x", 1));
+    struct timespec delay = {0, 5000000L};
+    rs_stats st;
+    for (int i = 0; i < 400; i++) {
+        OK(rs_status(s, &st));
+        if (!st.buffered_bytes)
+            break;
+        nanosleep(&delay, NULL);
+    }
+    assert(!st.buffered_bytes && st.buffer_writes >= 3);
+    OK(rs_abort(b));
+    write_value(s, "old", true);
+    write_value(s, "more", true);
+    for (int i = 0; i < 400; i++) {
+        OK(rs_status(s, &st));
+        if (st.reclaimed_segments)
+            break;
+        nanosleep(&delay, NULL);
+    }
+    assert(st.checkpoints && st.reclaimed_segments && !st.maintenance_error);
+    check(s, 2, "old");
+    OK(rs_close(s));
+    OK(rs_verify("auto"));
+    o.reserve_bytes = UINT64_MAX;
+    OK(rs_open_ex("auto", &o, &s));
+    OK(rs_begin(s, &b));
+    assert(rs_put(b, 2, "x", 1) == RS_NO_SPACE);
+    OK(rs_abort(b));
+    OK(rs_close(s));
+    o.memory_limit = 1;
+    assert(rs_open_ex("auto", &o, &s) == RS_NOMEM);
+    cleanup("auto");
 }
 #endif
 
@@ -516,6 +782,11 @@ int main(void) {
     assert(mkdtemp(path) && !chdir(path));
 #ifdef RS_TESTING
     failpoints();
+    io_faults();
+    frozen_crash();
+    races();
+    backpressure();
+    background();
 #endif
     conflict();
     corruption();
