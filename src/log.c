@@ -3,8 +3,6 @@
 #include "manifest.h"
 #include "budget.h"
 #include "io.h"
-#include <fcntl.h>
-#include <stdio.h>
 #include <unistd.h>
 
 _Static_assert(RIDSTORE_MAX_RECORD_SIZE > 0 && RIDSTORE_MAX_BATCH_MUTATIONS > 0,
@@ -14,49 +12,25 @@ _Static_assert(RIDSTORE_SEGMENT_SIZE <= UINT32_MAX &&
                    RIDSTORE_SEGMENT_SIZE >= 96ull + 16ull * RIDSTORE_MAX_BATCH_MUTATIONS,
                "largest record must fit in an empty segment");
 
-void rsi_segment_name(char path[32], uint32_t id) {
-    snprintf(path, 32, "seg-%08x", id);
-}
-void rsi_segment_header(rs_store *s, uint32_t id, uint8_t *h) {
-    memset(h, 0, SEG_HEADER);
-    memcpy(h, "RIDSEG01", 8);
-    rsi_set32(h + 8, 1);
-    rsi_set32(h + 12, id);
-    memcpy(h + 16, s->format.uuid, 16);
-    rsi_set32(h + 32, s->format.capacity);
-    rsi_set32(h + 60, rsi_crc(h, 60));
-}
-
 rs_result rsi_rotate(rs_store *s) {
     if (s->log.seg == UINT32_MAX)
         return RS_LIMIT;
     uint32_t id = s->log.seg + 1;
-    uint32_t *ends = rsi_grow(s, s->log.ends, sizeof *ends * (size_t)id);
-    if (!ends)
-        return RS_NOMEM;
-    s->log.ends = ends;
+    rs_result reserved = rsi_segments_reserve(s, id);
+    if (reserved)
+        return reserved;
     if (s->log.seg) {
         if (rsi_flush(s->log.fd))
             return RS_IO;
-        ends[s->log.seg - 1] = s->log.end;
+        s->segments.entries[s->log.seg - 1].end = s->log.end;
     }
-    ends[id - 1] = 0;
-    char path[32];
-    rsi_segment_name(path, id);
-    int fd = openat(s->dir, path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return RS_IO;
-    uint8_t h[SEG_HEADER];
-    rsi_segment_header(s, id, h);
-    rs_result e = rsi_transfer(fd, h, sizeof h, 0, true);
-    if (!e)
-        e = rsi_flush(fd);
-    if (!e)
-        e = rsi_flush(s->dir);
-    if (!e) {
-        s->log.seg = id;
-        e = rsi_install(s);
-    }
+
+    int fd;
+    rs_result e = rsi_segment_create(s, id, &fd);
+    if (e)
+        return e;
+    s->log.seg = id;
+    e = rsi_install(s);
     if (e) {
         close(fd);
         return e;
@@ -126,29 +100,6 @@ rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_
     return RS_OK;
 }
 
-rs_result rsi_log_pin(rs_store *s, uint64_t addr, record_pin *out) {
-    uint32_t id = (uint32_t)(addr >> 32), off = (uint32_t)addr;
-    if (!id || id > s->log.seg || off < SEG_HEADER || off % 8)
-        return RS_CORRUPT;
-    uint32_t end = id == s->log.seg ? s->log.end : s->log.ends[id - 1];
-    if (off > end || end - off < HEADER)
-        return RS_CORRUPT;
-    int fd;
-    if (id == s->log.seg) {
-        /* Rotation may close the original as soon as we drop the lock.
-         * The duplicate shares a file offset, so all I/O must stay positional. */
-        fd = fcntl(s->log.fd, F_DUPFD_CLOEXEC, 0);
-    } else {
-        char path[32];
-        rsi_segment_name(path, id);
-        fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    }
-    if (fd < 0)
-        return RS_IO;
-    *out = (record_pin){fd, end, addr};
-    return RS_OK;
-}
-
 rs_result rsi_log_frame(const store_format *fmt, int fd, uint64_t addr, uint32_t end,
                         log_frame *out) {
     uint32_t off = (uint32_t)addr;
@@ -213,8 +164,8 @@ rs_result rsi_log_read(const record_pin *pin, const store_format *fmt, uint64_t 
 /* Offline replay may borrow the active fd. Earlier files require a private descriptor. */
 rs_result rsi_log_verify_put(rs_store *s, uint64_t addr, uint64_t rid, uint64_t bid) {
     bool borrow = (addr >> 32) == s->log.seg;
-    record_pin pin = {s->log.fd, s->log.end, addr};
-    rs_result e = borrow ? RS_OK : rsi_log_pin(s, addr, &pin);
+    record_pin pin = {.fd = s->log.fd, .end = s->log.end, .addr = addr};
+    rs_result e = borrow ? RS_OK : rsi_segment_open(s, addr, &pin);
     if (e)
         return e;
     log_frame frame;

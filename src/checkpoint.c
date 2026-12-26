@@ -81,16 +81,16 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     /* Only rebase the snapshot fields: segment rotation may have advanced
      * while the builder ran. Keep the old fd and directory until install. */
     snapshot_state old = s->base;
-    uint32_t old_end = retire ? s->log.ends[retire - 1] : 0;
+    uint32_t old_end = retire ? s->segments.entries[retire - 1].end : 0;
     if (!e) {
         s->base = next;
         if (retire)
-            s->log.ends[retire - 1] = 0;
+            s->segments.entries[retire - 1].end = 0;
         e = rsi_install(s);
         if (e) {
             s->base = old;
             if (retire)
-                s->log.ends[retire - 1] = old_end;
+                s->segments.entries[retire - 1].end = old_end;
         }
     }
     if (e) {
@@ -114,6 +114,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     s->index.frozen = (delta_table){0};
     s->maintenance.checkpoints++;
     if (retire) {
+        rsi_segment_retire(s, retire);
         s->maintenance.reclaimed++;
         char path[32];
         rsi_segment_name(path, retire);

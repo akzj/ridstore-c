@@ -2,7 +2,7 @@ CC ?= cc
 CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
-SRC = src/codec.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
+SRC = src/codec.c src/segment.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
       src/snapshot.c src/mapping.c src/checkpoint.c src/batch.c src/writer.c \
       src/maintenance.c src/read.c src/store.c
 OBJ = $(SRC:src/%.c=build/%.o)
@@ -81,3 +81,9 @@ build/incremental: tests/incremental.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRIDSTORE_SEGMENT_SIZE=2097152 $(SRC) $< -o $@
 incremental: build/incremental
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/incremental",d.name],check=True)'
+
+.PHONY: segmentbench
+build/segmentbench: tests/readbench.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRIDSTORE_SEGMENT_SIZE=65536 -DRIDSTORE_MAX_RECORD_SIZE=4096 -DRIDSTORE_MAX_BATCH_MUTATIONS=128 $(SRC) $< -o $@
+segmentbench: build/segmentbench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/segmentbench",d.name+"/db"],check=True)'

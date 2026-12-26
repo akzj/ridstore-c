@@ -124,7 +124,7 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
         return RS_IO;
     for (uint32_t i = 1; i < limit; i++) {
         pthread_rwlock_rdlock(&s->lock);
-        uint32_t end = s->log.ends[i - 1];
+        uint32_t end = s->segments.entries[i - 1].end;
         bool skip = !end || rsi_batch_pins(s, i);
         pthread_rwlock_unlock(&s->lock);
         if (skip)

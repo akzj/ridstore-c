@@ -479,6 +479,8 @@ static void races(void) {
         rs_store *s;
         rs_options o = rs_defaults();
         o.maintenance_ms = 0;
+        if (i == 3)
+            o.max_open_segments = 1;
         OK(rs_create_ex("race", &o, &s));
         write_value(s, "old", true);
         pthread_t t;
@@ -514,6 +516,14 @@ static void races(void) {
             write_value(s, "new", false);
             OK(rs_compact(s, NULL));
             assert(access("race/seg-00000001", F_OK) != 0);
+            if (i == 3) {
+                /* A retired pin still counts against the one-slot limit. */
+                size_t len = 0;
+                assert(rs_get(s, 1, NULL, &len, NULL) == RS_BUSY);
+                rs_stats st;
+                OK(rs_status(s, &st));
+                assert(st.open_segments == 1 && st.segment_waits == 1);
+            }
         } else {
             pause_on("before-relocate");
             assert(!pthread_create(&t, NULL, gc_worker, s));
@@ -522,6 +532,11 @@ static void races(void) {
         }
         resume();
         assert(!pthread_join(t, NULL));
+        if (i == 3) {
+            rs_stats st;
+            OK(rs_status(s, &st));
+            assert(!st.open_segments);
+        }
         check(s, 1, "new");
         OK(rs_close(s));
         OK(rs_verify("race"));
@@ -531,6 +546,89 @@ static void races(void) {
         cleanup("race");
     }
 }
+static void *waiting_reader(void *arg) {
+    check(arg, 2, "latest");
+    return NULL;
+}
+static void segment_cache(void) {
+    rs_store *s;
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    o.max_open_segments = 1;
+    OK(rs_create_ex("cache", &o, &s));
+    write_value(s, "old", true);
+    pause_on("reader-pinned");
+    pthread_t held, waiting;
+    assert(!pthread_create(&held, NULL, reader, s));
+    wait_pause();
+    check(s, 1, "old"); /* A second reader can share even the sole pinned FD. */
+    rs_batch *b;
+    char block[256] = {0};
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, 1, block, sizeof block));
+    OK(rs_abort(b));
+    write_value(s, "second", true);
+    assert(!pthread_create(&waiting, NULL, waiting_reader, s));
+    rs_stats st;
+    do {
+        OK(rs_status(s, &st));
+    } while (!st.segment_waits);
+    /* The blocked reader must release the state lock and resolve RID 2 again. */
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, 2, "latest", 6));
+    OK(rs_commit(b, NULL));
+    resume();
+    assert(!pthread_join(held, NULL));
+    assert(!pthread_join(waiting, NULL));
+    OK(rs_status(s, &st));
+    assert(st.open_segments == 1 && st.segment_evictions == 1 && st.segment_hits == 1 &&
+           st.segment_misses == 2);
+    size_t len = 0;
+    assert(rs_get(s, 2, NULL, &len, NULL) == RS_SMALL);
+    atomic_store(&inject, "read");
+    char buf[8];
+    len = sizeof buf;
+    assert(rs_get(s, 2, buf, &len, NULL) == RS_IO);
+    check(s, 1, "old");
+    check(s, 2, "latest");
+    OK(rs_status(s, &st));
+    assert(st.open_segments == 1 && st.segment_evictions == 3);
+    OK(rs_close(s));
+    OK(rs_verify("cache"));
+    o.max_open_segments = 0;
+    OK(rs_open_ex("cache", &o, &s));
+    check(s, 1, "old");
+    check(s, 2, "latest");
+    OK(rs_status(s, &st));
+    assert(st.open_segments == 2 && !st.segment_evictions);
+    OK(rs_close(s));
+    cleanup("cache");
+
+    /* CLOCK clears all three bits on the first sweep. Touching 2 again
+     * protects it from eviction on the next miss, which should evict 3. */
+    o.max_open_segments = 3;
+    OK(rs_create_ex("clock", &o, &s));
+    for (int i = 0; i < 5; i++) {
+        write_value(s, "v", true);
+        OK(rs_begin(s, &b));
+        OK(rs_put(b, 1, block, sizeof block));
+        OK(rs_abort(b));
+    }
+    for (unsigned i = 1; i <= 4; i++)
+        check(s, i, "v");
+    check(s, 2, "v");
+    check(s, 5, "v");
+    check(s, 2, "v");
+    OK(rs_status(s, &st));
+    assert(st.open_segments == 3 && st.segment_hits == 2 && st.segment_misses == 5 &&
+           st.segment_evictions == 2);
+    check(s, 3, "v");
+    OK(rs_status(s, &st));
+    assert(st.segment_evictions == 3 && st.open_segments == 3);
+    OK(rs_close(s));
+    cleanup("clock");
+}
+
 static void io_faults(void) {
     const char *faults[] = {"write", "sync", "rename", "short", "interrupt", "read"};
     for (unsigned i = 0; i < 6; i++) {
@@ -852,6 +950,7 @@ int main(void) {
     io_faults();
     frozen_crash();
     races();
+    segment_cache();
     backpressure();
     background();
 #endif

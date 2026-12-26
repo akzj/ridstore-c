@@ -116,7 +116,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     for (uint32_t id = 1;; id++) {
         rsi_segment_name(path, id);
         bool last = id == s->log.seg;
-        if (!last && !s->log.ends[id - 1]) {
+        if (!last && !s->segments.entries[id - 1].end) {
             if (id >= s->base.cut >> 32)
                 return RS_CORRUPT;
             continue;
@@ -129,7 +129,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         if (fstat(s->log.fd, &st))
             return RS_IO;
         if (st.st_size < SEG_HEADER || st.st_size > s->format.capacity ||
-            (!last && st.st_size != s->log.ends[id - 1]))
+            (!last && st.st_size != s->segments.entries[id - 1].end))
             return RS_CORRUPT;
         uint8_t h[SEG_HEADER], want[SEG_HEADER];
         rsi_segment_header(s, id, want);
@@ -155,7 +155,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     s->ids.rid = s->ids.rid_high;
     s->ids.bid = s->ids.bid_high;
     for (uint32_t id = 1; id < s->log.seg; id++) {
-        if (s->log.ends[id - 1])
+        if (s->segments.entries[id - 1].end)
             continue;
         rsi_segment_name(path, id);
         if (unlinkat(s->dir, path, 0) && errno != ENOENT)

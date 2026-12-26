@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "segment.h"
 #include "manifest.h"
 #include "codec.h"
 #include "io.h"
@@ -27,7 +28,7 @@ rs_result rsi_install(rs_store *s) {
     rsi_set64(p + 68, s->base.reserved_rid);
     rsi_set64(p + 76, s->base.reserved_bid);
     for (uint32_t i = 0; i < s->log.seg; i++)
-        rsi_set32(p + 84 + 4ull * i, s->log.ends[i]);
+        rsi_set32(p + 84 + 4ull * i, s->segments.entries[i].end);
     rsi_set32(p + n - 4, rsi_crc(p, n - 4));
     int fd = openat(s->dir, "CURRENT.tmp", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
     rs_result e = fd < 0 ? RS_IO : rsi_transfer(fd, p, n, 0, true);
@@ -93,12 +94,12 @@ rs_result rsi_manifest_load(rs_store *s) {
                  s->format.delta_limit > RIDSTORE_DELTA_LIMIT)
             e = RS_INCOMPATIBLE;
     }
-    if (!e && !(s->log.ends = rsi_alloc(s, s->log.seg, sizeof *s->log.ends)))
-        e = RS_NOMEM;
+    if (!e)
+        e = rsi_segments_reserve(s, s->log.seg);
     if (!e) {
         for (uint32_t i = 0; i < s->log.seg; i++)
-            s->log.ends[i] = rsi_u32(p + 84 + 4ull * i);
-        if (s->log.ends[s->log.seg - 1])
+            s->segments.entries[i].end = rsi_u32(p + 84 + 4ull * i);
+        if (s->segments.entries[s->log.seg - 1].end)
             e = RS_CORRUPT;
     }
     rsi_free(p);

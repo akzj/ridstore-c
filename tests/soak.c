@@ -66,6 +66,7 @@ int main(int argc, char **argv) {
     assert(mkdtemp(tmp) && !chdir(tmp));
     rs_options o = rs_defaults();
     o.queue_depth = 2;
+    o.max_open_segments = 2;
     o.queue_bytes = 2048;
     o.buffer_bytes = 8192;
     o.maintenance_ms = 50;

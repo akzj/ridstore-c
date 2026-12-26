@@ -52,6 +52,7 @@ typedef struct {
     uint32_t flush_ms;       /* maximum buffering delay before write, not sync */
     uint32_t maintenance_ms; /* zero disables periodic maintenance */
     uint32_t queue_depth;
+    uint32_t max_open_segments; /* reader descriptors per store, zero selects 256 */
 } rs_options;
 
 rs_options rs_defaults(void);
@@ -65,7 +66,8 @@ rs_result rs_create(const char *path, rs_store **out);
 rs_result rs_open(const char *path, rs_store **out);
 rs_result rs_close(rs_store *s);
 
-/* *size is capacity on entry, required size on OK or SMALL. Token is optional. */
+/* RS_BUSY if all reader slots remain pinned for 100 ms.
+ * *size is capacity on entry, required size on OK or SMALL. Token is optional. */
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *size, rs_token *token);
 rs_result rs_begin(rs_store *s, rs_batch **out);
 rs_result rs_allocate(rs_batch *b, uint64_t *id);
@@ -84,6 +86,8 @@ typedef struct {
     size_t queued_bytes, queued_requests;
     uint64_t queue_waits, buffer_writes, checkpoints, reclaimed_segments;
     rs_result maintenance_error;
+    uint32_t open_segments;
+    uint64_t segment_hits, segment_misses, segment_evictions, segment_waits;
 } rs_stats;
 rs_result rs_status(rs_store *s, rs_stats *stats);
 rs_result rs_checkpoint(rs_store *s);

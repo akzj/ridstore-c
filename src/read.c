@@ -2,30 +2,38 @@
 #include "log.h"
 #include "batch.h"
 #include "mapping.h"
-#include <unistd.h>
+#include "io.h"
 
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *len, rs_token *t) {
     if (!s || !id || !len || (!buf && *len))
         return RS_INVALID;
-    pthread_rwlock_rdlock(&s->lock);
-    if (s->failed) {
-        pthread_rwlock_unlock(&s->lock);
-        return RS_IO;
-    }
-    uint64_t a = 0;
-    rs_result e = rsi_mapping_get(s, id, &a);
-    if (e || !a) {
-        pthread_rwlock_unlock(&s->lock);
-        return e ? e : RS_NOT_FOUND;
-    }
     record_pin pin;
-    e = rsi_log_pin(s, a, &pin);
-    pthread_rwlock_unlock(&s->lock);
+    uint64_t a = 0, epoch = 0;
+    struct timespec deadline = {0};
+    rs_result e;
+    for (;;) {
+        pthread_rwlock_rdlock(&s->lock);
+        e = rsi_mapping_get(s, id, &a);
+        if (!e)
+            e = a ? rsi_segment_pin(s, a, &pin, &epoch) : RS_NOT_FOUND;
+        pthread_rwlock_unlock(&s->lock);
+        if (e != RS_BUSY)
+            break;
+        struct timespec now = rsi_after_ms(0);
+        if (!deadline.tv_sec)
+            deadline = rsi_after_ms(100);
+        else if (now.tv_sec > deadline.tv_sec ||
+                 (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
+            return RS_BUSY;
+        e = rsi_segment_wait(s, epoch, &deadline);
+        if (e)
+            return e;
+    }
     if (e)
         return e;
     rs_test_point("reader-pinned");
     e = rsi_log_read(&pin, &s->format, id, buf, len);
-    close(pin.fd);
+    rsi_segment_unpin(s, &pin);
     if (!e && t) {
         memcpy(t->store, s->format.uuid, 16);
         t->addr = a;
@@ -47,13 +55,14 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
                    .sync_groups = s->writer.sync_groups};
     rs_result e = s->failed ? RS_IO : RS_OK;
     for (uint32_t i = 1; i < s->log.seg; i++) {
-        if (!s->log.ends[i - 1])
+        if (!s->segments.entries[i - 1].end)
             continue;
         st.sealed_segments++;
-        st.log_bytes += s->log.ends[i - 1];
+        st.log_bytes += s->segments.entries[i - 1].end;
         if (rsi_batch_pins(s, i))
             st.pinned_segments++;
     }
+    rsi_segment_stats(s, &st);
     st.frozen_entries = s->index.frozen.used;
     st.buffered_bytes = s->log.buffered;
     st.memory_bytes = atomic_load(&s->budget.bytes);

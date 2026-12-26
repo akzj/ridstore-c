@@ -21,9 +21,11 @@ rs_options rs_defaults(void) {
                         .reserve_bytes = 16ull << 20,
                         .flush_ms = 5,
                         .maintenance_ms = 2000,
-                        .queue_depth = 128};
+                        .queue_depth = 128,
+                        .max_open_segments = 256};
 }
 static void release(rs_store *s) {
+    rsi_segments_destroy(s);
     if (s->log.fd >= 0)
         close(s->log.fd);
     if (s->dir >= 0)
@@ -42,7 +44,6 @@ static void release(rs_store *s) {
     rsi_free(s->log.buffer);
     rsi_free(s->index.frozen.items);
     rsi_free(s->base.first);
-    rsi_free(s->log.ends);
     rsi_free(s->index.active.items);
     free(s);
 }
@@ -53,6 +54,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         return RS_INVALID;
     *out = NULL;
     rs_options options = o ? *o : rs_defaults();
+    if (!options.max_open_segments)
+        options.max_open_segments = 256;
     if (!options.queue_depth || !options.flush_ms || !options.buffer_bytes ||
         !options.queue_bytes || !options.memory_limit)
         return RS_INVALID;
@@ -65,18 +68,26 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     s->options = options;
     s->budget.limit = options.memory_limit;
     s->budget.reserve = options.reserve_bytes;
+    rs_result e = rsi_segments_init(s);
+    if (e) {
+        free(s);
+        return e;
+    }
     if (pthread_rwlock_init(&s->lock, NULL)) {
+        rsi_segments_destroy(s);
         free(s);
         return RS_IO;
     }
     if (pthread_mutex_init(&s->control, NULL)) {
         pthread_rwlock_destroy(&s->lock);
+        rsi_segments_destroy(s);
         free(s);
         return RS_IO;
     }
     if (pthread_mutex_init(&s->maintenance.serial, NULL)) {
         pthread_mutex_destroy(&s->control);
         pthread_rwlock_destroy(&s->lock);
+        rsi_segments_destroy(s);
         free(s);
         return RS_IO;
     }
@@ -89,11 +100,11 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
             pthread_mutex_destroy(&s->maintenance.serial);
             pthread_mutex_destroy(&s->control);
             pthread_rwlock_destroy(&s->lock);
+            rsi_segments_destroy(s);
             free(s);
             return RS_IO;
         }
     }
-    rs_result e = RS_OK;
     if (create && mkdir(path, 0700))
         e = errno == EEXIST ? RS_BUSY : RS_IO;
     if (!e) {

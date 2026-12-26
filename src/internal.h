@@ -30,7 +30,7 @@ typedef struct {
 } store_format;
 typedef struct {
     int fd;
-    uint32_t seg, end, *ends;
+    uint32_t seg, end;
     uint8_t *buffer;
     size_t buffered, buffer_size;
     struct timespec deadline;
@@ -58,11 +58,25 @@ typedef struct {
     rs_result error;
 } maintenance_state;
 
+typedef struct {
+    uint32_t end, handle; /* 1-based slot index, zero when not cached */
+} segment_entry;
+typedef struct {
+    segment_entry *entries;
+    size_t capacity;
+    struct segment_slot *slots;
+    uint32_t hand, limit, open;
+    pthread_mutex_t mutex;
+    pthread_cond_t available;
+    uint64_t epoch, hits, misses, evictions, waits;
+} segment_directory;
+
 struct rs_store {
     int dir;
     store_format format;
     rs_options options;
     log_state log;
+    segment_directory segments;
     snapshot_state base;
     struct {
         delta_table active, frozen;

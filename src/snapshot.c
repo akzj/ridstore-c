@@ -62,7 +62,8 @@ rs_result rsi_snapshot_open(rs_store *s) {
             entry v = at(p, j);
             uint32_t seg = (uint32_t)(v.addr >> 32), off = (uint32_t)v.addr;
             if (v.id <= prev || v.id > s->ids.rid_high || !seg || v.addr >= s->base.cut ||
-                off < SEG_HEADER || off % 8 || (seg < s->log.seg && off >= s->log.ends[seg - 1]))
+                off < SEG_HEADER || off % 8 ||
+                (seg < s->log.seg && off >= s->segments.entries[seg - 1].end))
                 return RS_CORRUPT;
             prev = v.id;
             s->base.live++;
