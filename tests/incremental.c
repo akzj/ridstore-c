@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
     cloned = false;
     uint32_t retired;
     OK(rs_compact(s, &retired));
-    assert(retired == 1 && !cloned && pages == 34);
+    assert(retired == 1 && cloned == supported && pages == (supported ? 0u : 34u));
     check(s, 1, 1);
     disable_clone = true;
     update(s, 128, 12345);
@@ -186,6 +186,7 @@ int main(int argc, char **argv) {
     OK(rs_delete(b, id));
     OK(rs_commit(b, NULL));
     checkpoint(s);
+    assert(pages == (supported ? 1u : 130u));
     absent(s, id, 0);
     check(s, id - 1, id - 1);
     OK(rs_close(s));

@@ -190,9 +190,30 @@ static rs_result emit_page(builder *b) {
     return e;
 }
 
+/* Retirement must prove that even the inherited output has no reference
+ * to the source. Read the clone itself and check against the old directory. */
+static rs_result check_retirement(const snapshot_state *base, int fd, uint32_t begin, uint32_t end,
+                                  uint32_t retire) {
+    snapshot_state clone = *base;
+    clone.fd = fd;
+    uint8_t p[PAGE];
+    for (uint32_t i = begin; i < end; i++) {
+        rs_result e = read_page(&clone, i, p);
+        if (e)
+            return e;
+        uint32_t count = rsi_u32(p + 8);
+        for (uint32_t j = 0; j < count; j++)
+            /* Only the high word of the physical address selects the segment. */
+            if (rsi_u32(p + 16 + j * 16 + 12) == retire)
+                return RS_BUSY;
+    }
+    return RS_OK;
+}
+
 /* Called only at a common page boundary, before consuming any source entry.
  * The next first key also bounds holes where a late RID might be inserted. */
-static rs_result reuse_pages(const snapshot_state *base, builder *b, const entry *next) {
+static rs_result reuse_pages(const snapshot_input *in, builder *b, const entry *next) {
+    const snapshot_state *base = in->base;
     uint32_t end = b->pages;
     while (end < base->pages &&
            (!next || (end + 1 < base->pages && next->id >= base->first[end + 1])))
@@ -200,6 +221,8 @@ static rs_result reuse_pages(const snapshot_state *base, builder *b, const entry
     if (end == b->pages)
         return RS_OK;
     rs_result e = flush_pages(b);
+    if (!e && in->retire)
+        e = check_retirement(base, b->fd, b->pages, end, in->retire);
     if (e)
         return e;
     b->page = b->buffer;
@@ -208,13 +231,13 @@ static rs_result reuse_pages(const snapshot_state *base, builder *b, const entry
     memcpy(b->checksums + 4ull * b->pages, base->checksums + 4ull * b->pages,
            4ull * (end - b->pages));
     b->total = end == base->pages ? base->live : (uint64_t)end * ITEMS;
-    if (end == base->pages)
-        b->last_id = base->last_id;
+    /* A deleted suffix may make an inherited interior page the new last. */
+    b->last_id = end == base->pages ? base->last_id : 0;
     b->pages = end;
     return RS_OK;
 }
 
-static rs_result merge(const snapshot_input *in, builder *b, entry *delta, uint32_t retire) {
+static rs_result merge(const snapshot_input *in, builder *b, entry *delta) {
     uint8_t p[PAGE];
     uint32_t page = 0, i = 0, n = 0;
     size_t k = 0;
@@ -222,7 +245,7 @@ static rs_result merge(const snapshot_input *in, builder *b, entry *delta, uint3
         if (i == n && page < in->base->pages) {
             if (b->cloned && !b->n && b->pages == page) {
                 const entry *next = k < in->frozen->used ? delta + k : NULL;
-                rs_result e = reuse_pages(in->base, b, next);
+                rs_result e = reuse_pages(in, b, next);
                 if (e)
                     return e;
                 if (page != b->pages) {
@@ -245,7 +268,7 @@ static rs_result merge(const snapshot_input *in, builder *b, entry *delta, uint3
             i++;
         if (!v.addr)
             continue;
-        if (retire && (v.addr >> 32) == retire)
+        if (in->retire && (v.addr >> 32) == in->retire)
             return RS_BUSY;
         uint8_t *dst = b->page + 16 + 16 * b->n;
         rsi_set64(dst, v.id);
@@ -257,23 +280,29 @@ static rs_result merge(const snapshot_input *in, builder *b, entry *delta, uint3
                 return e;
         }
     }
-    return emit_page(b);
+    rs_result e = emit_page(b);
+    if (!e && b->pages && !b->last_id) {
+        e = read_page(in->base, b->pages - 1, p);
+        if (!e)
+            b->last_id = at(p, rsi_u32(p + 8) - 1).id;
+    }
+    return e;
 }
 
-/* A retirement must examine every live address. Deletes can shift all
- * subsequent entries and shrink the file. Prefer sequential I/O for dense updates. */
+/* Early deletions can shift most of the file. Prefer sequential output
+ * for those and dense or scattered updates. */
 static int clone_source(const snapshot_input *in, const entry *delta, size_t count) {
     const snapshot_state *base = in->base;
-    if (in->retire || base->pages < SNAPSHOT_BATCH_PAGES)
+    if (base->pages < SNAPSHOT_BATCH_PAGES)
         return -1;
     /* Sparse random writes can be much slower than sequential output.
      * Estimate contiguous changed runs from the immutable page directory. */
     uint32_t page = 0, previous = 0, runs = 0, touched = 0;
     for (size_t i = 0; i < count; i++) {
-        if (!delta[i].addr)
-            return -1;
         while (page + 1 < base->pages && base->first[page + 1] <= delta[i].id)
             page++;
+        if (!delta[i].addr && page < base->pages / 2)
+            return -1;
         if (!i || page != previous)
             touched++;
         if (!i || page > previous + 1)
@@ -316,9 +345,15 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
             rs_test_point("snapshot-cloned");
     }
     if (!e)
-        e = merge(in, &b, delta, in->retire);
+        e = merge(in, &b, delta);
     if (!e)
         e = flush_pages(&b);
+    if (!e && b.cloned && b.pages < in->base->pages) {
+        if (rs_test_fail("snapshot-truncate") || ftruncate(b.fd, PREFIX + (off_t)b.pages * PAGE))
+            e = RS_IO;
+        else
+            rs_test_point("snapshot-truncated");
+    }
     if (!e) {
         uint8_t h[PREFIX] = {0};
         memcpy(h, "RIDMAP01", 8);

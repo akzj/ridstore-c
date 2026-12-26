@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults steady-test sparse
+check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults steady-test sparse reuse
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -197,3 +197,11 @@ build/sparse: tests/sparse.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter-out -DRS_TESTING,$(SMALL)) $(SRC) $< -o $@
 sparse: build/sparse
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/sparse",d.name],check=True)'
+
+REUSE_PAGES ?= 4096
+.PHONY: reuse reusebench
+build/reuse: tests/reuse.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRIDSTORE_SEGMENT_SIZE=2097152 $(SRC) $< -o $@
+reuse: override REUSE_PAGES = 32
+reuse reusebench: build/reuse
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/reuse",d.name,sys.argv[1]],check=True)' "$(REUSE_PAGES)"

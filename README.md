@@ -1,6 +1,8 @@
 # ridstore-c
 
-用纯 C 重新设计一个嵌入式记录存储引擎。v0.6.1 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。本轮优化[快照 Mapping 查询与连续装载](docs/mapping-scale.md)，新增 1 亿条记录的内存预算与查询对照。
+用纯 C 重新设计一个嵌入式记录存储引擎。v0.6.2 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。本轮支持[尾部删除和旧段退役时复用快照页](docs/reuse.md)，保留完整的退役引用检查。
+
+v0.6.1 优化[快照 Mapping 查询与连续装载](docs/mapping-scale.md)，新增 1 亿条记录的内存预算与查询对照。
 
 v0.6.0 引入[稀疏段目录、清单和有预算的后台回收](docs/sparse.md)。
 
@@ -40,6 +42,8 @@ make concurrent-tsan
 make faults
 make steady
 make sparse
+make reuse
+make reusebench
 make writebench
 make writeprofile
 make mixedbench
@@ -54,7 +58,7 @@ make tsan
 make soak SOAK_SECONDS=120
 ```
 
-`make check` 运行稀疏目录回归、短稳态回归、故障注入、共享 RID 并发验证、随机状态机、崩溃回放、崩溃一致性、混合组提交、双配置测试、软件 CRC32C 回归、批量搬迁、增量检查点测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
+`make check` 运行快照复用、稀疏目录回归、短稳态回归、故障注入、共享 RID 并发验证、随机状态机、崩溃回放、崩溃一致性、混合组提交、双配置测试、软件 CRC32C 回归、批量搬迁、增量检查点测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
 
 产物为 `build/libridstore.a` 和 `build/basic`。应用链接时加 `-pthread`。示例涵盖创建、提交、检查点、离线校验、重开和读回。详见[公共头文件](include/ridstore.h)、[示例](examples/basic.c)和[测试](tests/test.c)。
 
