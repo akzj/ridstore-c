@@ -58,7 +58,7 @@ void *rsi_grow(rs_store *s, void *old, size_t n) {
 
 /* A conservative admission check, never an assumption that a later write
  * must succeed. Commit and Abort can use the reserved headroom. */
-static rs_result check_space(rs_store *s, bool maintenance, uint64_t need, uint64_t *usable) {
+static rs_result check_space(rs_store *s, uint64_t keep, uint64_t need, uint64_t *usable) {
     struct statvfs st;
     rs_test_point("space-start");
     int rc = fstatvfs(s->dir, &st);
@@ -69,16 +69,18 @@ static rs_result check_space(rs_store *s, bool maintenance, uint64_t need, uint6
     if (!unit)
         return RS_IO;
     uint64_t available = st.f_bavail > UINT64_MAX / unit ? UINT64_MAX : st.f_bavail * unit;
-    uint64_t keep = maintenance ? 0 : s->budget.reserve;
-    if (available < keep || available - keep < need)
+    s->budget.available = available;
+    if (available < keep || available - keep < need) {
+        s->budget.rejections++;
         return RS_NO_SPACE;
+    }
     *usable = available - keep;
     return RS_OK;
 }
 
 rs_result rsi_space(rs_store *s, bool maintenance, uint64_t bytes) {
     uint64_t unused;
-    return check_space(s, maintenance, bytes, &unused);
+    return check_space(s, maintenance ? 0 : s->budget.reserve, bytes, &unused);
 }
 
 rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint32_t len) {
@@ -88,7 +90,8 @@ rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint
                     16ull * s->format.max_changes;
     if (relocation) {
         sample->remaining = 0;
-        return rsi_space(s, true, need);
+        uint64_t unused;
+        return check_space(s, s->options.gc_reserve_bytes, need, &unused);
     }
 
     /* Buffered bytes are charged on every Put. Any write, rotation or snapshot
@@ -102,7 +105,7 @@ rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint
     }
     sample->remaining = 0;
     uint64_t usable;
-    rs_result e = check_space(s, false, need, &usable);
+    rs_result e = check_space(s, s->budget.reserve, need, &usable);
     if (e)
         return e;
     /* The margin controls reuse only. Low-space decisions always use a fresh reading. */

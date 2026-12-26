@@ -21,6 +21,7 @@ rs_options rs_defaults(void) {
                                            : (16ull << 20),
                         .buffer_bytes = 256u << 10,
                         .reserve_bytes = 16ull << 20,
+                        .gc_reserve_bytes = 1ull << 20,
                         .flush_ms = 5,
                         .maintenance_ms = 2000,
                         .queue_depth = 128,
@@ -77,6 +78,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
 #ifdef RSI_MEASURE_HEAP
     atomic_init(&s->budget.peak, 0);
 #endif
+    if (options.gc_reserve_bytes > options.reserve_bytes)
+        options.gc_reserve_bytes = options.reserve_bytes;
     s->options = options;
     s->budget.limit = options.memory_limit;
     s->budget.reserve = options.reserve_bytes;

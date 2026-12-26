@@ -61,6 +61,7 @@ typedef struct {
     uint32_t max_open_segments;   /* reader descriptors per store, zero selects 256 */
     uint32_t gc_bytes_per_second; /* periodic copying, zero disables throttling */
     uint32_t gc_batch_bytes;      /* soft limit, a single larger record is allowed */
+    uint64_t gc_reserve_bytes;    /* protect checkpoint headroom during relocation */
 } rs_options;
 
 rs_options rs_defaults(void);
@@ -117,6 +118,7 @@ typedef struct {
     size_t queued_bytes, queued_requests;
     uint64_t queue_waits, buffer_writes, checkpoints, reclaimed_segments;
     rs_result maintenance_error;
+    uint64_t space_available, space_rejections; /* last filesystem sample, denied admissions */
     uint64_t gc_scans, gc_scan_bytes, gc_copy_bytes, gc_yields;
     uint32_t open_segments;
     uint64_t segment_hits, segment_misses, segment_evictions, segment_waits;

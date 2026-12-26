@@ -132,7 +132,7 @@ struct rs_store {
         atomic_size_t peak;
 #endif
         size_t limit;
-        uint64_t reserve;
+        uint64_t reserve, available, rejections;
     } budget;
 
     /* lock protects publication, log topology and open batches. control

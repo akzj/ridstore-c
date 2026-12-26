@@ -65,8 +65,9 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     if (s->base.generation == UINT64_MAX)
         return RS_LIMIT;
     uint64_t bytes = rsi_backend_bytes(&s->base, s->index.active.used);
-    rs_result e = rsi_space(
-        s, true, PREFIX + bytes + rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
+    rs_result e = rsi_space(s, true,
+                            s->log.buffered + PREFIX + bytes +
+                                rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
     if (e)
         return e;
     backend_state next = {.fd = -1,

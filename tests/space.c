@@ -60,5 +60,18 @@ int main(void) {
     available = s.budget.reserve;
     assert(!rsi_admit_put(&s, &sample, true, 8) && calls == 15);
     assert(rsi_admit_put(&s, &sample, false, 8) == RS_NO_SPACE && calls == 16);
+    s.options.gc_reserve_bytes = 4096;
+    s.log.seg = 1;
+    s.log.buffered = 0;
+    available = need + 4095;
+    uint64_t rejected = s.budget.rejections;
+    assert(rsi_admit_put(&s, &sample, true, 8) == RS_NO_SPACE);
+    assert(s.budget.available == available && s.budget.rejections == rejected + 1);
+    assert(!rsi_space(&s, true, need));
+    available++;
+    assert(!rsi_admit_put(&s, &sample, true, 8));
+    assert(rsi_admit_put(&s, &sample, false, 8) == RS_NO_SPACE);
+    available = need + s.budget.reserve;
+    assert(!rsi_admit_put(&s, &sample, false, 8));
     puts("PASS disk space admission");
 }
