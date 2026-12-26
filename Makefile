@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults
+check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults steady-test
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -181,3 +181,13 @@ build/faults: $(FAULT_SRC) tests/faults/hooks.h tests/faults/inject.h $(SRC) $(H
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -include tests/faults/hooks.h $(SRC) $(FAULT_SRC) -o $@
 faults: build/faults
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/faults",d.name],check=True)'
+
+STEADY_WINDOWS ?= 32
+STEADY_MS ?= 0
+.PHONY: steady steady-test
+build/steady: tests/steady.c tests/steady.h $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -include tests/steady.h $(SRC) $< -o $@
+steady-test: override STEADY_WINDOWS = 4
+steady-test: override STEADY_MS = 0
+steady steady-test: build/steady
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/steady",d.name,*sys.argv[1:]],check=True)' "$(STEADY_WINDOWS)" "$(STEADY_MS)"
