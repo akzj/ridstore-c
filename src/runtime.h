@@ -5,6 +5,7 @@
 
 void *rsi_writer_main(void *arg);
 void *rsi_maintenance_main(void *arg);
+rs_result rsi_relocation_put(rs_batch *b, uint64_t id, uint64_t old, const void *data, size_t n);
 rs_result rsi_relocation_begin(rs_store *s, rs_batch **out);
 rs_result rsi_recovery_open(rs_store *s, bool create);
 /* Enter and leave with state write lock; both may temporarily release it. */

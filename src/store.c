@@ -1,6 +1,7 @@
 #include "internal.h"
 #include "runtime.h"
 #include "batch.h"
+#include "channel.h"
 #include "budget.h"
 #include "log.h"
 #include "io.h"
@@ -25,6 +26,7 @@ rs_options rs_defaults(void) {
                         .max_open_segments = 256};
 }
 static void release(rs_store *s) {
+    rsi_channel_destroy(s);
     rsi_segments_destroy(s);
     if (s->log.fd >= 0)
         close(s->log.fd);
@@ -105,7 +107,9 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
             return RS_IO;
         }
     }
-    if (create && mkdir(path, 0700))
+    if (!verify)
+        e = rsi_channel_init(s);
+    if (!e && create && mkdir(path, 0700))
         e = errno == EEXIST ? RS_BUSY : RS_IO;
     if (!e) {
         s->dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);

@@ -42,7 +42,7 @@ typedef struct {
     uint32_t pages;
 } snapshot_state;
 typedef struct {
-    struct request *head, *tail;
+    struct channel *channel;
     pthread_t thread;
     pthread_cond_t ready, space;
     size_t queued, queued_bytes;

@@ -46,7 +46,7 @@ typedef enum {
 
 typedef struct {
     size_t memory_limit;     /* bytes of engine heap per store */
-    size_t queue_bytes;      /* borrowed inputs admitted to the FIFO */
+    size_t queue_bytes;      /* Put bytes, including blocks being processed */
     size_t buffer_bytes;     /* append buffer, rounded up to fit one record */
     uint64_t reserve_bytes;  /* keep free when accepting new puts */
     uint32_t flush_ms;       /* maximum buffering delay before write, not sync */
@@ -71,10 +71,14 @@ rs_result rs_close(rs_store *s);
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *size, rs_token *token);
 rs_result rs_begin(rs_store *s, rs_batch **out);
 rs_result rs_allocate(rs_batch *b, uint64_t *id);
+/* Put, delete and expect enqueue in FIFO order. Inputs may be reused on return.
+ * RS_OK means accepted. Deferred errors fail the batch at wait or commit. */
 rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t len);
 rs_result rs_delete(rs_batch *b, uint64_t id);
 /* Attach a precondition to an existing mutation. NULL means expect absent. */
 rs_result rs_expect(rs_batch *b, uint64_t id, const rs_token *token);
+/* Await earlier operations without committing or forcing a disk flush. */
+rs_result rs_batch_wait(rs_batch *b);
 /* Both consume the batch even on error. UNKNOWN requires reopening the store. */
 rs_result rs_commit(rs_batch *b, uint64_t *seq);
 rs_result rs_abort(rs_batch *b);

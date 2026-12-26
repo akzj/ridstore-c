@@ -17,10 +17,18 @@ struct rs_batch {
     mutation *items;
     rs_batch *next;
     bool relocation;
+    rs_result error;
 };
 
 rs_store *rsi_batch_store(const rs_batch *b) {
     return b ? b->s : NULL;
+}
+rs_result rsi_batch_error(const rs_batch *b) {
+    return b->error;
+}
+void rsi_batch_fail(rs_batch *b, rs_result error) {
+    if (!b->error)
+        b->error = error;
 }
 size_t rsi_batch_size(const rs_batch *b) {
     return b->count;
@@ -81,6 +89,7 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
         return e;
     }
     b->count = 0;
+    b->error = RS_OK;
     b->relocation = relocation;
     b->s = s;
     b->next = s->txn.open;
@@ -164,11 +173,8 @@ rs_result rsi_batch_put(rs_batch *b, uint64_t id, const void *p, size_t n) {
 rs_result rsi_batch_delete(rs_batch *b, uint64_t id) {
     return change(b, id, NULL, 0, true);
 }
-rs_result rsi_batch_expect(rs_batch *b, uint64_t id, const rs_token *t) {
-    if (!b || !id || (t && (!t->addr || memcmp(t->store, b->s->format.uuid, 16))))
-        return RS_INVALID;
+rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
     mutation *m = item(b, id);
-    uint64_t a = t ? t->addr : 0;
     if (!m || !m->changed || (m->conditional && m->expected != a))
         return RS_INVALID;
     m->expected = a;

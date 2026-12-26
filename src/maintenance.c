@@ -32,13 +32,9 @@ static rs_result relocate(rs_store *s, rs_batch **pending, uint32_t limit, uint6
         if (e)
             return e;
     }
-    rs_token token = {.addr = addr};
-    memcpy(token.store, s->format.uuid, 16);
-    rs_result e = rs_put(*pending, rid, data, len);
+    rs_result e = rsi_relocation_put(*pending, rid, addr, data, len);
     if (e == RS_NOT_FOUND)
         return RS_OK;
-    if (!e)
-        e = rs_expect(*pending, rid, &token);
     if (!e)
         rs_test_point("relocation-staged");
     if (!e && rsi_batch_size(*pending) == limit)

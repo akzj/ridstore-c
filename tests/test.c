@@ -100,8 +100,9 @@ static void transactions(void) {
     check(s, y, "");
     check(s, z, NULL);
     OK(rs_begin(s, &a));
-    assert(rs_put(a, z, "x", 1) == RS_NOT_FOUND);
-    OK(rs_abort(a));
+    OK(rs_put(a, z, "x", 1));
+    assert(rs_batch_wait(a) == RS_NOT_FOUND);
+    assert(rs_commit(a, NULL) == RS_NOT_FOUND);
     OK(rs_close(s));
 }
 
@@ -772,7 +773,7 @@ static void background(void) {
     rs_stats st;
     for (int i = 0; i < 400; i++) {
         OK(rs_status(s, &st));
-        if (!st.buffered_bytes)
+        if (!st.queued_requests && !st.buffered_bytes)
             break;
         nanosleep(&delay, NULL);
     }
@@ -793,7 +794,8 @@ static void background(void) {
     o.reserve_bytes = UINT64_MAX;
     OK(rs_open_ex("auto", &o, &s));
     OK(rs_begin(s, &b));
-    assert(rs_put(b, 2, "x", 1) == RS_NO_SPACE);
+    OK(rs_put(b, 2, "x", 1));
+    assert(rs_batch_wait(b) == RS_NO_SPACE);
     OK(rs_abort(b));
     OK(rs_close(s));
     o.memory_limit = 1;
@@ -913,6 +915,7 @@ static void truncation(void) {
     OK(rs_allocate(b, &y));
     OK(rs_put(b, x, "one", 3));
     OK(rs_put(b, y, "two", 3));
+    OK(rs_batch_wait(b));
     rs_stats stats;
     OK(rs_status(s, &stats));
     off_t off = (off_t)stats.log_bytes;
@@ -984,6 +987,7 @@ static void read_prefix(void) {
     OK(rs_commit(b, NULL));
     OK(rs_begin(s, &b));
     OK(rs_put(b, id, data, 2));
+    OK(rs_batch_wait(b));
     rs_stats st;
     OK(rs_status(s, &st));
     assert(st.buffered_bytes);

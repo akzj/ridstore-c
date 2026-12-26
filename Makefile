@@ -3,7 +3,7 @@ CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFA
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 SRC = src/codec.c src/segment.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
-      src/snapshot.c src/mapping.c src/checkpoint.c src/batch.c src/writer.c \
+      src/snapshot.c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
       src/maintenance.c src/read.c src/store.c
 OBJ = $(SRC:src/%.c=build/%.o)
 HEADERS = include/ridstore.h $(wildcard src/*.h)
@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental
+check: test check-modules relocation portable incremental channel-test
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -93,3 +93,15 @@ build/readprofile: tests/readbench.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_PROFILE $(SRC) $< -o $@
 readprofile: build/readprofile
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/readprofile",d.name+"/db"],check=True)'
+
+.PHONY: channel-test
+build/channel-test: tests/channel.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRIDSTORE_MAX_RECORD_SIZE=65536 $(SRC) $< -o $@
+channel-test: build/channel-test
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/channel-test",d.name+"/db"],check=True)'
+
+.PHONY: writebench
+build/writebench: tests/writebench.c build/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+writebench: build/writebench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/writebench",d.name+"/db"],check=True)'
