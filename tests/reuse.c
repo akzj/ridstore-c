@@ -1,5 +1,6 @@
 #include "snapshot.h"
 #include "budget.h"
+#include "codec.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -14,14 +15,35 @@
 #endif
 #define OK(expr) assert((expr) == RS_OK)
 enum { TAIL = 17 };
-static bool fallback, cloned, fail_trim, crash_trim, corrupt_clone;
-static unsigned pages, scans;
+static bool fallback, cloned, fail_trim, crash_trim, corrupt_clone, compare_reads;
+static unsigned pages, scans, corrupt_page, fail_read;
 static unsigned char pad[1 << 20];
 static rs_options options;
 static uint64_t keep;
 static rs_store *s;
+static uint64_t now(void);
+static _Thread_local struct {
+    uint64_t output_start, output_ready, check_start, check_ns, sync_start, sync_end;
+    unsigned reads;
+} profile;
 
 void rs_test_point(const char *point) {
+    if (!strncmp(point, "retire-", 7)) {
+        if (!strcmp(point, "retire-output-start"))
+            profile.output_start = now();
+        if (!strcmp(point, "retire-output-ready"))
+            profile.output_ready = now();
+        if (!strcmp(point, "retire-check-start"))
+            profile.check_start = now();
+        if (!strcmp(point, "retire-check-end")) {
+            profile.check_ns += now() - profile.check_start;
+            profile.check_start = 0;
+        }
+        if (!strcmp(point, "retire-sync-start"))
+            profile.sync_start = now();
+        if (!strcmp(point, "retire-sync-end"))
+            profile.sync_end = now();
+    }
     if (!strcmp(point, "gc-source-scan"))
         scans++;
     if (!strcmp(point, "snapshot-page"))
@@ -32,15 +54,25 @@ void rs_test_point(const char *point) {
         char name[32];
         rsi_snapshot_name(name, s->base.generation + 1);
         int fd = openat(s->dir, name, O_RDWR);
-        unsigned char byte;
-        assert(fd >= 0 && pread(fd, &byte, 1, PREFIX + 16) == 1);
-        byte ^= 1;
-        assert(pwrite(fd, &byte, 1, PREFIX + 16) == 1 && !close(fd));
+        uint8_t page[PAGE];
+        off_t offset = PREFIX + (off_t)corrupt_page * PAGE;
+        assert(fd >= 0 && pread(fd, page, PAGE, offset) == PAGE);
+        page[16] ^= 1;
+        if (corrupt_page == SNAPSHOT_BATCH_PAGES) {
+            /* A self-consistent wrong page must still fail the directory check. */
+            rsi_set32(page + 12, 0);
+            rsi_set32(page + 12, rsi_crc(page, PAGE));
+        }
+        assert(pwrite(fd, page, PAGE, offset) == PAGE && !close(fd));
     }
     if (crash_trim && !strcmp(point, "snapshot-truncated"))
         _exit(77);
 }
 bool rs_test_fail(const char *point) {
+    if (profile.check_start && !strcmp(point, "read")) {
+        profile.reads++;
+        return profile.reads == fail_read;
+    }
     return (fallback && !strcmp(point, "clone-unavailable")) ||
            (fail_trim && !strcmp(point, "snapshot-truncate"));
 }
@@ -107,6 +139,68 @@ static void refuse_live(void) {
         assert(rsi_snapshot_build(&in, &scratch, &out) == RS_CORRUPT);
         corrupt_clone = false;
         assert(!close(out.fd));
+    }
+    if (cloned && s->base.pages == 33) {
+        /* Only segment 2 is dead. Force the scan through the short final group. */
+        in.retire = 2;
+        profile.reads = 0;
+        OK(rsi_snapshot_build(&in, &scratch, &out));
+        assert(profile.reads == 33 && !close(out.fd));
+        in.output = rsi_alloc(s, SNAPSHOT_BATCH_PAGES, PAGE);
+        assert(in.output);
+        unsigned bad[] = {15, 16, 32};
+        corrupt_clone = true;
+        for (unsigned i = 0; i < 3; i++) {
+            corrupt_page = bad[i];
+            profile.reads = 0;
+            assert(rsi_snapshot_build(&in, &scratch, &out) == RS_CORRUPT);
+            assert(profile.reads == i + 1 && !close(out.fd));
+        }
+        corrupt_clone = false;
+        corrupt_page = 0;
+        fail_read = 2;
+        profile.reads = 0;
+        assert(rsi_snapshot_build(&in, &scratch, &out) == RS_IO);
+        assert(profile.reads == fail_read && !close(out.fd));
+        fail_read = 0;
+        /* Read 16 pages, emit one identical page, then read another 16.
+         * Reusing the output buffer must not overwrite a pending write. */
+        entry middle = {.id = s->base.first[16]};
+        OK(rsi_snapshot_lookup(&s->base, middle.id, &middle.addr));
+        delta_table delta = {.items = &middle, .slots = 1, .used = 1};
+        in.frozen = &delta;
+        profile.reads = pages = 0;
+        OK(rsi_snapshot_build(&in, &scratch, &out));
+        assert(profile.reads == 2 && pages == 1 && out.pages == 33);
+        assert(!memcmp(out.checksums, s->base.checksums, out.pages * 4));
+        uint64_t addr;
+        OK(rsi_snapshot_lookup(&out, middle.id, &addr));
+        assert(addr == middle.addr && !close(out.fd));
+        rsi_free(in.output);
+    }
+    if (cloned && compare_reads) {
+        /* Alternate the order within each pair on one immutable snapshot.
+         * Warm both modes before recording ten pairs. Never install the output. */
+        in.retire = 2;
+        in.frozen = &empty;
+        uint8_t *buffer = rsi_alloc(s, SNAPSHOT_BATCH_PAGES, PAGE);
+        assert(buffer);
+        for (unsigned pair = 0; pair <= 10; pair++) {
+            for (unsigned j = 0; j < 2; j++) {
+                in.output = ((pair + j) % 2) ? buffer : NULL;
+                unsigned width = in.output ? SNAPSHOT_BATCH_PAGES : 1;
+                memset(&profile, 0, sizeof profile);
+                OK(rsi_snapshot_build(&in, &scratch, &out));
+                assert(out.pages == s->base.pages && out.live == s->base.live);
+                assert(profile.reads == (out.pages + width - 1) / width);
+                assert(!memcmp(out.checksums, s->base.checksums, out.pages * 4ull));
+                assert(!close(out.fd));
+                if (pair)
+                    printf("pair=%u width=%u reads=%u check_ms=%.3f\n", pair, width, profile.reads,
+                           profile.check_ns / 1e6);
+            }
+        }
+        rsi_free(buffer);
     }
     rsi_free(out.first);
     check(1);
@@ -241,13 +335,22 @@ static void run(bool full, bool bench) {
     seed();
     refuse_live();
     bool supported = cloned;
+    if (compare_reads && !full && !supported)
+        puts("SKIP paired reads: snapshot cloning unavailable");
     pages = 0;
     cloned = false;
     uint32_t retired;
+    memset(&profile, 0, sizeof profile);
     uint64_t start = now();
     OK(rs_compact(s, &retired));
     assert(retired == 1 && cloned == supported);
+    assert(profile.reads ==
+           (supported ? (keep / ITEMS + SNAPSHOT_BATCH_PAGES - 1) / SNAPSHOT_BATCH_PAGES : 0));
     report("retire", start, 1);
+    printf("phase_ms prepare=%.3f output=%.3f check=%.3f sync=%.3f reads=%u\n",
+           (profile.output_start - start) / 1e6,
+           (profile.output_ready - profile.output_start) / 1e6, profile.check_ns / 1e6,
+           (profile.sync_end - profile.sync_start) / 1e6, profile.reads);
     uint64_t generation = s->base.generation;
     pages = scans = 0;
     cloned = false;
@@ -284,6 +387,7 @@ int main(int argc, char **argv) {
     unsigned long count = strtoul(argv[2], &end, 10);
     assert(!*end && count >= 32 && count <= 400000);
     keep = count * ITEMS;
+    compare_reads = getenv("RS_COMPARE_READS") != NULL;
     if (count == 32)
         dense_segment();
     for (unsigned i = 0; i < 2; i++) {

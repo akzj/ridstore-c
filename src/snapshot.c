@@ -24,23 +24,18 @@ rs_result rsi_snapshot_directory(rs_store *s, snapshot_state *base, size_t pages
     return RS_OK;
 }
 
-static rs_result load_page(int fd, uint32_t pages, uint32_t i, uint8_t *p) {
-    rs_result e = rsi_transfer(fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
-    if (e)
-        return e;
+static rs_result validate_page(const snapshot_state *base, uint32_t i, uint8_t *p, bool known) {
     uint32_t sum = rsi_u32(p + 12), count = rsi_u32(p + 8);
     rsi_set32(p + 12, 0);
-    if (!count || count > ITEMS || (i + 1 < pages && count != ITEMS) || rsi_u64(p) != i ||
-        sum != rsi_crc(p, PAGE))
+    if (!count || count > ITEMS || (i + 1 < base->pages && count != ITEMS) || rsi_u64(p) != i ||
+        (known && sum != rsi_u32(base->checksums + 4ull * i)) || sum != rsi_crc(p, PAGE))
         return RS_CORRUPT;
     rsi_set32(p + 12, sum);
     return RS_OK;
 }
 static rs_result read_page(const snapshot_state *base, uint32_t i, uint8_t *p) {
-    rs_result e = load_page(base->fd, base->pages, i, p);
-    if (!e && rsi_u32(p + 12) != rsi_u32(base->checksums + 4ull * i))
-        return RS_CORRUPT;
-    return e;
+    rs_result e = rsi_transfer(base->fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
+    return e ? e : validate_page(base, i, p, true);
 }
 static entry at(uint8_t *page, uint32_t i) {
     uint8_t *p = page + 16 + i * 16;
@@ -77,7 +72,9 @@ rs_result rsi_snapshot_open(rs_store *s) {
     segment_entry *segment = NULL;
     for (uint32_t i = 0; i < s->base.pages; i++) {
         uint8_t p[PAGE];
-        e = load_page(s->base.fd, s->base.pages, i, p);
+        e = rsi_transfer(s->base.fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
+        if (!e)
+            e = validate_page(&s->base, i, p, false);
         if (e)
             return e;
         memcpy(s->base.checksums + 4ull * i, p + 12, 4);
@@ -193,20 +190,31 @@ static rs_result emit_page(builder *b) {
 
 /* Retirement must prove that even the inherited output has no reference
  * to the source. Read the clone itself and check against the old directory. */
-static rs_result check_retirement(const snapshot_state *base, int fd, uint32_t begin, uint32_t end,
+static rs_result check_retirement(const snapshot_state *base, builder *b, uint32_t end,
                                   uint32_t retire) {
-    snapshot_state clone = *base;
-    clone.fd = fd;
-    uint8_t p[PAGE];
-    for (uint32_t i = begin; i < end; i++) {
-        rs_result e = read_page(&clone, i, p);
+    /* The preceding flush releases the whole output buffer. Its capacity
+     * falls back to one page when the optional scratch allocation failed. */
+    uint8_t target[4];
+    rsi_set32(target, retire);
+    for (uint32_t first = b->pages; first < end;) {
+        uint32_t n = end - first;
+        if (n > b->capacity)
+            n = b->capacity;
+        rs_result e = rsi_transfer(b->fd, b->buffer, n * PAGE, PREFIX + (off_t)first * PAGE, false);
         if (e)
             return e;
-        uint32_t count = rsi_u32(p + 8);
-        for (uint32_t j = 0; j < count; j++)
-            /* Only the high word of the physical address selects the segment. */
-            if (rsi_u32(p + 16 + j * 16 + 12) == retire)
-                return RS_BUSY;
+        for (uint32_t i = 0; i < n; i++) {
+            uint8_t *p = b->buffer + i * PAGE;
+            e = validate_page(base, first + i, p, true);
+            if (e)
+                return e;
+            uint32_t count = rsi_u32(p + 8);
+            for (uint32_t j = 0; j < count; j++)
+                /* Compare the on-disk high word without unaligned integer loads. */
+                if (!memcmp(p + 16 + j * 16 + 12, target, sizeof target))
+                    return RS_BUSY;
+        }
+        first += n;
     }
     return RS_OK;
 }
@@ -222,8 +230,11 @@ static rs_result reuse_pages(const snapshot_input *in, builder *b, const entry *
     if (end == b->pages)
         return RS_OK;
     rs_result e = flush_pages(b);
-    if (!e && in->retire)
-        e = check_retirement(base, b->fd, b->pages, end, in->retire);
+    if (!e && in->retire) {
+        rs_test_point("retire-check-start");
+        e = check_retirement(base, b, end, in->retire);
+        rs_test_point("retire-check-end");
+    }
     if (e)
         return e;
     b->page = b->buffer;
@@ -334,6 +345,8 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
     rsi_snapshot_name(path, out->generation);
     if (!e && unlinkat(in->dir, path, 0) && errno != ENOENT)
         e = RS_IO;
+    if (in->retire)
+        rs_test_point("retire-output-start");
     if (!e)
         e = rsi_create_output(in->dir, path, clone_source(in, delta, k), &b.fd, &b.cloned);
     if (!e && b.cloned) {
@@ -345,6 +358,8 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
         else
             rs_test_point("snapshot-cloned");
     }
+    if (in->retire)
+        rs_test_point("retire-output-ready");
     if (!e)
         e = merge(in, &b, delta);
     if (!e)
@@ -368,11 +383,15 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
         rsi_set32(h + 60, rsi_crc(h, 60));
         e = rsi_transfer(b.fd, h, PREFIX, 0, true);
     }
+    if (in->retire)
+        rs_test_point("retire-sync-start");
     if (!e)
         e = rsi_flush(b.fd);
     if (!e)
         e = rsi_flush(in->dir);
 
+    if (in->retire)
+        rs_test_point("retire-sync-end");
     out->fd = b.fd;
     out->pages = b.pages;
     out->live = b.total;
