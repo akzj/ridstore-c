@@ -1,5 +1,11 @@
 #include "codec.h"
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__) &&              \
+    !defined(RS_PORTABLE_CRC)
+#include <arm_acle.h>
+#define RSI_ARM_CRC 1
+#endif
+
 uint32_t rsi_u32(const uint8_t *p) {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
@@ -15,15 +21,27 @@ void rsi_set64(uint8_t *p, uint64_t v) {
     rsi_set32(p + 4, (uint32_t)(v >> 32));
 }
 
-/* Portable reference CRC32C. Keep the same vectors for accelerated paths. */
+/* Only use instructions guaranteed by the compilation target. */
 uint32_t rsi_crc(const void *data, size_t n) {
     const uint8_t *p = data;
     uint32_t c = UINT32_MAX;
+#ifdef RSI_ARM_CRC
+    while (n >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, p, sizeof word);
+        c = __crc32cd(c, word);
+        n -= sizeof word;
+        p += sizeof word;
+    }
+    while (n--)
+        c = __crc32cb(c, *p++);
+#else
     while (n--) {
         c ^= *p++;
         for (int i = 0; i < 8; i++)
             c = (c >> 1) ^ ((0u - (c & 1)) & 0x82f63b78u);
     }
+#endif
     return ~c;
 }
 

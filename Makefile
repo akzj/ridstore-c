@@ -47,8 +47,12 @@ soak-tsan: | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -O1 -fsanitize=thread $(SRC) tests/soak.c -o build/soak-tsan
 	./build/soak-tsan $(SOAK_SECONDS)
 
-.PHONY: check check-modules
-check: test check-modules relocation
+.PHONY: check check-modules portable
+check: test check-modules relocation portable
+build/portable: tests/test.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
+portable: build/portable
+	./build/portable
 check-modules: $(OBJ)
 	python3 tools/check_modules.py $(OBJ)
 
@@ -57,3 +61,9 @@ build/relocation: tests/relocation.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -DRS_TESTING $(SRC) $< -o $@
 relocation: build/relocation
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/relocation",d.name],check=True)'
+
+.PHONY: readbench
+build/readbench: tests/readbench.c build/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+readbench: build/readbench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/readbench",d.name+"/db"],check=True)'

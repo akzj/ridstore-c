@@ -455,12 +455,20 @@ static void write_value(rs_store *s, const char *data, bool create) {
     OK(rs_commit(b, NULL));
 }
 static void races(void) {
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         rs_store *s;
         rs_options o = rs_defaults();
         o.maintenance_ms = 0;
         OK(rs_create_ex("race", &o, &s));
         write_value(s, "old", true);
+        pthread_t t;
+        if (i == 3) {
+            /* Pin while active, then force rotation, overwrite and retirement. */
+            OK(rs_checkpoint(s));
+            pause_on("reader-pinned");
+            assert(!pthread_create(&t, NULL, reader, s));
+            wait_pause();
+        }
         rs_batch *b;
         uint64_t id;
         OK(rs_begin(s, &b));
@@ -468,7 +476,6 @@ static void races(void) {
         char v[256] = {0};
         OK(rs_put(b, id, v, sizeof v));
         OK(rs_abort(b));
-        pthread_t t;
         if (i == 0) {
             pause_on("frozen");
             assert(!pthread_create(&t, NULL, snap_worker, s));
@@ -478,10 +485,12 @@ static void races(void) {
             rs_stats st;
             OK(rs_status(s, &st));
             assert(st.frozen_entries == 1 && st.delta_entries == 1 && st.live_records == 1);
-        } else if (i == 1) {
-            pause_on("reader-pinned");
-            assert(!pthread_create(&t, NULL, reader, s));
-            wait_pause();
+        } else if (i == 1 || i == 3) {
+            if (i == 1) {
+                pause_on("reader-pinned");
+                assert(!pthread_create(&t, NULL, reader, s));
+                wait_pause();
+            }
             write_value(s, "new", false);
             OK(rs_compact(s, NULL));
             assert(access("race/seg-00000001", F_OK) != 0);
@@ -796,8 +805,26 @@ static void truncation(void) {
     cleanup("cut");
 }
 
-int main(void) {
+static void checksums(void) {
+    assert(rsi_crc(NULL, 0) == 0);
     assert(rsi_crc("123456789", 9) == 0xe3069283);
+    uint8_t data[4096 + 7];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (uint8_t)(i * 37 + i / 11);
+    for (unsigned offset = 0; offset < 8; offset++) {
+        uint32_t c = UINT32_MAX;
+        for (size_t n = 1; n <= 4096; n++) {
+            c ^= data[offset + n - 1];
+            for (int bit = 0; bit < 8; bit++)
+                c = (c >> 1) ^ ((c & 1) ? 0x82f63b78u : 0);
+            if (n <= 80 || n >= 4089 || !(n % 255))
+                assert(rsi_crc(data + offset, n) == ~c);
+        }
+    }
+}
+
+int main(void) {
+    checksums();
     char path[] = "/tmp/ridstore-test-XXXXXX";
     assert(mkdtemp(path) && !chdir(path));
 #ifdef RS_TESTING

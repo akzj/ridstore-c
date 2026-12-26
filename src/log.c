@@ -133,9 +133,16 @@ rs_result rsi_log_pin(rs_store *s, uint64_t addr, record_pin *out) {
     uint32_t end = id == s->log.seg ? s->log.end : s->log.ends[id - 1];
     if (off > end || end - off < HEADER)
         return RS_CORRUPT;
-    char path[32];
-    rsi_segment_name(path, id);
-    int fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd;
+    if (id == s->log.seg) {
+        /* Rotation may close the original as soon as we drop the lock.
+         * The duplicate shares a file offset, so all I/O must stay positional. */
+        fd = fcntl(s->log.fd, F_DUPFD_CLOEXEC, 0);
+    } else {
+        char path[32];
+        rsi_segment_name(path, id);
+        fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    }
     if (fd < 0)
         return RS_IO;
     *out = (record_pin){fd, end, addr};
