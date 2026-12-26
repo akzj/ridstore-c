@@ -833,6 +833,38 @@ static void *queue_submit(void *p) {
     OK(rs_commit(p, NULL));
     return NULL;
 }
+static void staged_outcome(void) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    rs_store *s;
+    OK(rs_create_ex("staged", &o, &s));
+    rs_batch *b;
+    uint64_t rid;
+    OK(rs_begin(s, &b));
+    uint64_t bid = rs_batch_id(b);
+    OK(rs_allocate(b, &rid));
+    unsigned char data[256] = {0};
+    OK(rs_put(b, rid, data, sizeof data));
+    OK(rs_batch_wait(b));
+    pause_on("publish-wait");
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, queue_submit, b));
+    wait_pause();
+    rs_batch_info info;
+    OK(rs_batch_status(s, bid, &info));
+    assert(info.state == RS_BATCH_OPEN && !info.commit_seq);
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.pinned_segments == 1 && !st.live_records);
+    resume();
+    assert(!pthread_join(t, NULL));
+    OK(rs_batch_status(s, bid, &info));
+    assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == 1);
+    OK(rs_status(s, &st));
+    assert(!st.pinned_segments && st.live_records == 1);
+    OK(rs_close(s));
+    cleanup("staged");
+}
 static void backpressure(void) {
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
@@ -1309,6 +1341,7 @@ int main(void) {
     frozen_crash();
     races();
     segment_cache();
+    staged_outcome();
     backpressure();
     background();
 #endif

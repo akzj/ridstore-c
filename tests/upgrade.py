@@ -1,0 +1,25 @@
+"""Build v0.9.0 from the local Git tag without touching the worktree."""
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
+
+
+def call(*args):
+    run(args, check=True)
+
+
+with TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    old = path / "old"
+    old.mkdir()
+    call("git", "archive", "-o", path / "old.tar", "v0.9.0")
+    call("tar", "-xf", path / "old.tar", "-C", old)
+    for backend in ("snapshot", "radix", "lsm"):
+        db = path / backend
+        folder = Path("build") if backend == "snapshot" else Path("build", backend)
+        for action, tree in (("create", old), ("upgrade", Path.cwd())):
+            call("make", "-sj4", "-C", tree, "MAPPING=" + backend, "all")
+            call("cc", "-std=c17", "-pthread", "-I", tree / "include", "tests/upgrade.c",
+                 tree / folder / "libridstore.a", "-o", path / "client")
+            call(path / "client", action, db)
+        print("PASS v0.9.0 upgrade", backend)

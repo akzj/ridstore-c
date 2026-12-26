@@ -75,6 +75,7 @@ int main(int argc, char **argv) {
     o.queue_bytes = 2048;
     o.buffer_bytes = 8192;
     o.maintenance_ms = 50;
+    o.mapping_cache_bytes = 65536;
     rs_store *s;
     ok(rs_create_ex("db", &o, &s));
     client c[CLIENTS] = {0};

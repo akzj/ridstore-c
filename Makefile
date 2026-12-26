@@ -258,3 +258,7 @@ $(OUT)/ridstore-tool: tools/ridstore.c $(OUT)/libridstore.a
 check: backup-test
 backup-test: $(OUT)/ridstore-tool $(OUT)/backend-test
 	python3 tests/backup.py $(OUT)
+
+.PHONY: upgrade-test
+upgrade-test:
+	python3 tests/upgrade.py
