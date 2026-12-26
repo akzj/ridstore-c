@@ -6,32 +6,73 @@ import sys
 from pathlib import Path
 
 # Each line lists the providers a consumer may call, including public API calls.
+layers = {
+    "base": "codec io budget",
+    "mapping": "mapping delta snapshot radix lsm cache runs",
+    "storage": "segment segment_cache manifest log admission index",
+    "transaction": "allocator history commit batch",
+    "engine": "channel checkpoint writer recovery gc maintenance store",
+    "api": "read write stats",
+}
+locations = {name: layer for layer, names in layers.items() for name in names.split()}
 allowed = {
-    "codec": "",
-    "io": "",
-    "budget": "",
+    "codec": "", "io": "", "budget": "", "admission": "",
     "segment": "budget codec io",
+    "segment_cache": "segment budget io",
     "manifest": "segment budget codec io",
-    "log": "segment budget codec io manifest",
-    "snapshot": "budget codec io log segment",
-    "mapping": "budget codec snapshot segment",
+    "log": "segment segment_cache budget codec io manifest",
+    "snapshot": "budget codec io",
+    "delta": "budget",
+    "mapping": "delta budget codec snapshot",
+    "index": "segment codec log mapping snapshot",
+    "allocator": "log",
     "history": "budget",
-    "commit": "budget codec mapping log segment history",
-    "batch": "budget commit log segment history",
-    "checkpoint": "mapping segment budget io log manifest snapshot",
+    "commit": "budget codec mapping index log segment history",
+    "batch": "allocator admission budget commit log segment history",
+    "checkpoint": "mapping segment segment_cache io log manifest admission",
     "channel": "budget",
     "writer": "batch channel checkpoint io log commit",
-    "read": "segment io batch log mapping",
-    "recovery": "history segment budget codec io log manifest mapping snapshot",
-    "maintenance": "segment batch budget checkpoint io log mapping writer",
-    "store": "commit history channel segment batch budget checkpoint io log maintenance recovery writer snapshot",
+    "read": "segment_cache log mapping io",
+    "write": "batch channel",
+    "stats": "segment_cache batch",
+    "recovery": "history segment budget codec io log manifest mapping index snapshot",
+    "gc": "segment batch budget checkpoint io log mapping channel",
+    "maintenance": "checkpoint io gc",
+    "store": "log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping",
 }
 
 # nm cannot detect direct access through the shared store definition.
 # Keep embedded transaction state local even in private inline helpers.
 fields = {"batches": "batch", "commits": "commit", "history": "history"}
-for path in Path("src").glob("*.[ch]"):
+# Only the shared composition root may cross back into engine from below.
+headers = {
+    "base": {"base"},
+    "mapping": {"base", "mapping"},
+    "storage": {"base", "mapping", "storage"},
+    "transaction": {"base", "mapping", "storage", "transaction"},
+    "engine": set(layers) - {"api"},
+    "api": set(layers),
+}
+for path in Path("src").rglob("*.[ch]"):
     source = path.read_text()
+    layer = path.parent.name
+    if layer not in headers:
+        sys.exit(f"{path}: unknown layer")
+    independent = layer in ("base", "mapping") or path.stem in (
+        "segment", "segment_cache", "storage_state", "txn_state", "engine_state"
+    )
+    if independent and re.search(r"\brs_store\b", source):
+        sys.exit(f"{path}: standalone components cannot depend on rs_store")
+    for dep in re.findall(r'^\s*#\s*include\s*[<"]([^">]+)', source, re.M):
+        if dep == "ridstore.h" or (not (Path("src") / dep).exists() and not dep.startswith(".")):
+            continue
+        if independent and dep.split("/")[0] != "base" and layer != "mapping":
+            if dep not in {"storage/storage_state.h", "storage/segment.h", "storage/segment_cache.h"} or layer != "storage":
+                sys.exit(f"{path}: forbidden dependency {dep}")
+        if not independent and dep == "engine/internal.h":
+            continue
+        if ".." in Path(dep).parts or dep.split("/")[0] not in headers[layer]:
+            sys.exit(f"{path}: forbidden dependency {dep}")
     for field, owner in fields.items():
         if path.stem == owner:
             continue
@@ -46,12 +87,16 @@ if backend != "snapshot":
     allowed.pop("snapshot")
     for name in allowed:
         allowed[name] = allowed[name].replace("snapshot", backend + " runs")
-    allowed[backend] = "budget codec io log segment"
-    allowed["runs"] = backend + " budget codec io log segment"
-sources = {path.stem for path in Path("src").glob("*.c")}
-sources -= {"snapshot", "radix", "lsm", "runs"} - set(allowed)
-if sources != set(allowed):
-    sys.exit(f"unaccounted sources: {sources ^ set(allowed)}")
+    allowed[backend] = "budget codec io cache"
+    allowed["cache"] = "budget codec io"
+    allowed["runs"] = backend + " budget codec io"
+    allowed["store"] += " cache"
+sources = {p.relative_to("src").as_posix() for p in Path("src").rglob("*.c")}
+expected = {f"{layer}/{name}.c" for name, layer in locations.items()}
+if sources != expected:
+    sys.exit(f"unaccounted sources: {sources ^ expected}")
+if set(allowed) - locations.keys():
+    sys.exit("missing module location")
 
 # Keep the allowed graph acyclic even when optimization removes a call.
 pending = dict(allowed)
@@ -63,9 +108,23 @@ while pending:
         del pending[name]
 
 public = set(re.findall(r"\b(rs_\w+)\s*\(", Path("include/ridstore.h").read_text()))
+api = {
+    "store": "defaults create create_ex open open_ex close verify",
+    "read": "get",
+    "write": "begin allocate allocate_range put delete expect batch_wait commit abort",
+    "stats": "status",
+    "batch": "batch_id batch_status",
+    "gc": "compact",
+    "checkpoint": "checkpoint",
+}
+ownership = {"rs_" + fn: module for module, names in api.items() for fn in names.split()}
+if public != ownership.keys():
+    sys.exit(f"unaccounted public API: {public ^ ownership.keys()}")
 owners = {}
 imports = {}
 for path in map(Path, sys.argv[1:]):
+    if path.parent.name != locations.get(path.stem) or path.stem in imports:
+        sys.exit(f"unexpected module object: {path}")
     imports[path.stem] = set()
     for line in subprocess.check_output(["nm", "-g", str(path)], text=True).splitlines():
         match = re.search(r"\b([UT]) _?(\w+)$", line)
@@ -79,6 +138,8 @@ for path in map(Path, sys.argv[1:]):
                 sys.exit(f"duplicate symbol {symbol}")
             if symbol not in public and not symbol.startswith("rsi_"):
                 sys.exit(f"{path}: undeclared external function {symbol}")
+            if symbol in public and ownership[symbol] != path.stem:
+                sys.exit(f"{path}: {symbol} belongs to {ownership[symbol]}")
             owners[symbol] = path.stem
 
 if set(imports) != set(allowed):

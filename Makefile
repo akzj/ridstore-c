@@ -4,11 +4,11 @@ OUT = build
 else ifeq ($(MAPPING),radix)
 OUT = build/radix
 override CPPFLAGS += -DRSI_RADIX
-BACKEND_COMMON = src/runs.c
+BACKEND_COMMON = src/mapping/runs.c src/mapping/cache.c
 else ifeq ($(MAPPING),lsm)
 OUT = build/lsm
 override CPPFLAGS += -DRSI_LSM
-BACKEND_COMMON = src/runs.c
+BACKEND_COMMON = src/mapping/runs.c src/mapping/cache.c
 else
 $(error Unknown MAPPING=$(MAPPING))
 endif
@@ -16,20 +16,28 @@ CC ?= cc
 override CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
-SRC = src/codec.c src/segment.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
-      $(BACKEND_COMMON) src/$(MAPPING).c src/mapping.c src/checkpoint.c src/history.c src/commit.c src/batch.c src/channel.c src/writer.c \
-      src/maintenance.c src/read.c src/store.c
-OBJ = $(SRC:src/%.c=$(OUT)/%.o)
-HEADERS = include/ridstore.h $(wildcard src/*.h)
+BASE_SRC = src/base/codec.c src/base/io.c src/base/budget.c
+MAP_SRC = $(BASE_SRC) src/mapping/delta.c src/mapping/mapping.c $(BACKEND_COMMON) src/mapping/$(MAPPING).c
+STORAGE_SRC = src/storage/segment.c src/storage/segment_cache.c src/storage/log.c \
+              src/storage/manifest.c src/storage/admission.c src/storage/index.c
+TXN_SRC = src/transaction/allocator.c src/transaction/batch.c src/transaction/commit.c src/transaction/history.c
+ENGINE_SRC = src/engine/channel.c src/engine/writer.c src/engine/store.c src/engine/recovery.c \
+             src/engine/checkpoint.c src/engine/gc.c src/engine/maintenance.c
+SRC = $(MAP_SRC) $(STORAGE_SRC) $(TXN_SRC) $(ENGINE_SRC) src/api/read.c src/api/write.c src/api/stats.c
+OBJ = $(SRC:src/%.c=$(OUT)/obj/%.o)
+HEADERS = include/ridstore.h $(wildcard src/*/*.h) Makefile
 SMALL = -DRS_TESTING -DRIDSTORE_MAX_RECORD_SIZE=256 -DRIDSTORE_SEGMENT_SIZE=352 -DRIDSTORE_MAX_BATCH_MUTATIONS=8 -DRIDSTORE_DELTA_LIMIT=16
 .PHONY: all test sanitize tsan
 all: $(OUT)/libridstore.a $(OUT)/basic
 $(OUT):
 	mkdir -p $(OUT)
-$(OUT)/%.o: src/%.c $(HEADERS) | $(OUT)
+$(OUT)/obj/%.o: src/%.c $(HEADERS) | $(OUT)
+	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
-$(OUT)/libridstore.a: $(OBJ)
-	$(AR) rcs $@ $^
+$(OUT)/libridstore.a: $(OBJ) Makefile
+	@rm -f $@.tmp
+	$(AR) rcs $@.tmp $(OBJ)
+	@mv $@.tmp $@
 $(OUT)/test: tests/test.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
 $(OUT)/small: tests/test.c $(SRC) $(HEADERS) | $(OUT)
@@ -71,6 +79,9 @@ $(OUT)/portable: tests/test.c $(SRC) $(HEADERS) | $(OUT)
 portable: $(OUT)/portable
 	./$(OUT)/portable
 check-modules: $(OBJ)
+	@set -e; for header in src/*/*.h; do \
+		printf '#include "%s"\n' "$${header#src/}" | $(CC) $(CPPFLAGS) $(CFLAGS) -x c -fsyntax-only -; \
+	done
 	python3 tools/check_modules.py $(OBJ)
 
 .PHONY: relocation
@@ -131,8 +142,8 @@ writeprofile: $(OUT)/writeprofile
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/writeprofile",d.name+"/db"],check=True)'
 
 .PHONY: space-test
-$(OUT)/space-test: tests/space.c src/budget.c $(HEADERS) | $(OUT)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Dfstatvfs=test_statvfs src/budget.c $< -o $@
+$(OUT)/space-test: tests/space.c src/storage/admission.c $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Dfstatvfs=test_statvfs src/storage/admission.c $< -o $@
 space-test: $(OUT)/space-test
 	./$(OUT)/space-test
 
@@ -262,3 +273,14 @@ backup-test: $(OUT)/ridstore-tool $(OUT)/backend-test
 .PHONY: upgrade-test
 upgrade-test:
 	python3 tests/upgrade.py
+
+# No engine, transaction, API or segment objects in the isolated Mapping test.
+.PHONY: mapping-test mapping-only
+MAP_RECORDS ?= 1000000
+$(OUT)/mapping-only: tests/mapping_only.c $(MAP_SRC:src/%.c=$(OUT)/obj/%.o)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+mapping-test: MAP_COUNT = 8192
+mapping-only: MAP_COUNT = $(MAP_RECORDS)
+mapping-test mapping-only: $(OUT)/mapping-only
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1],d.name,sys.argv[2]],check=True)' "$(abspath $<)" "$(MAP_COUNT)"
+check: mapping-test

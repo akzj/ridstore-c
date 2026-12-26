@@ -1,7 +1,7 @@
 #include "ridstore.h"
 #include "inject.h"
 #if defined(RSI_RADIX) || defined(RSI_LSM)
-#include "runs.h"
+#include "mapping/runs.h"
 #endif
 #include <assert.h>
 #include <stdio.h>

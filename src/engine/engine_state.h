@@ -1,0 +1,24 @@
+#ifndef RSI_ENGINE_STATE_H
+#define RSI_ENGINE_STATE_H
+#include "base/common.h"
+#include <pthread.h>
+typedef struct {
+    struct channel *channel;
+    pthread_t thread;
+    pthread_cond_t ready, space;
+    size_t queued, queued_bytes;
+    uint64_t waits, sync_groups, synced_batches, sync_ns, sync_max_ns;
+    bool stop, syncing;
+} writer_state;
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t serial;
+    pthread_cond_t tick, thaw;
+    bool stop, building;
+    uint64_t checkpoints, reclaimed, build_ns, install_ns;
+    uint64_t credit, last_ns; /* background worker only */
+    _Atomic uint64_t scans, scan_bytes, copy_bytes, yields;
+    rs_result error;
+} maintenance_state;
+
+#endif

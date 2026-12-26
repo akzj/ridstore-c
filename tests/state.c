@@ -1,6 +1,6 @@
 /* Only the reference model survives a worker exit. The parent never opens
  * the store or starts a thread, so each fork gets fresh engine state. */
-#include "internal.h"
+#include "engine/internal.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <stdatomic.h>

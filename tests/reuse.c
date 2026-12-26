@@ -1,6 +1,7 @@
-#include "snapshot.h"
-#include "budget.h"
-#include "codec.h"
+#include "engine/internal.h"
+#include "mapping/snapshot.h"
+#include "base/budget.h"
+#include "base/codec.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -52,7 +53,7 @@ void rs_test_point(const char *point) {
         cloned = true;
     if (corrupt_clone && !strcmp(point, "snapshot-cloned")) {
         char name[32];
-        rsi_backend_name(name, s->base.generation + 1);
+        rsi_backend_name(name, s->index.base.generation + 1);
         int fd = openat(s->dir, name, O_RDWR);
         uint8_t page[PAGE];
         off_t offset = PREFIX + (off_t)corrupt_page * PAGE;
@@ -120,16 +121,19 @@ static void seed(void) {
         OK(rs_commit(b, NULL));
     }
     OK(rs_checkpoint(s));
-    assert(s->base.pages == keep / ITEMS + 1);
+    assert(s->index.base.pages == keep / ITEMS + 1);
 }
 /* Negative control: attempt a retirement before moving RID 1. The builder
  * must reject the reference even if the entire snapshot would be reused. */
 static void refuse_live(void) {
     delta_table empty = {0};
-    backend_input in = {
-        .dir = s->dir, .uuid = s->format.uuid, .base = &s->base, .frozen = &empty, .retire = 1};
-    backend_state out = {.fd = -1, .generation = s->base.generation + 1};
-    OK(rsi_snapshot_directory(s, &out, s->base.pages));
+    backend_input in = {.dir = s->dir,
+                        .uuid = s->format.uuid,
+                        .base = &s->index.base,
+                        .frozen = &empty,
+                        .retire = 1};
+    backend_state out = {.fd = -1, .generation = s->index.base.generation + 1};
+    OK(rsi_snapshot_directory(&s->index, &out, s->index.base.pages));
     entry scratch;
     cloned = false;
     assert(rsi_backend_build(&in, &scratch, &out) == RS_BUSY);
@@ -140,13 +144,13 @@ static void refuse_live(void) {
         corrupt_clone = false;
         assert(!close(out.fd));
     }
-    if (cloned && s->base.pages == 33) {
+    if (cloned && s->index.base.pages == 33) {
         /* Only segment 2 is dead. Force the scan through the short final group. */
         in.retire = 2;
         profile.reads = 0;
         OK(rsi_backend_build(&in, &scratch, &out));
         assert(profile.reads == 33 && !close(out.fd));
-        in.output = rsi_alloc(s, SNAPSHOT_BATCH_PAGES, PAGE);
+        in.output = rsi_alloc(&s->budget, SNAPSHOT_BATCH_PAGES, PAGE);
         assert(in.output);
         unsigned bad[] = {15, 16, 32};
         corrupt_clone = true;
@@ -165,15 +169,15 @@ static void refuse_live(void) {
         fail_read = 0;
         /* Read 16 pages, emit one identical page, then read another 16.
          * Reusing the output buffer must not overwrite a pending write. */
-        entry middle = {.id = s->base.first[16]};
-        OK(rsi_backend_lookup(&s->base, middle.id, &middle.addr));
+        entry middle = {.id = s->index.base.first[16]};
+        OK(rsi_backend_lookup(&s->index.base, middle.id, &middle.addr));
         delta_table delta = {.items = &middle, .slots = 1, .used = 1};
         in.frozen = &delta;
         scratch = middle;
         profile.reads = pages = 0;
         OK(rsi_backend_build(&in, &scratch, &out));
         assert(profile.reads == 2 && pages == 1 && out.pages == 33);
-        assert(!memcmp(out.checksums, s->base.checksums, out.pages * 4));
+        assert(!memcmp(out.checksums, s->index.base.checksums, out.pages * 4));
         uint64_t addr;
         OK(rsi_backend_lookup(&out, middle.id, &addr));
         assert(addr == middle.addr && !close(out.fd));
@@ -184,7 +188,7 @@ static void refuse_live(void) {
          * Warm both modes before recording ten pairs. Never install the output. */
         in.retire = 2;
         in.frozen = &empty;
-        uint8_t *buffer = rsi_alloc(s, SNAPSHOT_BATCH_PAGES, PAGE);
+        uint8_t *buffer = rsi_alloc(&s->budget, SNAPSHOT_BATCH_PAGES, PAGE);
         assert(buffer);
         for (unsigned pair = 0; pair <= 10; pair++) {
             for (unsigned j = 0; j < 2; j++) {
@@ -192,9 +196,9 @@ static void refuse_live(void) {
                 unsigned width = in.output ? SNAPSHOT_BATCH_PAGES : 1;
                 memset(&profile, 0, sizeof profile);
                 OK(rsi_backend_build(&in, &scratch, &out));
-                assert(out.pages == s->base.pages && out.live == s->base.live);
+                assert(out.pages == s->index.base.pages && out.live == s->index.base.live);
                 assert(profile.reads == (out.pages + width - 1) / width);
-                assert(!memcmp(out.checksums, s->base.checksums, out.pages * 4ull));
+                assert(!memcmp(out.checksums, s->index.base.checksums, out.pages * 4ull));
                 assert(!close(out.fd));
                 if (pair)
                     printf("pair=%u width=%u reads=%u check_ms=%.3f\n", pair, width, profile.reads,
@@ -240,7 +244,7 @@ static void interrupted(void) {
 }
 static void report(const char *op, uint64_t start, unsigned expected) {
     double ms = (now() - start) / 1e6;
-    assert(pages == (cloned ? expected : s->base.pages));
+    assert(pages == (cloned ? expected : s->index.base.pages));
     printf("%s clone=%d pages=%u bytes=%" PRIu64 " ms=%.3f\n", op, cloned, pages,
            (uint64_t)PREFIX + (uint64_t)PAGE * pages, ms);
 }
@@ -293,10 +297,10 @@ static void replay_dependency(bool checkpoint) {
     OK(rs_close(s));
     OK(rs_open_ex(path, &options, &s));
     assert(!s->segments.entries[0].live && s->segments.entries[1].live == 1);
-    uint64_t generation = s->base.generation;
+    uint64_t generation = s->index.base.generation;
     OK(rs_compact(s, &retired));
-    assert(retired == 1 && !scans && s->base.generation == generation + 1);
-    assert(s->base.covered == 2);
+    assert(retired == 1 && !scans && s->index.base.generation == generation + 1);
+    assert(s->index.base.covered == 2);
     OK(rs_close(s));
     OK(rs_verify(path));
     OK(rs_open_ex(path, &options, &s));
@@ -352,12 +356,12 @@ static void run(bool full, bool bench) {
            (profile.output_start - start) / 1e6,
            (profile.output_ready - profile.output_start) / 1e6, profile.check_ns / 1e6,
            (profile.sync_end - profile.sync_start) / 1e6, profile.reads);
-    uint64_t generation = s->base.generation;
+    uint64_t generation = s->index.base.generation;
     pages = scans = 0;
     cloned = false;
     start = now();
     OK(rs_compact(s, &retired));
-    assert(retired == 2 && !scans && !pages && !cloned && generation == s->base.generation);
+    assert(retired == 2 && !scans && !pages && !cloned && generation == s->index.base.generation);
     printf("empty scans=%u pages=%u ms=%.3f\n", scans, pages, (now() - start) / 1e6);
     check(1);
     if (supported && !bench)
@@ -368,7 +372,7 @@ static void run(bool full, bool bench) {
     cloned = false;
     start = now();
     OK(rs_checkpoint(s));
-    assert(cloned == supported && s->base.pages == keep / ITEMS);
+    assert(cloned == supported && s->index.base.pages == keep / ITEMS);
     report("trim", start, 0);
     audit();
     OK(rs_close(s));

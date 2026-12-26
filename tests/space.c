@@ -1,6 +1,7 @@
-#include "internal.h"
-#include "budget.h"
-#include "snapshot.h"
+#include "storage/admission.h"
+#include "engine/internal.h"
+#include "base/budget.h"
+#include "mapping/snapshot.h"
 #include <assert.h>
 #include <stdio.h>
 #include <sys/statvfs.h>
@@ -22,10 +23,10 @@ int main(void) {
     s.format.max_changes = 1;
     s.log.seg = 1;
     s.segments.count = 1;
-    s.budget.reserve = 1u << 24;
+    s.space.reserve = 1u << 24;
     const uint64_t need = 40 + PAGE + 4 + 8192 + 16;
     space_sample sample = {0};
-    available = s.budget.reserve + need + (1u << 20);
+    available = s.space.reserve + need + (1u << 20);
     for (int i = 0; i < 128; i++)
         assert(!rsi_admit_put(&s, &sample, false, 8));
     assert(calls == 1);
@@ -33,7 +34,7 @@ int main(void) {
 
     /* More buffered data crosses the reuse margin. Exact fit must still pass. */
     s.log.buffered = 40;
-    available = s.budget.reserve + need + 40;
+    available = s.space.reserve + need + 40;
     assert(!rsi_admit_put(&s, &sample, false, 8) && calls == 3);
     available--;
     assert(rsi_admit_put(&s, &sample, false, 8) == RS_NO_SPACE && calls == 4);
@@ -49,7 +50,7 @@ int main(void) {
     assert(!rsi_admit_put(&s, &sample, false, 8) && calls == 9);
     s.log.seg++;
     assert(!rsi_admit_put(&s, &sample, false, 8) && calls == 10);
-    s.base.generation++;
+    s.index.base.generation++;
     assert(!rsi_admit_put(&s, &sample, false, 8) && calls == 11);
     s.maintenance.building = true;
     assert(!rsi_admit_put(&s, &sample, false, 8) && calls == 12);
@@ -57,21 +58,21 @@ int main(void) {
     s.maintenance.building = false;
     assert(!rsi_admit_put(&s, &sample, false, 8) && calls == 14);
     /* A fresh maintenance reading supersedes any earlier business estimate. */
-    available = s.budget.reserve;
+    available = s.space.reserve;
     assert(!rsi_admit_put(&s, &sample, true, 8) && calls == 15);
     assert(rsi_admit_put(&s, &sample, false, 8) == RS_NO_SPACE && calls == 16);
     s.options.gc_reserve_bytes = 4096;
     s.log.seg = 1;
     s.log.buffered = 0;
     available = need + 4095;
-    uint64_t rejected = s.budget.rejections;
+    uint64_t rejected = s.space.rejections;
     assert(rsi_admit_put(&s, &sample, true, 8) == RS_NO_SPACE);
-    assert(s.budget.available == available && s.budget.rejections == rejected + 1);
+    assert(s.space.available == available && s.space.rejections == rejected + 1);
     assert(!rsi_space(&s, true, need));
     available++;
     assert(!rsi_admit_put(&s, &sample, true, 8));
     assert(rsi_admit_put(&s, &sample, false, 8) == RS_NO_SPACE);
-    available = need + s.budget.reserve;
+    available = need + s.space.reserve;
     assert(!rsi_admit_put(&s, &sample, false, 8));
     puts("PASS disk space admission");
 }

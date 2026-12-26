@@ -1,0 +1,128 @@
+/* This executable links only base/ and mapping/. The test owns the cut
+ * metadata normally stored in CURRENT. No writer, segment, or store exists. */
+#include "base/codec.h"
+#include "base/io.h"
+#include "mapping/mapping.h"
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "%d: %s\n", __LINE__, #x);                                             \
+            abort();                                                                               \
+        }                                                                                          \
+    } while (0)
+#define OK(x) CHECK((x) == RS_OK)
+static const uint8_t uuid[16] = "isolated";
+enum { LIMIT = 4096, READS = 100000 };
+static uint64_t address(uint64_t id) {
+    return 64 + id * 8;
+}
+static void apply(mapping *m, uint64_t id, uint64_t addr) {
+    uint8_t pair[16];
+    rsi_set64(pair, id);
+    rsi_set64(pair + 8, addr);
+    OK(rsi_mapping_reserve(m, 1, LIMIT));
+    rsi_mapping_apply(m, pair, sizeof pair);
+}
+static void expect(mapping *m, uint64_t id, uint64_t expected) {
+    uint64_t got = UINT64_MAX;
+    OK(rsi_mapping_get(m, id, &got));
+    CHECK(got == expected);
+}
+static map_candidate freeze(mapping *m, uint64_t high) {
+    map_candidate c = {.next = {.cut = UINT64_MAX, .reserved_rid = high}};
+    OK(rsi_mapping_prepare(m, &c));
+    rsi_mapping_freeze(m);
+    return c;
+}
+static void save(mapping *m, uint64_t high) {
+    map_candidate c = freeze(m, high);
+    OK(rsi_mapping_build(m, &c, 0));
+    rsi_mapping_publish(m, &c);
+}
+static void load(mapping *m, uint64_t count) {
+    uint8_t buf[16 * LIMIT];
+    for (uint64_t offset = 0; offset < count;) {
+        uint32_t n = count - offset < LIMIT ? (uint32_t)(count - offset) : LIMIT;
+        for (unsigned i = 0; i < n; i++) {
+            uint64_t id = offset + i + 1;
+            rsi_set64(buf + i * 16, id);
+            rsi_set64(buf + i * 16 + 8, address(id));
+        }
+        OK(rsi_mapping_reserve(m, n, LIMIT));
+        rsi_mapping_apply(m, buf, 16 * n);
+        offset += n;
+        if (m->active.used >= 65536 || offset == count)
+            save(m, count);
+    }
+}
+static rs_result audit(void *ctx, uint64_t id, uint64_t addr) {
+    uint64_t *seen = ctx;
+    CHECK(id == *seen + 2);
+    CHECK(addr == (id == 2 ? 88 : address(id)));
+    (*seen)++;
+    return RS_OK;
+}
+int main(int argc, char **argv) {
+    CHECK(argc == 3);
+    char *end;
+    uint64_t count = strtoull(argv[2], &end, 10);
+    CHECK(!*end && count >= 4096 && count <= 100000000);
+    int dir = open(argv[1], O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0);
+    memory_budget budget = {.limit = 1};
+    mapping m;
+    rsi_mapping_init(&m, dir, uuid, &budget);
+    CHECK(rsi_mapping_reserve(&m, 1, LIMIT) == RS_NOMEM);
+    CHECK(rsi_mapping_reserve(&m, LIMIT + 1, LIMIT) == RS_LIMIT);
+    budget.limit = 64u << 20;
+    load(&m, count);
+    apply(&m, 1, 96);
+    map_candidate c = freeze(&m, count);
+    expect(&m, 1, 96);
+    apply(&m, 1, 0);
+    apply(&m, 2, 88);
+    expect(&m, 1, 0);
+    OK(rsi_mapping_build(&m, &c, 0));
+    rsi_mapping_publish(&m, &c);
+    expect(&m, 1, 0);
+    expect(&m, 2, 88);
+    for (unsigned i = 0; i < 10; i++)
+        save(&m, count);
+    /* Build a newer candidate but model a crash before installing the cut. */
+    uint64_t generation = m.base.generation, seq = m.base.covered;
+    apply(&m, 2, 0);
+    c = freeze(&m, count);
+    OK(rsi_mapping_build(&m, &c, 0));
+    rsi_mapping_discard(&c);
+    rsi_mapping_destroy(&m);
+    CHECK(!atomic_load(&budget.bytes));
+    rsi_mapping_init(&m, dir, uuid, &budget);
+    m.base.generation = generation;
+    m.seq = m.base.covered = seq;
+    m.base.reserved_rid = count;
+    m.base.cut = UINT64_MAX;
+    uint64_t seen = 0;
+    OK(rsi_backend_open(&m, audit, &seen));
+    CHECK(seen == count - 1);
+    OK(rsi_backend_cleanup(&m));
+    expect(&m, 1, 0);
+    expect(&m, 2, 88);
+    uint32_t seed = 123;
+    uint64_t t = rsi_now_ns();
+    for (unsigned i = 0; i < READS; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        uint64_t id = 1 + ((uint64_t)seed * count >> 32);
+        expect(&m, id, id == 1 ? 0 : id == 2 ? 88 : address(id));
+    }
+    double ns = (double)rsi_elapsed_ns(t) / READS;
+    printf("PASS %s mapping-only records=%" PRIu64 " ns/query=%.1f heap=%zu\n", RSI_FORMAT_TAG,
+           count, ns, atomic_load(&budget.bytes));
+    rsi_mapping_destroy(&m);
+    CHECK(!atomic_load(&budget.bytes));
+    CHECK(!close(dir));
+}

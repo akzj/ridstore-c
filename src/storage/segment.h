@@ -1,0 +1,17 @@
+#ifndef RIDSTORE_PRIVATE_SEGMENT_H
+#define RIDSTORE_PRIVATE_SEGMENT_H
+#include "storage/storage_state.h"
+#include "base/budget.h"
+
+/* Unpublished Put references, distinct from descriptor pins. Writer only. */
+void rsi_pending_acquire(segment_directory *d, uint64_t addr);
+void rsi_pending_release(segment_directory *d, uint64_t addr);
+void rsi_segment_name(char path[32], uint32_t id);
+void rsi_segment_header(const store_format *format, uint32_t id, uint8_t *h);
+rs_result rsi_segment_create(int dir, const store_format *format, uint32_t id, int *out);
+segment_entry *rsi_segment_find(segment_directory *d, uint32_t id);
+void rsi_segment_append(segment_directory *d, uint32_t id, uint32_t end);
+rs_result rsi_segments_reserve(segment_directory *d, memory_budget *budget, uint32_t count);
+/* Exclusive state and cache mutex held. Descriptor detached first. */
+void rsi_segment_remove(segment_directory *d, segment_entry *entry);
+#endif

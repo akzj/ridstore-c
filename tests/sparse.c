@@ -1,5 +1,5 @@
-#include "codec.h"
-#include "internal.h"
+#include "base/codec.h"
+#include "engine/internal.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <fcntl.h>

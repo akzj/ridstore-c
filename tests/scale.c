@@ -1,6 +1,6 @@
 #include "ridstore.h"
-#include "internal.h"
-#include "mapping.h"
+#include "engine/internal.h"
+#include "storage/index.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,7 +168,7 @@ static void mapping_reads(rs_store *s, uint64_t count) {
     CHECK(!pthread_rwlock_rdlock(&s->lock));
     uint64_t start = now();
     for (unsigned i = 0; i < READS; i++)
-        OK(rsi_mapping_get(s, ids[i], actual + i));
+        OK(rsi_index_get(s, ids[i], actual + i));
     double ns = (double)(now() - start) / READS;
     CHECK(!pthread_rwlock_unlock(&s->lock));
     CHECK(!memcmp(expected, actual, sizeof actual));

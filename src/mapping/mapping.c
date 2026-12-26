@@ -1,0 +1,87 @@
+#include "mapping/mapping.h"
+#include "mapping/delta.h"
+#include "base/codec.h"
+
+void rsi_mapping_init(mapping *m, int dir, const uint8_t uuid[16], memory_budget *budget) {
+    *m = (mapping){.dir = dir, .uuid = uuid, .budget = budget, .base.fd = -1};
+    atomic_init(&m->mapping_hits, 0);
+    atomic_init(&m->mapping_misses, 0);
+}
+void rsi_mapping_destroy(mapping *m) {
+    rsi_backend_close(&m->base);
+    rsi_free(m->cache);
+    rsi_free(m->active.items);
+    rsi_free(m->frozen.items);
+}
+rs_result rsi_mapping_reserve(mapping *m, size_t extra, uint32_t limit) {
+    return extra > limit ? RS_LIMIT : rsi_delta_reserve(m->budget, &m->active, extra);
+}
+rs_result rsi_mapping_get(const mapping *s, uint64_t id, uint64_t *out) {
+    entry *v = s->active.slots ? rsi_delta_slot(s->active.items, s->active.slots, id) : NULL;
+    if ((!v || !v->id) && s->frozen.slots)
+        v = rsi_delta_slot(s->frozen.items, s->frozen.slots, id);
+    if (v && v->id) {
+        *out = v->addr;
+        return RS_OK;
+    }
+    return rsi_backend_lookup(&s->base, id, out);
+}
+void rsi_mapping_apply(mapping *s, const uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i += 16) {
+        uint64_t id = rsi_u64(p + i);
+        entry *v = rsi_delta_slot(s->active.items, s->active.slots, id);
+        if (!v->id)
+            s->active.used++;
+        *v = (entry){id, rsi_u64(p + i + 8)};
+    }
+    s->seq++;
+}
+
+rs_result rsi_mapping_prepare(mapping *m, map_candidate *c) {
+    if (m->base.generation == UINT64_MAX)
+        return RS_LIMIT;
+    c->next.fd = -1;
+    c->next.generation = m->base.generation + 1;
+    c->next.covered = m->seq;
+    c->bytes = rsi_backend_bytes(&m->base, m->active.used);
+    rs_result e = rsi_backend_prepare(m, &c->next, c->bytes);
+    if (e)
+        return e;
+    c->sorted = rsi_alloc(m->budget, m->active.used + 1, sizeof(entry));
+    if (!c->sorted) {
+        rsi_backend_close(&c->next);
+        return RS_NOMEM;
+    }
+    return RS_OK;
+}
+void rsi_mapping_freeze(mapping *m) {
+    m->frozen = m->active;
+    m->active = (delta_table){0};
+}
+rs_result rsi_mapping_build(mapping *m, map_candidate *c, uint32_t retire) {
+    backend_input in = {.dir = m->dir,
+                        .uuid = m->uuid,
+                        .base = &m->base,
+                        .frozen = &m->frozen,
+                        .retire = retire,
+                        .owner = m};
+    if (c->bytes >= SNAPSHOT_BATCH_PAGES * PAGE)
+        in.output = rsi_alloc(m->budget, SNAPSHOT_BATCH_PAGES, PAGE);
+    rsi_sorted_delta(in.frozen, c->sorted);
+    rs_result e = rsi_backend_build(&in, c->sorted, &c->next);
+    rsi_free(in.output);
+    rsi_free(c->sorted);
+    c->sorted = NULL;
+    return e;
+}
+void rsi_mapping_discard(map_candidate *c) {
+    rsi_backend_close(&c->next);
+    rsi_free(c->sorted);
+}
+void rsi_mapping_publish(mapping *m, map_candidate *c) {
+    backend_state old = m->base;
+    m->base = c->next;
+    rsi_backend_retire(m, &old);
+    rsi_free(m->frozen.items);
+    m->frozen = (delta_table){0};
+}

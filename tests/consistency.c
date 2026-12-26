@@ -1,5 +1,5 @@
 #include "ridstore.h"
-#include "codec.h"
+#include "base/codec.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -217,7 +217,7 @@ static void legacy(void) {
 }
 
 #else
-#include "runs.h"
+#include "mapping/runs.h"
 static void merge_crash(const char *path, const char *point) {
     rs_store *s = seed(path);
     for (unsigned i = 0; i < MAX_RUNS; i++)

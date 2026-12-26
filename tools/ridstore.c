@@ -1,14 +1,14 @@
 #ifdef __linux__
 #define _GNU_SOURCE
 #endif
-#include "internal.h"
-#include "runtime.h"
-#include "backend.h"
-#include "segment.h"
-#include "codec.h"
-#include "io.h"
+#include "engine/internal.h"
+#include "engine/runtime.h"
+#include "mapping/backend.h"
+#include "storage/segment.h"
+#include "base/codec.h"
+#include "base/io.h"
 #if defined(RSI_RADIX) || defined(RSI_LSM)
-#include "runs.h"
+#include "mapping/runs.h"
 #endif
 #include <errno.h>
 #include <stdio.h>
@@ -74,13 +74,13 @@ static rs_result files(rs_store *s, int dest, image *info) {
         e = one(s->dir, dest, name, info);
     }
 #if defined(RSI_RADIX) || defined(RSI_LSM)
-    for (unsigned i = 0; !e && s->base.set && i < s->base.set->n; i++) {
-        rsi_backend_name(name, s->base.set->files[i].gen);
+    for (unsigned i = 0; !e && s->index.base.set && i < s->index.base.set->n; i++) {
+        rsi_backend_name(name, s->index.base.set->files[i].gen);
         e = one(s->dir, dest, name, info);
     }
 #else
-    if (!e && s->base.generation) {
-        rsi_backend_name(name, s->base.generation);
+    if (!e && s->index.base.generation) {
+        rsi_backend_name(name, s->index.base.generation);
         e = one(s->dir, dest, name, info);
     }
 #endif
@@ -217,8 +217,8 @@ int main(int argc, char **argv) {
         if (!e)
             printf("backend=%s generation=%" PRIu64 " commit_seq=%" PRIu64 " covered_seq=%" PRIu64
                    " segments=%u pages=%u files=%" PRIu64 " bytes=%" PRIu64 " crc=%08x\n",
-                   RSI_FORMAT_TAG, s->base.generation, s->index.seq, s->base.covered,
-                   s->segments.count, s->base.pages, info.files, info.bytes, info.crc);
+                   RSI_FORMAT_TAG, s->index.base.generation, s->index.seq, s->index.base.covered,
+                   s->segments.count, s->index.base.pages, info.files, info.bytes, info.crc);
         rsi_audit_close(s);
     }
     if (e)

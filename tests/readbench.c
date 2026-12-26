@@ -6,8 +6,8 @@
 #include <time.h>
 
 #ifdef RS_PROFILE
-#include "mapping.h"
-#include "log.h"
+#include "storage/index.h"
+#include "storage/log.h"
 #endif
 
 enum { KEYS = 8192, READS = 16384, THREADS = 4 };
@@ -40,15 +40,15 @@ static rs_result profile_get(reader *r, uint64_t id, uint64_t *value, size_t *si
     uint64_t t0 = now();
     pthread_rwlock_rdlock(&s->lock);
     uint64_t t1 = now();
-    assert(rsi_mapping_get(s, id, &addr) == RS_OK && addr);
+    assert(rsi_index_get(s, id, &addr) == RS_OK && addr);
     uint64_t t2 = now();
-    assert(rsi_segment_pin(s, addr, &pin, &epoch) == RS_OK);
+    assert(rsi_segment_pin(&s->segments, s->dir, &s->log, addr, &pin, &epoch) == RS_OK);
     uint64_t t3 = now();
     pthread_rwlock_unlock(&s->lock);
     uint64_t t4 = now();
     rs_result rc = rsi_log_read(&pin, &s->format, id, value, size);
     uint64_t t5 = now();
-    rsi_segment_unpin(s, &pin);
+    rsi_segment_unpin(&s->segments, &pin);
     uint64_t t6 = now();
     r->phase[0] += t1 - t0 + (t4 - t3);
     r->phase[1] += t2 - t1;
