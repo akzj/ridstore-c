@@ -161,7 +161,7 @@ $(OUT)/crash: $(CRASH_SRC) tests/crash/hooks.h $(SRC) $(HEADERS) | $(OUT)
 
 .PHONY: crash
 crash: $(OUT)/crash
-	python3 tests/crash/model.py ./$(OUT)/crash
+	python3 tests/crash/model.py ./$(OUT)/crash $(MAPPING)
 
 STATE_SEEDS ?= 1 16 42 20261225
 STATE_ROUNDS ?= 6
@@ -211,3 +211,10 @@ $(OUT)/reuse: tests/reuse.c $(SRC) $(HEADERS) | $(OUT)
 reuse: override REUSE_PAGES = 32
 reuse reusebench: $(OUT)/reuse
 	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/reuse",d.name,sys.argv[1]],check=True)' "$(REUSE_PAGES)"
+
+.PHONY: backend-test
+$(OUT)/backend-test: tests/backend.c $(OUT)/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+backend-test: $(OUT)/backend-test
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/backend-test","run",d.name+"/db"],check=True,stdout=subprocess.DEVNULL); print("backend PASS $(MAPPING)")'
+check: backend-test

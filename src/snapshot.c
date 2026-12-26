@@ -147,10 +147,6 @@ rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *a
     return RS_OK;
 }
 
-static int order(const void *x, const void *y) {
-    uint64_t a = ((const entry *)x)->id, b = ((const entry *)y)->id;
-    return (a > b) - (a < b);
-}
 typedef struct {
     int fd;
     uint32_t pages, n;
@@ -336,11 +332,7 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
     b.page = b.buffer;
     memset(b.page, 0, PAGE);
     rs_result e = RS_OK;
-    size_t k = 0;
-    for (size_t i = 0; i < in->frozen->slots; i++)
-        if (in->frozen->items[i].id)
-            delta[k++] = in->frozen->items[i];
-    qsort(delta, k, sizeof *delta, order);
+    size_t k = in->frozen->used;
     char path[32];
     rsi_backend_name(path, out->generation);
     if (!e && unlinkat(in->dir, path, 0) && errno != ENOENT)

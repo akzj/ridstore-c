@@ -11,7 +11,7 @@
 
 /* RIDLOG02 is dense. RIDLOG03 stores sorted (id,end) pairs with the
  * active segment last. Never publish a retiring entry in the new cut. */
-rs_result rsi_install(rs_store *s, uint32_t retire) {
+rs_result rsi_install(rs_store *s, uint32_t retire, const backend_state *base) {
     uint32_t count = s->segments.count - (retire != 0);
     uint64_t payload = rsi_manifest_payload(s->log.seg, count);
     bool sparse = payload < 4ull * s->log.seg;
@@ -21,18 +21,18 @@ rs_result rsi_install(rs_store *s, uint32_t retire) {
     uint8_t *p = rsi_alloc(s, 1, n);
     if (!p)
         return RS_NOMEM;
-    memcpy(p, sparse ? "RIDLOG03" : "RIDLOG02", 8);
+    memcpy(p, sparse ? RSI_FORMAT_TAG "03" : RSI_FORMAT_TAG "02", 8);
     memcpy(p + 8, s->format.uuid, 16);
     rsi_set32(p + 24, s->format.capacity);
     rsi_set32(p + 28, s->format.max_value);
     rsi_set32(p + 32, s->format.max_changes);
     rsi_set32(p + 36, s->log.seg);
     rsi_set32(p + 40, s->format.delta_limit);
-    rsi_set64(p + 44, s->base.generation);
-    rsi_set64(p + 52, s->base.covered);
-    rsi_set64(p + 60, s->base.cut);
-    rsi_set64(p + 68, s->base.reserved_rid);
-    rsi_set64(p + 76, s->base.reserved_bid);
+    rsi_set64(p + 44, base->generation);
+    rsi_set64(p + 52, base->covered);
+    rsi_set64(p + 60, base->cut);
+    rsi_set64(p + 68, base->reserved_rid);
+    rsi_set64(p + 76, base->reserved_bid);
     uint8_t *out = p + 84;
     for (uint32_t i = 0; i < s->segments.count; i++) {
         segment_entry *entry = &s->segments.entries[i];
@@ -107,8 +107,9 @@ rs_result rsi_manifest_load(rs_store *s) {
     size_t n = 0;
     if (!e) {
         s->log.seg = rsi_u32(h + 36);
-        sparse = !memcmp(h, "RIDLOG03", 8);
-        if ((!sparse && memcmp(h, "RIDLOG02", 8)) || !s->log.seg || st.st_size < 92 ||
+        sparse = !memcmp(h + 6, "03", 2);
+        if ((memcmp(h, "RIDLOG", 6) && memcmp(h, "RIDRDX", 6) && memcmp(h, "RIDLSM", 6)) ||
+            (!sparse && memcmp(h + 6, "02", 2)) || !s->log.seg || st.st_size < 92 ||
             (uint64_t)st.st_size > SIZE_MAX)
             e = RS_CORRUPT;
         else {
@@ -125,6 +126,8 @@ rs_result rsi_manifest_load(rs_store *s) {
     close(fd);
     if (!e && rsi_crc(p, n - 4) != rsi_u32(p + n - 4))
         e = RS_CORRUPT;
+    if (!e && memcmp(p, RSI_FORMAT_TAG, 6))
+        e = RS_INCOMPATIBLE;
     if (!e) {
         memcpy(s->format.uuid, p + 8, 16);
         s->format.capacity = rsi_u32(p + 24);

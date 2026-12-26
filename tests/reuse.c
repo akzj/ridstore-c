@@ -169,6 +169,7 @@ static void refuse_live(void) {
         OK(rsi_backend_lookup(&s->base, middle.id, &middle.addr));
         delta_table delta = {.items = &middle, .slots = 1, .used = 1};
         in.frozen = &delta;
+        scratch = middle;
         profile.reads = pages = 0;
         OK(rsi_backend_build(&in, &scratch, &out));
         assert(profile.reads == 2 && pages == 1 && out.pages == 33);

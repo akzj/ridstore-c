@@ -11,6 +11,8 @@ if not __debug__:
     raise RuntimeError("Crash checks require Python assertions")
 
 DRIVER = Path(sys.argv[1]).resolve()
+SPARSE = {"snapshot": b"RIDLOG03", "radix": b"RIDRDX03", "lsm": b"RIDLSM03"}[
+    sys.argv[2] if len(sys.argv) > 2 else "snapshot"]
 
 
 def run(root, *args):
@@ -237,8 +239,8 @@ def main():
         elif scenario == "split":
             assert any(c.hole for c in cases)
         else:
-            assert final["CURRENT"].startswith(b"RIDLOG03")
-            assert any(dict(c.image)["CURRENT"].startswith(b"RIDLOG03")
+            assert final["CURRENT"].startswith(SPARSE)
+            assert any(dict(c.image)["CURRENT"].startswith(SPARSE)
                        and "seg-00000004" in dict(c.image) for c in cases)
     interrupt_recovery(recovered)
 

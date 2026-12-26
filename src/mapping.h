@@ -1,6 +1,7 @@
 #ifndef RIDSTORE_PRIVATE_MAPPING_H
 #define RIDSTORE_PRIVATE_MAPPING_H
-#include "ridstore.h"
+#include "internal.h"
+void rsi_sorted_delta(const delta_table *frozen, entry *out);
 
 /* Lookup returns OK and address zero for absence, propagating read errors.
  * Reserve before appending a Commit. Apply never allocates, waits or does IO. */

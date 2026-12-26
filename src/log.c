@@ -31,7 +31,7 @@ rs_result rsi_rotate(rs_store *s) {
         return e;
     s->log.seg = id;
     rsi_segment_append(&s->segments, id, 0);
-    e = rsi_install(s, 0);
+    e = rsi_install(s, 0, &s->base);
     if (e) {
         close(fd);
         return e;

@@ -1,5 +1,5 @@
 #undef pwrite
-#include "ridstore.h"
+#include "internal.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -24,7 +24,7 @@ ssize_t steady_pwrite(int fd, const void *p, size_t n, off_t off) {
         atomic_fetch_add_explicit(&written, (uint64_t)rc, memory_order_relaxed);
         /* CURRENT is submitted in one transfer. Attribute its requested
          * length once, including any retries after a short first write. */
-        if (!off && n >= 8 && !memcmp(p, "RIDLOG0", 7))
+        if (!off && n >= 8 && !memcmp(p, RSI_FORMAT_TAG "0", 7))
             atomic_fetch_add_explicit(&manifest_bytes, n, memory_order_relaxed);
     }
     return rc;
@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
              * Allow one extra live set of slack for partially occupied segments. */
             assert(st.reclaimed_segments > base.reclaimed_segments);
             assert(st.log_bytes <= 2ull * KEYS * BYTES);
-            assert(current <= 88 + 8ull * (st.sealed_segments+1));
+            assert(current <= 88 + 8ull * (st.sealed_segments + 1));
             assert(st.reclaimed_segments + st.sealed_segments + 1 == st.active_segment);
         }
         printf("%u,%.3f,%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64

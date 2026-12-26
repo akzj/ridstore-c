@@ -1,5 +1,12 @@
 #ifndef RIDSTORE_PRIVATE_INTERNAL_H
 #define RIDSTORE_PRIVATE_INTERNAL_H
+#if defined(RSI_RADIX)
+#define RSI_FORMAT_TAG "RIDRDX"
+#elif defined(RSI_LSM)
+#define RSI_FORMAT_TAG "RIDLSM"
+#else
+#define RSI_FORMAT_TAG "RIDLOG"
+#endif
 #include "ridstore.h"
 #include <stdbool.h>
 #include <stdatomic.h>

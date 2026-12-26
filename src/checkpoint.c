@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "backend.h"
+#include "mapping.h"
 #include "runtime.h"
 #include "batch.h"
 #include "manifest.h"
@@ -54,7 +55,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
             rsi_space(s, true, rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
         if (e)
             return e;
-        e = rsi_install(s, retire);
+        e = rsi_install(s, retire, &s->base);
         if (e) {
             s->failed = true;
             return e;
@@ -104,6 +105,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     pthread_rwlock_unlock(&s->lock);
     rs_test_point("frozen");
 
+    rsi_sorted_delta(input.frozen, delta);
     e = rsi_backend_build(&input, delta, &next);
     rsi_free(input.output);
     rsi_free(delta);
@@ -120,13 +122,8 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     if (!e && retire && !can_retire(s, retire))
         e = RS_BUSY;
     backend_state old = s->base;
-    if (!e) {
-        s->base = next;
-        e = rsi_install(s, retire);
-        if (e) {
-            s->base = old;
-        }
-    }
+    if (!e)
+        e = rsi_install(s, retire, &next);
     if (e) {
         rsi_backend_close(&next);
         /* A frozen layer may still be needed for reads. Fail closed and
@@ -135,6 +132,8 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
         return e;
     }
 
+    /* The durable root is now authoritative. Publishing it cannot fail. */
+    s->base = next;
     rsi_backend_retire(s, &old);
     rsi_free(s->index.frozen.items);
     s->index.frozen = (delta_table){0};

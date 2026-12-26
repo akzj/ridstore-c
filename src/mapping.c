@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "mapping.h"
+#include <stdlib.h>
 #include "budget.h"
 #include "codec.h"
 #include "backend.h"
@@ -87,4 +88,16 @@ rs_result rsi_mapping_recount_delta(rs_store *s) {
         replace_reference(s, old >> 32, v.addr >> 32);
     }
     return RS_OK;
+}
+
+static int order(const void *x, const void *y) {
+    uint64_t a = ((const entry *)x)->id, b = ((const entry *)y)->id;
+    return (a > b) - (a < b);
+}
+void rsi_sorted_delta(const delta_table *frozen, entry *out) {
+    size_t n = 0;
+    for (size_t i = 0; i < frozen->slots; i++)
+        if (frozen->items[i].id)
+            out[n++] = frozen->items[i];
+    qsort(out, n, sizeof *out, order);
 }
