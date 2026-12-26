@@ -1,0 +1,55 @@
+"""Exercise the Writer on fresh databases. Emit one CSV row per measured run."""
+import argparse
+import itertools
+import subprocess
+import tempfile
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("binary", type=Path)
+parser.add_argument("backend", choices=["snapshot", "radix", "lsm"])
+parser.add_argument("--work", nargs="+", choices=["insert", "overwrite", "mixed"],
+                    default=["overwrite"])
+parser.add_argument("--bytes", nargs="+", type=int, default=[64, 4096])
+parser.add_argument("--batch", nargs="+", type=int, default=[1, 100])
+parser.add_argument("--threads", nargs="+", type=int, default=[1, 8])
+parser.add_argument("--depth", nargs="+", type=int, default=[0], help="0 uses engine default")
+parser.add_argument("--repeat", type=int, default=1)
+parser.add_argument("--commits", type=int, default=2048, help="target total commits per case")
+parser.add_argument("--mib", type=int, default=64, help="maximum measured payload per case")
+args = parser.parse_args()
+if min(args.repeat, args.commits, args.mib) < 1:
+    parser.error("repeat, commits and mib must be positive")
+cases = list(itertools.product(args.work, args.bytes, args.batch, args.threads, args.depth))
+for work, size, batch, threads, depth in cases:
+    if not (16 <= size <= 1048576 and 1 <= batch <= 4096 and 1 <= threads <= 32):
+        parser.error("expected bytes 16..1048576, batch 1..4096, threads 1..32")
+    if not 0 <= depth <= 65536:
+        parser.error("expected depth 0..65536")
+    if size * batch * threads > args.mib * 1048576:
+        parser.error(f"one round ({size} x {batch} x {threads}) exceeds --mib")
+profile = args.binary.name == "writer-profile"
+fields = ("backend,mode,repeat,work,bytes,batch,threads,depth,commits,puts_s,commits_s,mib_s,"
+          "cpu_cores,put_loop_ns,batch_p50_us,batch_p99_us,batch_p999_us,"
+          "commit_p50_us,commit_p99_us,commit_p999_us,group_size,group_sync_pct,"
+          "log_amp,queue_waits,buffer_writes,checkpoints")
+if profile:
+    fields += (",payload_copies,lock_ns,queue_ns,enqueue_copy_ns,encode_ns,append_copy_ns,admission_ns,"
+               "pwrite_ns,fsync_ns,puts_per_drain,pread_per_million,pwrite_per_million,"
+               "fsync_per_million,write_amp")
+print(fields, flush=True)
+for iteration in range(1, args.repeat + 1):
+    for work, size, batch, threads, depth in cases:
+        rounds = min((args.commits + threads - 1) // threads,
+                     args.mib * 1048576 // (size * batch * threads))
+        if rounds > 1000000 or rounds * batch > 4294967295:
+            parser.error("too many rounds per thread")
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [args.binary.resolve(), Path(tmp) / "db", work, str(size), str(batch),
+                   str(threads), str(rounds), str(depth)]
+            row = subprocess.check_output(cmd, text=True).strip()
+        mode = "profile" if profile else "release"
+        line = f"{args.backend},{mode},{iteration},{row}"
+        if line.count(",") != fields.count(","):
+            raise ValueError(line)
+        print(line, flush=True)

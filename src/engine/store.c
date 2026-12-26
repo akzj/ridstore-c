@@ -27,7 +27,7 @@ rs_options rs_defaults(void) {
                         .gc_reserve_bytes = 1ull << 20,
                         .flush_ms = 5,
                         .maintenance_ms = 2000,
-                        .queue_depth = 128,
+                        .queue_depth = 1024,
                         .max_open_segments = 256,
                         .gc_bytes_per_second = 64u << 20,
                         .gc_batch_bytes = 1u << 20};

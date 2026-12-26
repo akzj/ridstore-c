@@ -292,3 +292,19 @@ mapping-only: MAP_COUNT = $(MAP_RECORDS)
 mapping-test mapping-only: $(OUT)/mapping-only
 	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1],d.name,sys.argv[2]],check=True)' "$(abspath $<)" "$(MAP_COUNT)"
 check: mapping-test
+
+.PHONY: writer-matrix writer-profile
+$(OUT)/writer-matrix: tests/writer_matrix.c $(OUT)/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+$(OUT)/writer-profile: tests/writer_matrix.c tests/writer_probe.h $(SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -include tests/writer_probe.h $(SRC) $< -o $@
+writer-matrix: $(OUT)/writer-matrix
+writer-profile: $(OUT)/writer-profile
+writer-matrix writer-profile:
+	@python3 tools/writer_matrix.py ./$(OUT)/$@ $(MAPPING) $(WRITER_ARGS)
+
+.PHONY: writer-smoke
+writer-smoke: $(OUT)/writer-matrix $(OUT)/writer-profile
+	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work insert overwrite mixed --bytes 64 --threads 4 --batch 10 --commits 32 --depth 4 0 >/dev/null || exit 1; done
+	@echo "PASS Writer matrix and profile"
+check: writer-smoke

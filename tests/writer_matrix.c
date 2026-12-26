@@ -1,0 +1,329 @@
+#undef pwrite
+#undef pread
+#undef fsync
+#include "ridstore.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#ifdef NDEBUG
+#error "Writer benchmark requires assertions"
+#endif
+#define OK(call) assert((call) == RS_OK)
+static uint64_t now(clockid_t clock) {
+    struct timespec t;
+    assert(!clock_gettime(clock, &t));
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+#ifdef CLOCK_MONOTONIC_RAW
+#define NS() now(CLOCK_MONOTONIC_RAW)
+#else
+#define NS() now(CLOCK_MONOTONIC)
+#endif
+
+#ifdef RS_TESTING
+/* Producers keep private counters. With maintenance disabled all measured
+ * writes and syncs run on the single Writer. Collect only after join. */
+typedef struct {
+    uint64_t lock, space, copy, reads, copies;
+} producer_stats;
+static _Thread_local producer_stats *local;
+static _Thread_local uint64_t started;
+static struct {
+    uint64_t drains, encode, append, copies, admission, write_ns, sync_ns, reads, writes, syncs,
+        bytes;
+} writer;
+static _Atomic bool measuring;
+void rs_test_point(const char *p) {
+    static bool copying_put;
+    if (!measuring)
+        return;
+    if (local) {
+        if (!strcmp(p, "put-lock-start") || !strcmp(p, "queue-wait") ||
+            !strcmp(p, "enqueue-copy-start"))
+            started = NS();
+        else if (!strcmp(p, "put-lock-end"))
+            local->lock += NS() - started;
+        else if (!strcmp(p, "queue-resume"))
+            local->space += NS() - started;
+        else if (!strcmp(p, "enqueue-copy-end")) {
+            local->copy += NS() - started;
+            local->copies++;
+        }
+    } else {
+        if (!strcmp(p, "writer-drained"))
+            writer.drains++;
+        else if (!strcmp(p, "put-encode-start") || !strcmp(p, "append-copy-start") ||
+                 !strcmp(p, "space-start"))
+            started = NS();
+        else if (!strcmp(p, "put-encode-end")) {
+            writer.encode += NS() - started;
+            copying_put = true;
+        } else if (!strcmp(p, "append-copy-end") && copying_put) {
+            writer.append += NS() - started;
+            copying_put = false;
+            writer.copies++;
+        } else if (!strcmp(p, "space-end"))
+            writer.admission += NS() - started;
+    }
+}
+bool rs_test_fail(const char *p) {
+    (void)p;
+    return false;
+}
+ssize_t probe_read(int fd, void *p, size_t n, off_t off) {
+    if (measuring) {
+        if (local)
+            local->reads++;
+        else
+            writer.reads++;
+    }
+    return pread(fd, p, n, off);
+}
+ssize_t probe_write(int fd, const void *p, size_t n, off_t off) {
+    if (!measuring)
+        return pwrite(fd, p, n, off);
+    uint64_t start = NS();
+    ssize_t rc = pwrite(fd, p, n, off);
+    writer.write_ns += NS() - start;
+    writer.writes++;
+    if (rc > 0)
+        writer.bytes += rc;
+    return rc;
+}
+int probe_sync(int fd) {
+    if (!measuring)
+        return fsync(fd);
+    uint64_t start = NS();
+    int rc = fsync(fd);
+    writer.sync_ns += NS() - start;
+    writer.syncs++;
+    return rc;
+}
+#endif
+
+static rs_store *store;
+static unsigned bytes, batch, rounds, threads, keys;
+static bool insert, mixed;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+static unsigned waiting;
+static bool go;
+
+typedef struct {
+    pthread_t thread;
+    uint64_t *ids, *versions, *latency, *commit;
+    unsigned char *data, *readbuf;
+    uint64_t put_ns;
+#ifdef RS_TESTING
+    producer_stats stats;
+#endif
+} worker;
+
+static void fill(worker *w, uint64_t id, uint64_t version) {
+    memcpy(w->data, &id, 8);
+    memcpy(w->data + 8, &version, 8);
+}
+static void check(worker *w, unsigned k) {
+    size_t len = bytes;
+    OK(rs_get(store, w->ids[k], w->readbuf, &len, NULL));
+    fill(w, w->ids[k], w->versions[k]);
+    assert(len == bytes && !memcmp(w->readbuf, w->data, len));
+}
+static void prepare(worker *w, unsigned seed) {
+    w->ids = calloc(keys, sizeof(uint64_t));
+    w->versions = calloc(keys, sizeof(uint64_t));
+    w->data = malloc(bytes);
+    w->readbuf = malloc(bytes);
+    assert(w->ids && w->versions && w->data && w->readbuf);
+    memset(w->data, (int)seed, bytes);
+    if (insert)
+        return;
+    rs_batch *b;
+    OK(rs_begin(store, &b));
+    uint64_t first;
+    OK(rs_allocate_range(b, keys, &first));
+    for (unsigned i = 0; i < keys; i++) {
+        w->ids[i] = first + i;
+        fill(w, first + i, 0);
+        OK(rs_put(b, first + i, w->data, bytes));
+    }
+    OK(rs_commit(b, NULL));
+    /* A fixed permutation gives disjoint keys within each batch. */
+    for (unsigned i = keys; i > 1; i--) {
+        seed = seed * 1664525u + 1013904223u;
+        unsigned j = seed % i;
+        uint64_t tmp = w->ids[i - 1];
+        w->ids[i - 1] = w->ids[j];
+        w->ids[j] = tmp;
+    }
+}
+static void *run(void *arg) {
+    worker *w = arg;
+#ifdef RS_TESTING
+    local = &w->stats;
+#endif
+    pthread_mutex_lock(&gate);
+    waiting++;
+    pthread_cond_broadcast(&ready);
+    while (!go)
+        pthread_cond_wait(&ready, &gate);
+    pthread_mutex_unlock(&gate);
+    for (unsigned r = 0; r < rounds; r++) {
+        uint64_t start = NS();
+        rs_batch *b;
+        OK(rs_begin(store, &b));
+        uint64_t first = 0;
+        if (insert)
+            OK(rs_allocate_range(b, batch, &first));
+        unsigned base = r * batch % keys;
+        uint64_t t = NS();
+        for (unsigned i = 0; i < batch; i++) {
+            unsigned k = base + i;
+            if (insert)
+                w->ids[k] = first + i;
+            fill(w, w->ids[k], r + 1);
+            OK(rs_put(b, w->ids[k], w->data, bytes));
+            w->versions[k] = r + 1;
+        }
+        uint64_t end = NS();
+        w->put_ns += end - t;
+        OK(rs_commit(b, NULL));
+        uint64_t done = NS();
+        w->latency[r] = done - start;
+        w->commit[r] = done - end;
+        if (mixed)
+            for (unsigned i = 0; i < batch; i++)
+                check(w, base + i);
+    }
+    return NULL;
+}
+
+static int compare(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+static void percentiles(uint64_t *v, size_t n) {
+    qsort(v, n, sizeof *v, compare);
+    const size_t pct[] = {500, 990, 999};
+    for (unsigned i = 0; i < 3; i++)
+        printf(",%.2f", v[(n * pct[i] + 999) / 1000 - 1] / 1000.);
+}
+int main(int argc, char **argv) {
+    assert(argc == 8);
+    insert = !strcmp(argv[2], "insert");
+    mixed = !strcmp(argv[2], "mixed");
+    assert(insert || mixed || !strcmp(argv[2], "overwrite"));
+    bytes = atoi(argv[3]);
+    batch = atoi(argv[4]);
+    threads = atoi(argv[5]);
+    rounds = atoi(argv[6]);
+    assert(bytes >= 16 && bytes <= RIDSTORE_MAX_RECORD_SIZE && batch &&
+           batch <= RIDSTORE_MAX_BATCH_MUTATIONS);
+    assert(threads && threads <= 32 && rounds && rounds <= 1000000 &&
+           (uint64_t)rounds * batch <= UINT32_MAX);
+    size_t count = (size_t)threads * rounds;
+    uint64_t mutations = count * batch;
+    unsigned groups = 1024 / batch;
+    if (!groups)
+        groups = 1;
+    if (groups > rounds || insert)
+        groups = rounds;
+    keys = groups * batch;
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    if (atoi(argv[7]))
+        o.queue_depth = atoi(argv[7]);
+    OK(rs_create_ex(argv[1], &o, &store));
+    worker *workers = calloc(threads, sizeof(worker));
+    uint64_t *latency = calloc(count, sizeof *latency), *commit = calloc(count, sizeof *commit);
+    assert(workers && latency && commit);
+    for (unsigned i = 0; i < threads; i++) {
+        worker *w = &workers[i];
+        prepare(w, i + 1);
+        w->latency = latency + (size_t)i * rounds;
+        w->commit = commit + (size_t)i * rounds;
+    }
+    if (!insert)
+        OK(rs_checkpoint(store));
+    rs_stats before, after;
+    OK(rs_status(store, &before));
+    for (unsigned i = 0; i < threads; i++)
+        assert(!pthread_create(&workers[i].thread, NULL, run, &workers[i]));
+    pthread_mutex_lock(&gate);
+    while (waiting < threads)
+        pthread_cond_wait(&ready, &gate);
+#ifdef RS_TESTING
+    measuring = true;
+#endif
+    uint64_t cpu = now(CLOCK_PROCESS_CPUTIME_ID), start = NS();
+    go = true;
+    pthread_cond_broadcast(&ready);
+    pthread_mutex_unlock(&gate);
+    for (unsigned i = 0; i < threads; i++)
+        assert(!pthread_join(workers[i].thread, NULL));
+    double seconds = (NS() - start) / 1e9;
+    cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu;
+#ifdef RS_TESTING
+    measuring = false;
+#endif
+    OK(rs_status(store, &after));
+    assert(after.commit_seq - before.commit_seq == count &&
+           after.synced_batches - before.synced_batches == count);
+    assert(after.live_records == (uint64_t)threads * keys && !after.open_batches &&
+           !after.queued_requests);
+    OK(rs_close(store));
+    OK(rs_verify(argv[1]));
+    OK(rs_open_ex(argv[1], &o, &store));
+    double put_ns = 0;
+#ifdef RS_TESTING
+    producer_stats total = {0};
+#endif
+    for (unsigned i = 0; i < threads; i++) {
+        worker *w = &workers[i];
+        for (unsigned k = 0; k < keys; k++)
+            check(w, k);
+        put_ns += w->put_ns;
+#ifdef RS_TESTING
+        total.lock += w->stats.lock;
+        total.copy += w->stats.copy;
+        total.copies += w->stats.copies;
+        total.space += w->stats.space;
+        total.reads += w->stats.reads;
+#endif
+        free(w->ids);
+        free(w->versions);
+        free(w->data);
+        free(w->readbuf);
+    }
+    OK(rs_close(store));
+    double syncs = after.sync_groups - before.sync_groups;
+    printf("%s,%u,%u,%u,%u,%zu,%.0f,%.0f,%.2f,%.2f,%.1f", argv[2], bytes, batch, threads,
+           o.queue_depth, count, mutations / seconds, count / seconds,
+           mutations * bytes / 1048576. / seconds, cpu / 1e9 / seconds, put_ns / mutations);
+    percentiles(latency, count);
+    percentiles(commit, count);
+    printf(",%.2f,%.2f,%.2f,%llu,%llu,%llu", count / syncs,
+           (after.group_sync_ns - before.group_sync_ns) / 1e9 / seconds * 100,
+           (after.log_bytes - before.log_bytes) / (double)(mutations * bytes),
+           (unsigned long long)(after.queue_waits - before.queue_waits),
+           (unsigned long long)(after.buffer_writes - before.buffer_writes),
+           (unsigned long long)(after.checkpoints - before.checkpoints));
+#ifdef RS_TESTING
+    double n = mutations;
+    assert(writer.drains && writer.syncs >= syncs);
+    printf(",%.2f", (total.copies + writer.copies) / n);
+    printf(",%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.3f,%.3f,%.3f,%.2f", total.lock / n,
+           total.space / n, total.copy / n, writer.encode / n, writer.append / n,
+           writer.admission / n, writer.write_ns / n, writer.sync_ns / n, n / writer.drains,
+           1000000. * (writer.reads + total.reads) / n, 1000000. * writer.writes / n,
+           1000000. * writer.syncs / n, writer.bytes / (n * bytes));
+#endif
+    putchar('\n');
+    free(workers);
+    free(commit);
+    free(latency);
+}

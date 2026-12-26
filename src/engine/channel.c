@@ -88,12 +88,17 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     if (req.len > s->format.max_value || req.len > s->options.queue_bytes)
         return RS_LIMIT;
     writer_state *w = &s->writer;
+    if (req.len)
+        rs_test_point("put-lock-start");
     pthread_mutex_lock(&s->control);
+    if (req.len)
+        rs_test_point("put-lock-end");
     channel_block *b;
     while (!(b = reserve(s, req.len))) {
         w->waits++;
         rs_test_point("queue-wait");
         pthread_cond_wait(&w->space, &s->control);
+        rs_test_point("queue-resume");
     }
     /* Descriptors grow up, raw bytes grow down. Never retain caller data. */
     if (req.len) {
