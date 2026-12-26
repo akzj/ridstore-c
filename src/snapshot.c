@@ -114,6 +114,7 @@ typedef struct {
     uint64_t *first, total;
     uint8_t *buffer, *page;
     uint32_t capacity, pending;
+    bool cloned;
 } builder;
 
 /* Flush whole pages before publishing the header, including a short final group. */
@@ -133,6 +134,7 @@ static rs_result emit_page(builder *b) {
     rsi_set32(b->page + 8, b->n);
     rsi_set32(b->page + 12, rsi_crc(b->page, PAGE));
     b->first[b->pages] = rsi_u64(b->page + 16);
+    rs_test_point("snapshot-page");
     b->pages++;
     b->n = 0;
     rs_result e = ++b->pending == b->capacity ? flush_pages(b) : RS_OK;
@@ -140,12 +142,43 @@ static rs_result emit_page(builder *b) {
     memset(b->page, 0, PAGE);
     return e;
 }
+
+/* Called only at a common page boundary, before consuming any source entry.
+ * The next first key also bounds holes where a late RID might be inserted. */
+static rs_result reuse_pages(const snapshot_state *base, builder *b, const entry *next) {
+    uint32_t end = b->pages;
+    while (end < base->pages &&
+           (!next || (end + 1 < base->pages && next->id >= base->first[end + 1])))
+        end++;
+    if (end == b->pages)
+        return RS_OK;
+    rs_result e = flush_pages(b);
+    if (e)
+        return e;
+    b->page = b->buffer;
+    memset(b->page, 0, PAGE);
+    memcpy(b->first + b->pages, base->first + b->pages, (end - b->pages) * sizeof *b->first);
+    b->total = end == base->pages ? base->live : (uint64_t)end * ITEMS;
+    b->pages = end;
+    return RS_OK;
+}
+
 static rs_result merge(const snapshot_input *in, builder *b, entry *delta, uint32_t retire) {
     uint8_t p[PAGE];
     uint32_t page = 0, i = 0, n = 0;
     size_t k = 0;
     while (page < in->base->pages || i < n || k < in->frozen->used) {
         if (i == n && page < in->base->pages) {
+            if (b->cloned && !b->n && b->pages == page) {
+                const entry *next = k < in->frozen->used ? delta + k : NULL;
+                rs_result e = reuse_pages(in->base, b, next);
+                if (e)
+                    return e;
+                if (page != b->pages) {
+                    page = b->pages;
+                    continue;
+                }
+            }
             rs_result e = read_page(in->base, page++, p);
             if (e)
                 return e;
@@ -176,6 +209,31 @@ static rs_result merge(const snapshot_input *in, builder *b, entry *delta, uint3
     return emit_page(b);
 }
 
+/* A retirement must examine every live address. Deletes can shift all
+ * subsequent entries and shrink the file. Prefer sequential I/O for dense updates. */
+static int clone_source(const snapshot_input *in, const entry *delta, size_t count) {
+    const snapshot_state *base = in->base;
+    if (in->retire || base->pages < SNAPSHOT_BATCH_PAGES)
+        return -1;
+    /* Sparse random writes can be much slower than sequential output.
+     * Estimate contiguous changed runs from the immutable page directory. */
+    uint32_t page = 0, previous = 0, runs = 0, touched = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!delta[i].addr)
+            return -1;
+        while (page + 1 < base->pages && base->first[page + 1] <= delta[i].id)
+            page++;
+        if (!i || page != previous)
+            touched++;
+        if (!i || page > previous + 1)
+            runs++;
+        previous = page;
+    }
+    if (touched > base->pages / 8 || runs > 1 + base->pages / 128)
+        return -1;
+    return base->fd;
+}
+
 rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_state *out) {
     uint8_t single[PAGE];
     builder b = {.fd = -1,
@@ -194,10 +252,16 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
     rsi_snapshot_name(path, out->generation);
     if (!e && unlinkat(in->dir, path, 0) && errno != ENOENT)
         e = RS_IO;
-    if (!e) {
-        b.fd = openat(in->dir, path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (b.fd < 0)
+    if (!e)
+        e = rsi_create_output(in->dir, path, clone_source(in, delta, k), &b.fd, &b.cloned);
+    if (!e && b.cloned) {
+        struct stat st;
+        if (fstat(b.fd, &st))
             e = RS_IO;
+        else if (st.st_size != PREFIX + (off_t)in->base->pages * PAGE)
+            e = RS_CORRUPT;
+        else
+            rs_test_point("snapshot-cloned");
     }
     if (!e)
         e = merge(in, &b, delta, in->retire);

@@ -1,6 +1,13 @@
 #include "internal.h"
 #include "io.h"
 #include <errno.h>
+#include <fcntl.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 
 rs_result rsi_transfer(int fd, void *buf, size_t n, off_t off, bool write_mode) {
@@ -46,4 +53,42 @@ struct timespec rsi_after_ms(uint32_t ms) {
         t.tv_sec++;
     }
     return t;
+}
+
+/* A clone must have its own inode. Never substitute a hard link. */
+rs_result rsi_create_output(int dir, const char *path, int source, int *fd, bool *cloned) {
+    *cloned = false;
+    *fd = -1;
+    int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
+    if (rs_test_fail("clone-unavailable"))
+        source = -1;
+#ifdef __APPLE__
+    if (source >= 0) {
+        if (!fclonefileat(source, dir, path, 0)) {
+            *fd = openat(dir, path, flags);
+            if (*fd < 0)
+                return RS_IO;
+            *cloned = true;
+            return RS_OK;
+        }
+        if (errno != ENOTSUP && errno != EXDEV && errno != ENOSYS && errno != EINVAL)
+            return RS_IO;
+    }
+#endif
+    *fd = openat(dir, path, flags | O_CREAT | O_EXCL, 0600);
+    if (*fd < 0)
+        return RS_IO;
+#if defined(__linux__) && defined(FICLONE)
+    if (source >= 0) {
+        if (!ioctl(*fd, FICLONE, source))
+            *cloned = true;
+        else if ((errno != EOPNOTSUPP && errno != EXDEV && errno != ENOTTY && errno != EINVAL &&
+                  errno != ENOSYS) ||
+                 ftruncate(*fd, 0))
+            return RS_IO;
+    }
+#else
+    (void)source;
+#endif
+    return RS_OK;
 }

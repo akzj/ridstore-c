@@ -1,5 +1,7 @@
 # v0.2.4 · Mapping 规模测试与快照写入
 
+本文记录 v0.2.4 的全量写入基线。v0.2.5 起可用 `RS_SCALE_FULL=1 make scale` 强制全量，新的计数口径见[按页复用快照](incremental.md)。
+
 ## 如何复现
 
 ```sh

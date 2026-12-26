@@ -9,6 +9,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Count encoded pages in this single-checkpoint workload. */
+static uint64_t written_pages;
+static bool cloned;
+void rs_test_point(const char *point) {
+    if (!strcmp(point, "snapshot-page"))
+        written_pages++;
+    if (!strcmp(point, "snapshot-cloned"))
+        cloned = true;
+}
+bool rs_test_fail(const char *point) {
+    return !strcmp(point, "clone-unavailable") && getenv("RS_SCALE_FULL") != NULL;
+}
+
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
         if (!(x)) {                                                                                \
@@ -96,9 +109,13 @@ static uint64_t read_value(rs_store *s, uint64_t id) {
     return value;
 }
 
+static uint64_t update_stride(uint64_t count) {
+    return getenv("RS_SCALE_CLUSTERED") ? 1 : count / CHANGES;
+}
+
 static void random_reads(rs_store *s, uint64_t count, uint64_t version) {
     static uint64_t elapsed[READS];
-    uint64_t stride = count / CHANGES;
+    uint64_t stride = update_stride(count);
     uint32_t seed = 1;
     uint64_t start = now();
     for (unsigned i = 0; i < READS; i++) {
@@ -125,7 +142,7 @@ static void check_changes(rs_store *s, uint64_t stride, uint64_t version) {
 
 static void measure(uint64_t count) {
     rs_options o = options();
-    uint64_t stride = count / CHANGES;
+    uint64_t stride = update_stride(count);
     for (unsigned round = 1; round <= ROUNDS; round++) {
         rs_store *s;
         uint64_t start = now();
@@ -154,12 +171,18 @@ static void measure(uint64_t count) {
         OK(rs_status(s, &st));
         CHECK(st.delta_entries == CHANGES && st.live_records == count);
         check_changes(s, stride, version);
+        written_pages = 0;
+        cloned = false;
         start = now();
         OK(rs_checkpoint(s));
         double checkpoint = ms(start);
         uint64_t bytes = snapshot_bytes();
-        printf(" replay_ms=%.3f replay_heap=%zu checkpoint_ms=%.3f snapshot=%" PRIu64 " amp=%.2f\n",
-               replay, st.memory_bytes, checkpoint, bytes, bytes / (8.0 * CHANGES));
+        uint64_t written = 64 + 4096 * written_pages;
+        CHECK(written <= bytes && (cloned || written == bytes));
+        printf(" replay_ms=%.3f replay_heap=%zu checkpoint_ms=%.3f snapshot=%" PRIu64
+               " cloned=%d written=%" PRIu64 " amp=%.2f\n",
+               replay, st.memory_bytes, checkpoint, bytes, cloned, written,
+               written / (8.0 * CHANGES));
         check_changes(s, stride, version);
         OK(rs_close(s));
     }
