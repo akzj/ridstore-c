@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "runtime.h"
+#include "history.h"
 #include "log.h"
 #include "backend.h"
 #include "manifest.h"
@@ -75,6 +76,8 @@ static rs_result scan(rs_store *s, uint32_t id, uint32_t end) {
                 e = RS_CORRUPT;
             if (!e && type == COMMIT)
                 e = replay_commit(s, r, addr, data);
+            if (!e && (type == COMMIT || type == ABORT))
+                rsi_remember(s, r.batch, type == COMMIT ? r.arg : 0);
         }
         rsi_free(data);
         if (e)

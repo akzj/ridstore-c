@@ -1,6 +1,7 @@
 #include "internal.h"
 #include "runtime.h"
 #include "channel.h"
+#include "history.h"
 #include "batch.h"
 #include "budget.h"
 #include "log.h"
@@ -93,6 +94,8 @@ static rs_result execute(rs_store *s, commit_group *g, space_sample *sample, con
         assert(j->ack);
         if (!e)
             e = stage(s, g, b, j->ack);
+        if (e && e != RS_UNKNOWN)
+            rsi_remember(s, rs_batch_id(b), 0);
         rsi_batch_finish(b);
         return e;
     }

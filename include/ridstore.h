@@ -43,6 +43,9 @@ typedef enum {
 #ifndef RIDSTORE_DELTA_LIMIT
 #define RIDSTORE_DELTA_LIMIT 65536u
 #endif
+#ifndef RIDSTORE_STATUS_RETENTION
+#define RIDSTORE_STATUS_RETENTION 1024u
+#endif
 #ifndef RIDSTORE_MAX_BATCHES
 #define RIDSTORE_MAX_BATCHES 256u
 #endif
@@ -73,6 +76,21 @@ rs_result rs_close(rs_store *s);
  * *size is capacity on entry, required size on OK or SMALL. Token is optional. */
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *size, rs_token *token);
 rs_result rs_begin(rs_store *s, rs_batch **out);
+typedef enum {
+    RS_BATCH_OPEN,
+    RS_BATCH_COMMITTED,
+    RS_BATCH_ABORTED,
+    RS_BATCH_EXPIRED
+} rs_batch_state;
+typedef struct {
+    rs_batch_state state;
+    uint64_t commit_seq;
+} rs_batch_info;
+/* Save the ID before consuming the handle. IDs are local to a single database.
+ * EXPIRED means inconclusive, including gaps and history covered by a checkpoint.
+ * After RS_UNKNOWN reopen first. Only replayed terminal records survive reopen. */
+uint64_t rs_batch_id(const rs_batch *b);
+rs_result rs_batch_status(rs_store *s, uint64_t id, rs_batch_info *out);
 rs_result rs_allocate(rs_batch *b, uint64_t *id);
 /* Allocate count consecutive IDs to this batch in one synchronous request.
  * Each ID consumes a mutation slot. Unused IDs are lost. On error *first is unchanged. */

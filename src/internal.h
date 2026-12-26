@@ -111,6 +111,10 @@ struct rs_store {
          * pooled handles and reserved BIDs takes lock exclusive or shared
          * plus control. Status reads the open count under both locks. */
         rs_batch *pins, *pool;
+        rs_batch *open[RIDSTORE_MAX_BATCHES];
+        uint64_t staged_ids[COMMIT_GROUP_LIMIT];
+        entry *history; /* Batch ID and CommitSeq (zero on abort). */
+        size_t cursor;
         size_t batches;
         uint8_t *commit_buf;
         uint32_t *prior_segments; /* Parallel to encoded mutations, never persisted. */

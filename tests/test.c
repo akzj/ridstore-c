@@ -504,6 +504,11 @@ static void failpoints(void) {
         OK(rs_verify("fault"));
         OK(rs_open("fault", &s));
         check(s, 1, "ok");
+        if (!i) {
+            rs_batch_info info;
+            OK(rs_batch_status(s, 1, &info));
+            assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == 1);
+        }
         OK(rs_checkpoint(s));
         OK(rs_close(s));
         OK(rs_verify("fault"));
@@ -762,6 +767,7 @@ static void io_faults(void) {
         rs_batch *b;
         OK(rs_begin(s, &b));
         OK(rs_put(b, 1, "new", 3));
+        uint64_t bid = rs_batch_id(b);
         if (i == 2 || i == 5)
             OK(rs_commit(b, NULL));
         atomic_store(&inject, faults[i]);
@@ -783,6 +789,12 @@ static void io_faults(void) {
             OK(rs_close(s));
         OK(rs_open("io", &s));
         check(s, 1, i == 0 ? "old" : "new");
+        if (i < 2) {
+            rs_batch_info info;
+            OK(rs_batch_status(s, bid, &info));
+            assert(info.state == (i ? RS_BATCH_COMMITTED : RS_BATCH_EXPIRED));
+            assert(info.commit_seq == (i ? 2u : 0u));
+        }
         OK(rs_close(s));
         OK(rs_verify("io"));
         cleanup("io");
@@ -1120,6 +1132,51 @@ static void checksums(void) {
     }
 }
 
+static void history(void) {
+    rs_store *s;
+    rs_batch *a, *b;
+    rs_batch_info info;
+    uint64_t rid, seq;
+    OK(rs_create("history", &s));
+    OK(rs_begin(s, &a));
+    OK(rs_begin(s, &b));
+    uint64_t x = rs_batch_id(a), y = rs_batch_id(b);
+    assert(x && y > x && !rs_batch_id(NULL));
+    OK(rs_batch_status(s, x, &info));
+    assert(info.state == RS_BATCH_OPEN);
+    assert(rs_batch_status(s, 0, &info) == RS_INVALID);
+    assert(rs_batch_status(s, y + 1, &info) == RS_NOT_FOUND);
+    OK(rs_allocate(a, &rid));
+    OK(rs_put(a, rid, "x", 1));
+    OK(rs_commit(a, &seq));
+    OK(rs_batch_status(s, x, &info));
+    assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == seq);
+    OK(rs_batch_status(s, y, &info));
+    assert(info.state == RS_BATCH_OPEN);
+    OK(rs_abort(b));
+    OK(rs_close(s));
+    OK(rs_open("history", &s));
+    OK(rs_batch_status(s, x, &info));
+    assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == seq);
+    OK(rs_batch_status(s, y, &info));
+    assert(info.state == RS_BATCH_ABORTED && !info.commit_seq);
+    OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    OK(rs_open("history", &s));
+    OK(rs_batch_status(s, x, &info));
+    assert(info.state == RS_BATCH_EXPIRED && !info.commit_seq);
+    OK(rs_begin(s, &a));
+    x = rs_batch_id(a);
+    OK(rs_abort(a));
+    for (unsigned i = 0; i < RIDSTORE_STATUS_RETENTION; i++) {
+        OK(rs_begin(s, &a));
+        assert(rs_commit(a, NULL) == RS_INVALID);
+    }
+    OK(rs_batch_status(s, x, &info));
+    assert(info.state == RS_BATCH_EXPIRED);
+    OK(rs_close(s));
+    cleanup("history");
+}
 static void guards(void) {
     rs_store *s;
     rs_batch *b;
@@ -1187,6 +1244,7 @@ int main(void) {
     corruption();
     truncation();
     model();
+    history();
     guards();
     transactions();
     ranges();

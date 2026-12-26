@@ -42,6 +42,7 @@ static void release(rs_store *s) {
     pthread_mutex_destroy(&s->control);
     pthread_rwlock_destroy(&s->lock);
     rsi_batch_dispose(s);
+    rsi_free(s->txn.history);
     rsi_free(s->txn.commit_buf);
     rsi_free(s->txn.prior_segments);
     rsi_free(s->log.buffer);
@@ -112,6 +113,11 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     }
     if (!verify)
         e = rsi_channel_init(s);
+    if (!verify && !e) {
+        s->txn.history = rsi_alloc(s, RIDSTORE_STATUS_RETENTION, sizeof(entry));
+        if (!s->txn.history)
+            e = RS_NOMEM;
+    }
     if (!e && create && mkdir(path, 0700))
         e = errno == EEXIST ? RS_BUSY : RS_IO;
     if (!e) {
