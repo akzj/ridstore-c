@@ -43,7 +43,7 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 
 - 目录扩容、封段和退役在状态写锁下完成。v0.3.1 用[原子操作](../docs/reads.md)固定缓存命中的槽位。未命中时仍先取状态锁再取缓存互斥锁。归还无需取得状态锁。禁止持缓存互斥锁回取状态锁。
 
-- `maintenance.serial` 串行化手动和后台维护。Writer 因容量触发检查点时通过 `building`、`syncing` 和 `thaw` 协调，不依赖维护线程释放串行锁。
+- `maintenance.serial` 串行化手动和后台维护。Writer 因容量触发检查点时通过 `building`、`io_active` 和 `thaw` 协调，不依赖维护线程释放串行锁。
 - [持久根锁](../docs/reads.md) `root` 保护后端文件和目录的生命周期。Get 和 GC 的持久查询先释放状态锁，再取根读锁。检查点构建成功后先取得根写锁，再取得状态写锁。严禁持状态锁等待根锁。
 - `lock` 保护映射发布、段信息和打开的批次。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。v0.4.4 起，[直接复用 Batch](../docs/begin.md) 时调用线程同时持状态读锁和 `control`，状态统计也在这两把锁内读取开放批次数。段目录 pending 直接统计开放批次和待发布提交的引用。
 - [runtime.h](../src/engine/runtime.h) 中两个检查点相关的 `_locked` 函数均持写锁进入和返回，中途可能释放锁。调用后必须重新检查依赖的可变状态。

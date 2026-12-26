@@ -30,4 +30,23 @@ struct rs_store {
     uint64_t recovery_ns, replayed_commits;
     bool failed, verify;
 };
+
+/* Single Writer only. A new checkpoint must not take a cut while a
+ * partially staged group is exposed. Existing builders are independent:
+ * their cut predates this group and they can still replace the root. */
+static inline void rsi_writer_io_begin(rs_store *s) {
+    pthread_mutex_lock(&s->control);
+    s->writer.io_active = true;
+    pthread_mutex_unlock(&s->control);
+    rs_test_point("writer-lock-end");
+    pthread_rwlock_unlock(&s->lock);
+}
+static inline void rsi_writer_io_end(rs_store *s) {
+    pthread_rwlock_wrlock(&s->lock);
+    rs_test_point("writer-lock-start");
+    pthread_mutex_lock(&s->control);
+    s->writer.io_active = false;
+    pthread_cond_broadcast(&s->maintenance.thaw);
+    pthread_mutex_unlock(&s->control);
+}
 #endif

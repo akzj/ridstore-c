@@ -5,10 +5,8 @@
 /* Enter and leave with the state read lock. May drop it during lookup.
  * Never retain directory entries across this call. */
 rs_result rsi_index_read_locked(rs_store *s, uint64_t id, uint64_t *out);
-/* Writer validation cannot drop the state lock mid-batch. */
-static inline rs_result rsi_index_get(rs_store *s, uint64_t id, uint64_t *out) {
-    return s->failed ? RS_IO : rsi_mapping_get(&s->index, id, out);
-}
+/* Writer only. Enter and return with the state write lock. */
+rs_result rsi_index_writer_locked(rs_store *s, uint64_t id, uint64_t *out);
 static inline rs_result rsi_index_reserve(rs_store *s, size_t extra) {
     return rsi_mapping_reserve(&s->index, extra, s->format.delta_limit);
 }

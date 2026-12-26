@@ -8,7 +8,8 @@
 #include <time.h>
 #include <unistd.h>
 
-static _Thread_local bool cold_reader;
+static _Thread_local bool cold_reader, writer_thread;
+static atomic_bool pause_lookup, in_lookup, fail_lookup, stop_build, frozen;
 static atomic_uint paused_pages;
 static atomic_bool release_pages, installing, pause_before_root, before_root;
 static atomic_bool pause_write, at_write, fail_write;
@@ -20,6 +21,19 @@ static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "writer-drained"))
+        writer_thread = true;
+    if (writer_thread && pause_lookup && !strcmp(where, "snapshot-lookup-page")) {
+        in_lookup = true;
+        while (pause_lookup)
+            tick();
+        in_lookup = false;
+    }
+    if (stop_build && !strcmp(where, "frozen")) {
+        frozen = true;
+        while (stop_build)
+            tick();
+    }
     if (cold_reader && pause_before_root && !strcmp(where, "before-root-read")) {
         before_root = true;
         while (pause_before_root)
@@ -55,6 +69,8 @@ void rs_test_point(const char *where) {
     }
 }
 bool rs_test_fail(const char *where) {
+    if (writer_thread && !strcmp(where, "read") && atomic_exchange(&fail_lookup, false))
+        return true;
     if (!strcmp(where, "write")) {
         writes++;
         if (pause_write) {
@@ -493,6 +509,102 @@ static void cold_visibility(rs_store *s) {
     assert(!gets[3].rc && gets[3].value == active);
 }
 
+/* Stage a Commit before the next Batch misses in Mapping. A new cut must
+ * wait, but readers and status queries must not wait for the page read. */
+static void writer_lookup(const char *path, rs_options o, bool fail) {
+    rs_store *s;
+    rs_batch *b;
+    uint64_t id, old = 12, fresh = 31, added;
+    assert(!rs_open_ex(path, &o, &s));
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate(b, &id));
+    assert(!rs_put(b, id, &old, sizeof old));
+    assert(!rs_commit(b, NULL));
+    assert(!rs_checkpoint(s));
+    job jobs[2] = {0};
+    assert(!rs_begin(s, &jobs[0].b));
+    assert(!rs_allocate(jobs[0].b, &added));
+    assert(!rs_begin(s, &jobs[1].b));
+    uint64_t bid = rs_batch_id(jobs[0].b);
+    rs_batch *guard = freeze(s);
+    rs_stats before = stats(s);
+    checkpoint_waiting = false;
+    pause_lookup = true;
+    assert(!rs_put(jobs[0].b, added, &fresh, sizeof fresh));
+    submit(s, jobs, 3);
+    assert(!rs_put(jobs[1].b, id, &fresh, sizeof fresh));
+    submit(s, jobs + 1, 5);
+    hold = false;
+    while (!in_lookup)
+        tick();
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, checkpoint, s));
+    while (!checkpoint_waiting)
+        tick();
+    rs_batch_info info;
+    assert(!rs_batch_status(s, bid, &info) && info.state == RS_BATCH_OPEN);
+    assert(stats(s).commit_seq == before.commit_seq);
+    assert(read_id(s, id, NULL) == old);
+    size_t n = 0;
+    assert(rs_get(s, added, NULL, &n, NULL) == RS_NOT_FOUND);
+    fail_lookup = fail;
+    pause_lookup = false;
+    done(jobs, fail ? RS_UNKNOWN : RS_OK);
+    done(jobs + 1, fail ? RS_IO : RS_OK);
+    assert(!pthread_join(t, NULL));
+    assert(checkpoint_result == (fail ? RS_IO : RS_OK));
+    if (!fail)
+        assert(stats(s).covered_seq == before.commit_seq + 2);
+    assert(rs_abort(guard) == (fail ? RS_IO : RS_OK));
+    assert(rs_close(s) == (fail ? RS_IO : RS_OK));
+    assert(!rs_open_ex(path, &o, &s));
+    assert(read_id(s, id, NULL) == (fail ? old : fresh));
+    if (!fail)
+        assert(read_id(s, added, NULL) == fresh);
+    assert(!rs_close(s));
+}
+
+/* Existing builders can reach installation during a condition-only lookup.
+ * The Writer must pin the root until the page read finishes. */
+static void writer_during_build(rs_store *s) {
+    rs_batch *b;
+    uint64_t id, v = 42, added;
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate(b, &id));
+    assert(!rs_put(b, id, &v, sizeof v));
+    assert(!rs_commit(b, NULL));
+    assert(!rs_checkpoint(s));
+    rs_token token;
+    assert(read_id(s, id, &token) == v);
+    job j = {0};
+    assert(!rs_begin(s, &j.b));
+    assert(!rs_allocate(j.b, &added));
+    assert(!rs_put(j.b, added, &v, sizeof v));
+    assert(!rs_expect(j.b, id, &token));
+    assert(!rs_batch_wait(j.b));
+    pthread_t t;
+    installing = frozen = false;
+    stop_build = true;
+    assert(!pthread_create(&t, NULL, checkpoint, s));
+    while (!frozen)
+        tick();
+    pause_lookup = true;
+    assert(!pthread_create(&j.thread, NULL, commit, &j));
+    while (!in_lookup)
+        tick();
+    assert(read_id(s, id, NULL) == v);
+    uint64_t checkpoints = stats(s).checkpoints;
+    stop_build = false;
+    while (!installing)
+        tick();
+    assert(stats(s).checkpoints == checkpoints);
+    pause_lookup = false;
+    done(&j, RS_OK);
+    assert(!pthread_join(t, NULL) && checkpoint_result == RS_OK);
+    assert(stats(s).covered_seq + 1 == j.seq);
+    assert(read_id(s, added, NULL) == v);
+}
+
 /* Block an early Put transfer before pwrite. Readers still see the old
  * address, and a checkpoint cannot consume the in-flight log tail. */
 static void early_write(const char *path, rs_options o, uint64_t id, bool fail, bool timer) {
@@ -708,8 +820,11 @@ int main(int argc, char **argv) {
     begin_order(s);
     cold_visibility(s);
     prior_address(s);
+    writer_during_build(s);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
+    writer_lookup(argv[1], o, false);
+    writer_lookup(argv[1], o, true);
     o.queue_bytes = 31;
     assert(!rs_open_ex(argv[1], &o, &s));
     assert(read_id(s, created, NULL) == created);

@@ -21,19 +21,10 @@ static rs_result flush_tail(rs_store *s, bool sync) {
         return rsi_drain(s, sync);
     if (s->failed)
         return RS_IO;
-    pthread_mutex_lock(&s->control);
-    s->writer.syncing = true;
-    pthread_mutex_unlock(&s->control);
-    rs_test_point("writer-lock-end");
-    pthread_rwlock_unlock(&s->lock);
+    rsi_writer_io_begin(s);
     rs_result e = rsi_log_transfer(&s->log, sync);
     rs_test_point(sync ? "publish-wait" : "tail-wait");
-    pthread_rwlock_wrlock(&s->lock);
-    rs_test_point("writer-lock-start");
-    pthread_mutex_lock(&s->control);
-    s->writer.syncing = false;
-    pthread_cond_broadcast(&s->maintenance.thaw);
-    pthread_mutex_unlock(&s->control);
+    rsi_writer_io_end(s);
     return rsi_log_complete(s, e);
 }
 

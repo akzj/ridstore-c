@@ -46,7 +46,7 @@ rs_result rsi_commit_lookup(rs_store *s, uint64_t id, uint64_t *addr) {
                 hi = mid;
         }
     }
-    rs_result e = rsi_index_get(s, id, addr);
+    rs_result e = rsi_index_writer_locked(s, id, addr);
     if (e)
         s->failed = true;
     return e;

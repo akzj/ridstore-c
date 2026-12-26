@@ -14,7 +14,7 @@ static uint64_t locks, wait_start, hold_start, initial_wait, publish_wait, held;
 static bool publishing;
 void rs_test_point(const char *where) {
     if (!strcmp(where, "drain-wait") || !strcmp(where, "tail-wait") ||
-        !strcmp(where, "publish-wait")) {
+        !strcmp(where, "mapping-wait") || !strcmp(where, "publish-wait")) {
         publishing = !strcmp(where, "publish-wait");
         wait_start = now();
     } else if (!strcmp(where, "writer-lock-start")) {

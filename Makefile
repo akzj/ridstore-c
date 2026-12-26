@@ -135,6 +135,14 @@ $(OUT)/writebench: tests/writebench.c $(OUT)/libridstore.a
 writebench: $(OUT)/writebench
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/writebench",d.name+"/db"],check=True)'
 
+.PHONY: writer-lookup
+$(OUT)/writer-lookup: tests/writer_lookup.c $(OUT)/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+$(OUT)/writer-delay: tests/writer_lookup.c $(SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
+writer-lookup: $(OUT)/writer-lookup $(OUT)/writer-delay
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./$(OUT)/writer-"+mode,d.name+"/"+mode],check=True) for mode in ("lookup","delay")]'
+
 .PHONY: writeprofile
 $(OUT)/writeprofile: tests/writebench.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
