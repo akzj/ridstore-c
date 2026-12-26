@@ -46,9 +46,14 @@ static void *run(void *arg) {
         uint8_t v[1024];
         pattern(v, c->ids[k], c->versions[k] + 1);
         ok(rs_put(b, c->ids[k], v, sizeof v));
-        if (c->seed % 11 == 0)
+        if (c->seed % 11 == 0) {
+            uint64_t first;
+            ok(rs_allocate_range(b, 8, &first));
+            ok(rs_put(b, first + 7, v, sizeof v));
             ok(rs_abort(b));
-        else {
+            size_t n = 0;
+            assert(rs_get(c->s, first + 7, NULL, &n, NULL) == RS_NOT_FOUND);
+        } else {
             ok(rs_commit(b, NULL));
             c->versions[k]++;
             c->commits++;

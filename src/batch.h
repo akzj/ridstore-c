@@ -12,7 +12,7 @@ size_t rsi_batch_size(const rs_batch *b);
 bool rsi_batch_pins(rs_store *s, uint32_t segment);
 void rsi_batch_dispose(rs_store *s);
 rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation);
-rs_result rsi_batch_allocate(rs_batch *b, uint64_t *id);
+rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first);
 rs_result rsi_batch_put(rs_batch *b, uint64_t id, const void *p, size_t n);
 rs_result rsi_batch_delete(rs_batch *b, uint64_t id);
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t expected);

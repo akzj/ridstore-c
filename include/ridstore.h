@@ -71,6 +71,9 @@ rs_result rs_close(rs_store *s);
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *size, rs_token *token);
 rs_result rs_begin(rs_store *s, rs_batch **out);
 rs_result rs_allocate(rs_batch *b, uint64_t *id);
+/* Allocate count consecutive IDs to this batch in one synchronous request.
+ * Each ID consumes a mutation slot. Unused IDs are lost. On error *first is unchanged. */
+rs_result rs_allocate_range(rs_batch *b, uint32_t count, uint64_t *first);
 /* Put, delete and expect enqueue in FIFO order. Inputs may be reused on return.
  * RS_OK means accepted. Deferred errors fail the batch at wait or commit. */
 rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t len);

@@ -71,7 +71,7 @@ static rs_result execute(rs_store *s, commit_group *g, const request *j, const v
         return e;
     switch (j->op) {
     case ALLOCATE:
-        return rsi_batch_allocate(b, &j->ack->value);
+        return rsi_batch_allocate(b, (uint32_t)j->arg, &j->ack->value);
     case WRITE:
         return rsi_batch_put(b, j->id, data, j->len);
     case DELETE_ID:
@@ -164,9 +164,13 @@ rs_result rsi_relocation_put(rs_batch *b, uint64_t id, uint64_t old, const void 
                 NULL, NULL);
 }
 rs_result rs_allocate(rs_batch *b, uint64_t *id) {
-    if (!id)
+    return rs_allocate_range(b, 1, id);
+}
+rs_result rs_allocate_range(rs_batch *b, uint32_t count, uint64_t *first) {
+    if (!b || !first || !count)
         return RS_INVALID;
-    return call(rsi_batch_store(b), (request){.op = ALLOCATE, .batch = b}, NULL, NULL, id);
+    return call(rsi_batch_store(b), (request){.op = ALLOCATE, .batch = b, .arg = count}, NULL, NULL,
+                first);
 }
 rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t n) {
     if (!b || !id || (n && !data))

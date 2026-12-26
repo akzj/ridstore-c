@@ -52,7 +52,7 @@ static rs_options options(void) {
     return o;
 }
 
-static void load(uint64_t count) {
+static void load(uint64_t count, bool range) {
     rs_store *s;
     rs_options o = options();
     OK(rs_create_ex("db", &o, &s));
@@ -60,9 +60,14 @@ static void load(uint64_t count) {
     for (uint64_t i = 0; i < count;) {
         rs_batch *b;
         OK(rs_begin(s, &b));
-        for (unsigned j = 0; j < 512 && i < count; j++) {
-            uint64_t id;
-            OK(rs_allocate(b, &id));
+        uint32_t n = count - i < 512 ? (uint32_t)(count - i) : 512;
+        uint64_t first = 0;
+        if (range)
+            OK(rs_allocate_range(b, n, &first));
+        for (unsigned j = 0; j < n; j++) {
+            uint64_t id = first + j;
+            if (!range)
+                OK(rs_allocate(b, &id));
             CHECK(id == i + 1);
             OK(rs_put(b, id, &id, sizeof id));
             i++;
@@ -71,6 +76,7 @@ static void load(uint64_t count) {
         if (i % 250000 < 512 || i == count)
             printf("load %" PRIu64 " %.1f s\n", i, ms(start) / 1000);
     }
+    printf("insert_ms=%.3f\n", ms(start));
     OK(rs_checkpoint(s));
     rs_stats st;
     OK(rs_status(s, &st));
@@ -195,7 +201,9 @@ int main(int argc, char **argv) {
     uint64_t count = strtoull(argv[2], &end, 10);
     CHECK(!*end && count >= CHANGES && count <= 100000000);
     if (!strcmp(argv[3], "load"))
-        load(count);
+        load(count, true);
+    else if (!strcmp(argv[3], "single"))
+        load(count, false);
     else if (!strcmp(argv[3], "measure"))
         measure(count);
     else

@@ -209,7 +209,17 @@ int main(int argc, char **argv) {
     o.flush_ms = 60000;
     o.queue_bytes = 4 * 65536;
     assert(!rs_create_ex(argv[1], &o, &s));
+    rs_batch *b;
+    uint64_t first;
+    assert(!rs_begin(s, &b));
+    writes = syncs = 0;
+    assert(!rs_allocate_range(b, 2049, &first) && first == 1);
+    assert(writes == 1 && syncs == 1);
+    assert(!rs_allocate_range(b, 1023, &first) && first == 2050);
+    assert(writes == 1 && syncs == 1);
+    assert(!rs_abort(b));
     uint64_t id = mixed(s);
+    assert(id == 3073);
     conditions(s, id);
     blocks(s);
     assert(!rs_close(s));

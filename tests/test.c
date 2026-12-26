@@ -106,6 +106,90 @@ static void transactions(void) {
     OK(rs_close(s));
 }
 
+static void ranges(void) {
+    rs_store *s;
+    rs_batch *a, *b;
+    uint64_t first = 99, next;
+    OK(rs_create("ranges", &s));
+    OK(rs_begin(s, &a));
+    assert(rs_allocate_range(NULL, 1, &first) == RS_INVALID);
+    assert(rs_allocate_range(a, 0, &first) == RS_INVALID);
+    assert(rs_allocate_range(a, 1, NULL) == RS_INVALID);
+    assert(rs_allocate_range(a, UINT32_MAX, &first) == RS_LIMIT);
+    assert(first == 99);
+    OK(rs_allocate_range(a, 3, &first));
+    assert(first == 1);
+    OK(rs_begin(s, &b));
+    OK(rs_allocate_range(b, 2, &next));
+    assert(next == 4);
+    OK(rs_abort(b));
+    OK(rs_put(a, 3, "last", 4));
+    OK(rs_put(a, 1, "first", 5));
+    assert(rs_allocate_range(a, RIDSTORE_MAX_BATCH_MUTATIONS, &next) == RS_LIMIT);
+    assert(next == 4);
+    OK(rs_allocate(a, &next));
+    assert(next == 6);
+    OK(rs_put(a, next, "mixed", 5));
+    OK(rs_commit(a, NULL));
+    OK(rs_begin(s, &a));
+    OK(rs_delete(a, 8));
+    assert(rs_allocate_range(a, 2, &next) == RS_CONFLICT && next == 6);
+    OK(rs_allocate(a, &next));
+    assert(next == 7);
+    OK(rs_put(a, next, "ok", 2));
+    OK(rs_commit(a, NULL));
+    OK(rs_begin(s, &a));
+    OK(rs_put(a, 2, "unused", 6));
+    assert(rs_allocate_range(a, 2, &next) == RS_NOT_FOUND && next == 7);
+    OK(rs_abort(a));
+    OK(rs_close(s));
+    OK(rs_verify("ranges"));
+    OK(rs_open("ranges", &s));
+    check(s, 1, "first");
+    check(s, 2, NULL);
+    check(s, 3, "last");
+    check(s, 4, NULL);
+    check(s, 6, "mixed");
+    check(s, 7, "ok");
+    OK(rs_close(s));
+}
+
+static void range_crash(void) {
+    if (RIDSTORE_MAX_BATCH_MUTATIONS < 2050)
+        return;
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        rs_store *s;
+        rs_batch *b;
+        uint64_t first;
+        OK(rs_create("range-crash", &s));
+        OK(rs_begin(s, &b));
+        OK(rs_allocate_range(b, 1023, &first));
+        assert(first == 1);
+        OK(rs_put(b, 1023, "ok", 2));
+        OK(rs_commit(b, NULL));
+        OK(rs_checkpoint(s));
+        OK(rs_begin(s, &b));
+        OK(rs_allocate_range(b, 2050, &first));
+        assert(first == 1024);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    rs_store *s;
+    rs_batch *b;
+    uint64_t first;
+    OK(rs_open("range-crash", &s));
+    check(s, 1023, "ok");
+    check(s, 3073, NULL);
+    OK(rs_begin(s, &b));
+    OK(rs_allocate_range(b, 2, &first));
+    assert(first == 4097);
+    OK(rs_abort(b));
+    OK(rs_close(s));
+}
+
 static void crash(void) {
     pid_t pid = fork();
     assert(pid >= 0);
@@ -302,7 +386,7 @@ static void *concurrent(void *ctx) {
         rs_batch *b;
         OK(rs_begin(w->s, &b));
         if (!i)
-            OK(rs_allocate(b, &w->id));
+            OK(rs_allocate_range(b, 3, &w->id));
         OK(rs_put(b, w->id, &i, sizeof i));
         OK(rs_commit(b, NULL));
         int val = 0;
@@ -328,6 +412,9 @@ static void threads(void) {
         assert(!pthread_join(pool[i], NULL));
     rs_stats st;
     OK(rs_status(s, &st));
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < i; j++)
+            assert(w[i].id + 2 < w[j].id || w[j].id + 2 < w[i].id);
     assert(st.live_records == N && st.commit_seq == N * 12 && st.sync_groups <= N * 12);
     printf("threads: %llu commits, %llu sync groups\n", (unsigned long long)st.commit_seq,
            (unsigned long long)st.sync_groups);
@@ -646,6 +733,21 @@ static void segment_cache(void) {
     assert(st.segment_evictions == 3 && st.open_segments == 3);
     OK(rs_close(s));
     cleanup("clock");
+}
+
+static void reservation_failure(void) {
+    rs_store *s;
+    rs_batch *b;
+    uint64_t first = 77;
+    OK(rs_create("reserve-fault", &s));
+    OK(rs_begin(s, &b));
+    atomic_store(&inject, "sync");
+    assert(rs_allocate_range(b, 4, &first) == RS_IO);
+    assert(first == 77 && !atomic_load(&inject));
+    assert(rs_abort(b) == RS_IO);
+    assert(rs_close(s) == RS_IO);
+    OK(rs_verify("reserve-fault"));
+    cleanup("reserve-fault");
 }
 
 static void io_faults(void) {
@@ -1025,6 +1127,7 @@ int main(void) {
 #ifdef RS_TESTING
     failpoints();
     io_faults();
+    reservation_failure();
     frozen_crash();
     races();
     segment_cache();
@@ -1037,6 +1140,10 @@ int main(void) {
     truncation();
     model();
     transactions();
+    ranges();
+    cleanup("ranges");
+    range_crash();
+    cleanup("range-crash");
     crash();
     integrity();
     limits();

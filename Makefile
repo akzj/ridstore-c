@@ -72,9 +72,10 @@ build/scale: tests/scale.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
 
 SCALE_RECORDS ?= 1000000
+SCALE_LOAD ?= load
 .PHONY: scale
 scale: build/scale
-	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./build/scale",d.name,sys.argv[1],mode],check=True) for mode in ("load","measure")]' "$(SCALE_RECORDS)"
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./build/scale",d.name,sys.argv[1],mode],check=True) for mode in (sys.argv[2],"measure")]' "$(SCALE_RECORDS)" "$(SCALE_LOAD)"
 
 .PHONY: incremental
 build/incremental: tests/incremental.c $(SRC) $(HEADERS) | build

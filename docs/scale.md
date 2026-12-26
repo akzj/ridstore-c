@@ -2,6 +2,8 @@
 
 本文记录 v0.2.4 的全量写入基线。v0.2.5 起可用 `RS_SCALE_FULL=1 make scale` 强制全量，新的计数口径见[按页复用快照](incremental.md)。
 
+v0.4.1 起默认使用[批量分配 RID](ranges.md)，加 `SCALE_LOAD=single` 可以恢复逐条发号。
+
 ## 如何复现
 
 ```sh

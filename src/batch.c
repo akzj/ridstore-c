@@ -16,7 +16,7 @@ struct rs_batch {
     size_t count, capacity;
     mutation *items;
     rs_batch *next;
-    bool relocation;
+    bool relocation, future_delete;
     rs_result error;
 };
 
@@ -47,25 +47,29 @@ static rs_result current_address(rs_store *s, uint64_t id, uint64_t *addr) {
         s->failed = true;
     return e;
 }
-static rs_result issue(rs_store *s, bool batch, uint64_t *out) {
+static rs_result issue(rs_store *s, bool batch, uint32_t count, uint64_t *out) {
     if (s->failed)
         return RS_IO;
     uint64_t *v = batch ? &s->ids.bid : &s->ids.rid;
     uint64_t *high = batch ? &s->ids.bid_high : &s->ids.rid_high;
-    if (*v == *high) {
-        if (*high > UINT64_MAX - 1024)
+    uint64_t available = *high - *v;
+    if (count > available) {
+        /* One durable high-water mark even when a range crosses several windows. */
+        uint64_t extend = (count - available + 1023) & ~UINT64_C(1023);
+        if (*high > UINT64_MAX - extend)
             return RS_LIMIT;
         record r = {RESERVE, 0, s->ids.rid_high, s->ids.bid_high};
         if (batch)
-            r.arg += 1024;
+            r.arg += extend;
         else
-            r.batch += 1024;
+            r.batch += extend;
         rs_result e = rsi_append(s, r, NULL, true, NULL);
         if (e)
             return e;
-        *high += 1024;
+        *high += extend;
     }
-    *out = ++*v;
+    *out = *v + 1;
+    *v += count;
     return RS_OK;
 }
 
@@ -82,7 +86,7 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
         b = rsi_alloc(s, 1, sizeof *b);
     if (!b)
         return RS_NOMEM;
-    rs_result e = issue(s, true, &b->id);
+    rs_result e = issue(s, true, 1, &b->id);
     if (e) {
         rsi_free(b->items);
         rsi_free(b);
@@ -91,6 +95,7 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
     b->count = 0;
     b->error = RS_OK;
     b->relocation = relocation;
+    b->future_delete = false;
     b->s = s;
     b->next = s->txn.open;
     s->txn.open = b;
@@ -100,16 +105,29 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
 }
 
 static mutation *item(rs_batch *b, uint64_t id) {
+    /* Dense ID runs are common on insert. Verify the candidate for mixed batches. */
+    if (b->count) {
+        uint64_t offset = id - b->items[0].change.id;
+        if (offset < b->count && b->items[offset].change.id == id)
+            return b->items + offset;
+    }
     for (size_t i = 0; i < b->count; i++)
         if (b->items[i].change.id == id)
             return b->items + i;
     return NULL;
 }
-static rs_result reserve_item(rs_batch *b) {
-    if (b->count >= b->s->format.max_changes)
+static rs_result reserve_items(rs_batch *b, uint32_t count) {
+    if (count > b->s->format.max_changes - b->count)
         return RS_LIMIT;
-    if (b->count == b->capacity) {
+    size_t need = b->count + count;
+    if (need > b->capacity) {
         size_t n = b->capacity ? 2 * b->capacity : 8;
+        if (n < need)
+            n = need;
+        if (n > b->s->format.max_changes)
+            n = b->s->format.max_changes;
+        if (n > SIZE_MAX / sizeof(mutation))
+            return RS_NOMEM;
         mutation *p = rsi_grow(b->s, b->items, n * sizeof *p);
         if (!p)
             return RS_NOMEM;
@@ -118,15 +136,25 @@ static rs_result reserve_item(rs_batch *b) {
     }
     return RS_OK;
 }
-rs_result rsi_batch_allocate(rs_batch *b, uint64_t *id) {
-    if (!b || !id)
-        return RS_INVALID;
-    rs_result e = reserve_item(b);
+rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first) {
+    /* Delete may name a reserved but unissued ID. Never encode two mutations
+     * for the same RID in a commit. */
+    if (b->future_delete) {
+        uint64_t last = b->s->ids.rid;
+        for (size_t i = 0; i < b->count; i++) {
+            uint64_t id = b->items[i].change.id;
+            if (id > last && id - last <= count)
+                return RS_CONFLICT;
+        }
+    }
+    rs_result e = reserve_items(b, count);
     if (!e)
-        e = issue(b->s, false, id);
-    if (!e)
-        b->items[b->count++] = (mutation){.allocated = true, .change.id = *id};
-    return e;
+        e = issue(b->s, false, count, first);
+    if (e)
+        return e;
+    for (uint32_t i = 0; i < count; i++)
+        b->items[b->count++] = (mutation){.allocated = true, .change.id = *first + i};
+    return RS_OK;
 }
 static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, bool del) {
     if (!b || !id || (len && !data))
@@ -146,7 +174,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
             if (status || !addr)
                 return status ? status : RS_NOT_FOUND;
         }
-        rs_result e = reserve_item(b);
+        rs_result e = reserve_items(b, 1);
         if (e)
             return e;
     }
@@ -163,6 +191,8 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
         m = b->items + b->count++;
         *m = (mutation){.change.id = id};
     }
+    if (del && id > s->ids.rid)
+        b->future_delete = true;
     m->changed = true;
     m->change.addr = a;
     return RS_OK;
