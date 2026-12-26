@@ -20,7 +20,7 @@
 | [mapping](../src/mapping/) | mapping 管活动表、冻结表与持久根，delta 管扩容与排序，Snapshot、Radix、LSM 编译期三选一 | Radix 和 LSM 共用 runs 和 cache。查询按选定后端直接链接。打开和校验时可把可见地址交给宿主遍历 |
 | [storage](../src/storage/) | segment 管段目录、文件头与 pending，segment_cache 管读槽位和退役，log 负责追加与解析，manifest 安装 CURRENT，admission 做空间准入 | index 连接映射和段目录，负责地址校验、存活计数与重放后核算。段目录和读缓存均不接收整个 store |
 | [transaction](../src/transaction/) | allocator 做 ID 预留与分配，batch 管开放句柄，commit 暂存与发布，history 保存终态 | 每个模块独占对应的批次、组提交或历史容器。提交不负责执行同步 |
-| [engine](../src/engine/) | store 管启停，recovery 负责重放和尾部修复，channel 管输入内存块、背压和应答，writer 决定同步时机 | checkpoint 协调冻结与安装，maintenance 调度后台任务，gc 选段并通过内部 Channel 提交搬迁 |
+| [engine](../src/engine/) | store 管启停，recovery 负责重放和尾部修复，channel 管环形内存、字节背压和应答，writer 决定同步时机 | checkpoint 协调冻结与安装，maintenance 调度后台任务，gc 选段并通过内部 Channel 提交搬迁 |
 | [api](../src/api/) | read 固定读引用，write 组织请求，stats 采集统计 | 同步请求借用应答位，异步输入在返回前复制进队列 |
 
 base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storage 和 transaction 中需要协调多个状态的代码可包含组合根，不能调用上层调度逻辑。引擎内部不经 api 回调。增加 Mapping 后端时只需实现[后端契约](../src/mapping/backend.h)，在构建和依赖检查中登记，并运行独立测试和引擎回归。

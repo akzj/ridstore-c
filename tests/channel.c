@@ -1,4 +1,5 @@
 #include "ridstore.h"
+#include "engine/channel.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -159,7 +160,7 @@ static uint64_t mixed(rs_store *s) {
     }
     size_t n = 0;
     assert(rs_get(s, ids[0], NULL, &n, NULL) == RS_NOT_FOUND);
-    assert(stats(s).queued_bytes == sizeof ids);
+    assert(stats(s).queued_bytes == sizeof ids + 101 * sizeof(request));
     hold = false;
     for (int i = 0; i < 10; i++) {
         done(&jobs[i], RS_OK);
@@ -284,7 +285,7 @@ static void *overflow(void *arg) {
 static void byte_limit(rs_store *s, uint64_t id) {
     job j = {.seq = id};
     assert(!rs_begin(s, &j.b));
-    unsigned char data[32] = {0};
+    unsigned char data[33] = {0};
     assert(rs_put(j.b, id, data, sizeof data) == RS_LIMIT);
     hold = true;
     assert(!rs_put(j.b, id, data, sizeof data - 1));
@@ -295,7 +296,7 @@ static void byte_limit(rs_store *s, uint64_t id) {
     while (!waiting)
         tick();
     rs_stats st = stats(s);
-    assert(st.queued_bytes == 31 && st.queued_requests == 1);
+    assert(st.queued_bytes == rsi_request_bytes(32) && st.queued_requests == 1);
     hold = false;
     done(&j, RS_OK);
     assert(!rs_batch_wait(j.b));
@@ -791,13 +792,96 @@ static void begin_order(rs_store *s) {
     assert(!rs_abort(guard));
     assert(stats(s).open_batches == 0);
 }
+/* Drive the single consumer manually. Hold a view while producers append
+ * to force wrap and exact fits without depending on thread scheduling. */
+static void ring_test(void) {
+    rs_store s = {0};
+    s.budget.limit = 32u << 20;
+    s.format.max_value = DRAIN_BYTES;
+    assert(!pthread_mutex_init(&s.control, NULL));
+    assert(!pthread_cond_init(&s.writer.ready, NULL));
+    assert(!pthread_cond_init(&s.writer.space, NULL));
+    const size_t slot = (size_t)rsi_request_bytes(1);
+    s.options.queue_bytes = slot * 4 + 3;
+    assert(!rsi_channel_init(&s));
+    channel_view v;
+    for (unsigned i = 1; i <= 3; i++)
+        assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 1}, "x"));
+    assert(rsi_channel_take(&s, &v, NULL));
+    assert(!rsi_channel_send(&s, (request){.id = 4, .op = WRITE, .len = 1}, "y"));
+    assert(s.writer.queued_bytes == slot * 4);
+    for (unsigned i = 1; i <= 3; i++) {
+        const request *q = rsi_channel_next(&v);
+        assert(q && q->id == i && *(const char *)(q + 1) == 'x');
+    }
+    assert(!rsi_channel_next(&v));
+    rsi_channel_release(&s, &v);
+    assert(rsi_channel_take(&s, &v, NULL));
+    for (unsigned i = 5; i <= 7; i++)
+        assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 1}, "z"));
+    const request *q = rsi_channel_next(&v);
+    assert(q && q->id == 4 && *(const char *)(q + 1) == 'y' && !rsi_channel_next(&v));
+    rsi_channel_release(&s, &v);
+    assert(rsi_channel_take(&s, &v, NULL));
+    for (unsigned i = 5; i <= 7; i++) {
+        q = rsi_channel_next(&v);
+        assert(q && q->id == i && *(const char *)(q + 1) == 'z');
+    }
+    rsi_channel_release(&s, &v);
+    assert(!s.writer.queued && !s.writer.queued_bytes);
+    rsi_channel_destroy(&s);
+
+    s.options.queue_bytes = 16u << 20;
+    assert(!rsi_channel_init(&s));
+    /* Fill the configured pool with 64-byte values. No request-count cap. */
+    const size_t size = (size_t)rsi_request_bytes(64);
+    const size_t count = s.options.queue_bytes / size;
+    char value[64] = {0};
+    for (size_t i = 0; i < count; i++) {
+        memcpy(value, &i, sizeof i);
+        assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 64}, value));
+    }
+    assert(s.writer.queued == count && s.writer.queued_bytes == count * size);
+    for (size_t i = 0; i < count;) {
+        assert(rsi_channel_take(&s, &v, NULL));
+        size_t remaining = count - i;
+        while ((q = rsi_channel_next(&v))) {
+            assert(q->id == i && !memcmp(q + 1, &i, sizeof i));
+            i++;
+        }
+        assert(v.count == (remaining > DRAIN_REQUESTS ? DRAIN_REQUESTS : remaining));
+        rsi_channel_release(&s, &v);
+    }
+    assert(!s.writer.queued_bytes);
+    static uint8_t big[DRAIN_BYTES];
+    assert(!rsi_channel_send(&s, (request){.op = DELETE_ID, .id = 1}, NULL));
+    assert(!rsi_channel_send(&s, (request){.op = WRITE, .len = sizeof big}, big));
+    assert(!rsi_channel_send(&s, (request){.op = EXPECT}, NULL));
+    assert(s.writer.queued_bytes == sizeof big + 3 * sizeof(request));
+    for (unsigned i = 0; i < 3; i++) {
+        assert(rsi_channel_take(&s, &v, NULL));
+        q = rsi_channel_next(&v);
+        assert(q && q->op == (i == 0 ? DELETE_ID : i == 1 ? WRITE : EXPECT));
+        assert(!rsi_channel_next(&v));
+        rsi_channel_release(&s, &v);
+    }
+    rsi_channel_destroy(&s);
+    assert(!atomic_load(&s.budget.bytes));
+    pthread_cond_destroy(&s.writer.space);
+    pthread_cond_destroy(&s.writer.ready);
+    pthread_mutex_destroy(&s.control);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     alarm(30);
+    ring_test();
     rs_store *s;
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
     o.flush_ms = 60000;
+    o.queue_bytes = sizeof(request) - 1;
+    assert(rs_create_ex(argv[1], &o, &s) == RS_INVALID && !s);
     o.queue_bytes = 4 * 65536;
     assert(!rs_create_ex(argv[1], &o, &s));
     rs_batch *b;
@@ -825,7 +909,7 @@ int main(int argc, char **argv) {
     assert(!rs_verify(argv[1]));
     writer_lookup(argv[1], o, false);
     writer_lookup(argv[1], o, true);
-    o.queue_bytes = 31;
+    o.queue_bytes = (size_t)rsi_request_bytes(32);
     assert(!rs_open_ex(argv[1], &o, &s));
     assert(read_id(s, created, NULL) == created);
     size_t n = 0;
@@ -835,6 +919,8 @@ int main(int argc, char **argv) {
     assert(read_id(s, id, NULL) == id + 1);
     visibility(s, id);
     assert(!rs_close(s));
+    /* The failure case queues a guard and two Put/Commit pairs together. */
+    o.queue_bytes = 512;
     assert(!rs_open_ex(argv[1], &o, &s));
     assert(read_id(s, id, NULL) == id + 2);
     failure(s, id);

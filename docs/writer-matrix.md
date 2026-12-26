@@ -1,6 +1,6 @@
 # Writer 多生产者基准
 
-开发版将 rs_defaults().queue_depth 从 128 提高到 1024，保留 16 MiB 载荷上限。目标是减少批量写入期间因请求槽耗尽导致的等待，提高整批吞吐。选择默认值时以 Begin 到 Commit 返回的完整时间为准。若应用在提交前已完成大部分工作，对最后一次 rs_commit 等待特别敏感，可显式设置 128 做对照。
+当前 [Channel](channel.md) 使用 queue_bytes 控制在途请求的总占用。基准分为普通构建和带探针的构建。普通构建用于比较吞吐量与延迟，探针用于拆分时间。
 
 ## 复现
 
@@ -8,13 +8,13 @@
 make -s writer-matrix
 make -s writer-profile
 for m in snapshot radix lsm; do
-    make -s MAPPING=$m writer-matrix WRITER_ARGS="--bytes 64 --threads 8 --batch 100 --depth 128 0 --repeat 3 --commits 4096"
+    make -s MAPPING=$m writer-matrix WRITER_ARGS="--bytes 64 --threads 8 --batch 100 --queue-bytes 0 --repeat 3 --commits 4096"
 done
-make -s writer-matrix WRITER_ARGS="--bytes 4096 --work insert overwrite mixed --threads 8 --batch 100 --depth 128 1024 2048 --repeat 3 --mib 128"
-make -s writer-profile WRITER_ARGS="--bytes 16 64 256 1024 4096 65536 --threads 1 8 --batch 10 --depth 128 --commits 1024"
+make -s writer-matrix WRITER_ARGS="--bytes 4096 --work insert overwrite mixed --threads 8 --batch 100 --queue-bytes 0 --repeat 3 --mib 128"
+make -s writer-profile WRITER_ARGS="--bytes 16 64 256 1024 4096 65536 --threads 1 8 --batch 10 --queue-bytes 0 --commits 1024"
 ```
 
-[驱动](../tools/writer_matrix.py)对参数列表取笛卡尔积，每个组合和每轮都建新库，结束后自动清理。depth 为 0 时取引擎默认值。每组总提交数向上取齐到线程数的倍数，测量载荷受 --mib 限制，默认 64 MiB。单轮都放不下时会报错。预装数据、记录头、映射和额外文件不计入该限制。大值或大批次应先看实际 commits 列，少于 1000 个样本时 P999 就是最大值。
+[驱动](../tools/writer_matrix.py)对参数列表取笛卡尔积，每个组合和每轮都建新库，结束后自动清理。queue-bytes 为 0 时取引擎默认值。每组总提交数向上取齐到线程数的倍数，测量载荷受 --mib 限制，默认 64 MiB。单轮都放不下时会报错。预装数据、记录头、映射和额外文件不计入该限制。大值或大批次应先看实际 commits 列，少于 1000 个样本时 P999 就是最大值。
 
 [测试程序](../tests/writer_matrix.c)禁用定时维护，保留真实日志、同步、按需检查点和换段。线程就绪后统一起跑，计时结束后核对提交数、存活数和在途请求，关闭、离线校验、重开并逐条比对最终值。采用三种负载。
 
@@ -22,7 +22,44 @@ make -s writer-profile WRITER_ARGS="--bytes 16 64 256 1024 4096 65536 --threads 
 - overwrite 预先写入并生成检查点。各线程拥有独立的 RID 集合，按固定伪随机排列循环覆盖。每线程使用至多 1024 个键，按完整批次取整，至少一批。测量轮数更少时只预装实际用到的键。
 - mixed 在 overwrite 的每批提交后，再读回并核对本批全部记录。读回计入整体吞吐时间，单批延迟截至提交返回。
 
-## 结果
+## 环形队列与旧分块队列
+
+Apple M5 Pro、macOS arm64、Snapshot。[原始数据](channel-comparison.csv)中 old 为 e419647 的默认 1024 个请求和 16 MiB 载荷上限，new 为 16 MiB 环形队列。交替构建版本运行三轮，表中各项取三轮中位数。64 B 每批 100 条时每轮 4096 次提交，每批 1000 条时每轮 512 次提交。4 KiB 组按 128 MiB 写入预算执行，每轮 320 次提交。
+
+| 负载 | 线程 | 每批条数 | 万 Put/s 旧 → 新 | 整批 P99 ms 旧 → 新 | Commit P99 ms 旧 → 新 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 B 覆盖 | 1 | 100 | 163.1 → 156.0 | 0.087 → 0.088 | 0.084 → 0.084 |
+| 64 B 覆盖 | 8 | 100 | 240.1 → 260.0 | 1.42 → 1.16 | 0.84 → 0.64 |
+| 64 B 覆盖 | 32 | 100 | 215.6 → 274.5 | 7.67 → 5.52 | 2.11 → 3.36 |
+| 64 B 覆盖 | 8 | 1000 | 492.9 → 579.1 | 8.36 → 9.99 | 1.40 → 6.99 |
+| 64 B 覆盖 | 32 | 1000 | 267.0 → 369.4 | 57.42 → 50.45 | 3.99 → 46.01 |
+| 4 KiB 新增 | 8 | 100 | 58.7 → 68.2 | 2.50 → 1.96 | 1.21 → 0.92 |
+| 4 KiB 覆盖 | 8 | 100 | 50.5 → 55.8 | 3.59 → 3.45 | 3.03 → 2.06 |
+| 4 KiB 混合 | 8 | 100 | 26.4 → 28.1 | 4.78 → 5.14 | 3.05 → 3.32 |
+
+高并发大批次中，队列允许更多 Put 在前面的请求完成前返回。排队等待更多地发生在最后的 Commit。32 线程每批 1000 条时，每轮队列等待次数从 18455 降到 0，Commit P99 同时上升。Writer 分轮限制单次占用，保持 FIFO 意味着仍需等待所有排在前面的请求。小批次单线程吞吐略低，混合负载尾延迟也有回退。结果只适用于本机和上述负载。
+
+## 选择字节预算
+
+以下仅比较新实现。32 个生产者各自循环覆盖，每批 1000 条 64 B 数据。将每轮延长至 2048 次提交，取三轮中位数。[原始数据](channel-budget.csv)包含各轮等待和延迟。
+
+```sh
+make -s writer-matrix WRITER_ARGS="--bytes 64 --batch 1000 --threads 32 --commits 2048 --mib 128 --repeat 3 --queue-bytes 131072 262144 524288 1048616 16777216"
+```
+
+| queue_bytes | 万 Put/s | 整批 P99 ms | Commit P99 ms |
+| ---: | ---: | ---: | ---: |
+| 131072 | 328.4 | 47.44 | 1.86 |
+| 262144 | 396.8 | 40.94 | 4.46 |
+| 524288 | 427.0 | 39.38 | 7.83 |
+| 1048616 | 509.9 | 36.88 | 16.77 |
+| 16777216 | 554.9 | 37.83 | 29.82 |
+
+吞吐优先可沿用 16 MiB。小值且对 Commit 等待时间敏感时，可从 256 KiB 或 512 KiB 开始实测。预算还要能容纳最大业务值和 GC 搬迁请求。本机默认最大值为 1 MiB，需要至少 1048616 字节。以上基准关闭定时维护，未测量长期 GC 积压。
+
+## 历史对照（e419647 的分块队列）
+
+以下数据和 depth 列对应旧实现。当前实现已取消 queue_depth。
 
 本机 Apple M5 Pro，macOS arm64。下表为 8 线程、64 字节、每批 100 条、每轮 4096 次提交的覆盖写。各列取三轮中位数，左右分别为深度 128 和 1024。[普通构建原始 CSV](writer-matrix.csv) 中对应 long-snapshot、long-radix、long-lsm。
 

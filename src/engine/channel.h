@@ -16,8 +16,9 @@ typedef enum {
 } operation;
 
 /* Only synchronous calls borrow a reply, kept alive until the entire drain
- * has finished. All other input lives inside the transferred blocks. */
-typedef struct {
+ * has finished. All other input lives inside the ring. */
+typedef struct reply {
+    struct reply *next;
     pthread_cond_t ready;
     bool done;
     rs_result rc;
@@ -33,17 +34,20 @@ typedef struct {
     operation op;
 } request;
 
+/* These limits bound one Writer turn, never producer admission. */
+enum { DRAIN_REQUESTS = 1024, DRAIN_BYTES = 1 << 20 };
 typedef struct {
-    request *items;
-    size_t count, bytes, top;
-} channel_block;
-
-enum { CHANNEL_BLOCKS = 16 };
-typedef struct {
-    channel_block *blocks[CHANNEL_BLOCKS];
-    unsigned count;
+    const uint8_t *first;
+    size_t available, used, count;
+    reply *acks;
 } channel_view;
 
+static inline uint64_t rsi_request_bytes(uint32_t len) {
+    const uint64_t mask = _Alignof(request) - 1;
+    return sizeof(request) + (((uint64_t)len + mask) & ~mask);
+}
+
+const request *rsi_channel_next(channel_view *view);
 rs_result rsi_channel_init(rs_store *s);
 void rsi_channel_destroy(rs_store *s);
 /* Synchronous FIFO call. The Writer releases the whole drain before return. */

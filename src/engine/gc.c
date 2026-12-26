@@ -116,7 +116,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                     }
                     if (background && !pending) {
                         pthread_mutex_lock(&s->control);
-                        bool busy = s->writer.queued > s->options.queue_depth / 2;
+                        bool busy = s->writer.queued_bytes > s->options.queue_bytes / 2;
                         pthread_mutex_unlock(&s->control);
                         if (busy) {
                             paused = true;

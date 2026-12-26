@@ -18,16 +18,14 @@
 
 _Static_assert(RIDSTORE_DELTA_LIMIT >= RIDSTORE_MAX_BATCH_MUTATIONS, "delta limit too low");
 rs_options rs_defaults(void) {
+    uint64_t largest = rsi_request_bytes(RIDSTORE_MAX_RECORD_SIZE);
     return (rs_options){.memory_limit = 256ull << 20,
-                        .queue_bytes = RIDSTORE_MAX_RECORD_SIZE > (16ull << 20)
-                                           ? RIDSTORE_MAX_RECORD_SIZE
-                                           : (16ull << 20),
+                        .queue_bytes = largest > (16ull << 20) ? largest : (16ull << 20),
                         .buffer_bytes = 256u << 10,
                         .reserve_bytes = 16ull << 20,
                         .gc_reserve_bytes = 1ull << 20,
                         .flush_ms = 5,
                         .maintenance_ms = 2000,
-                        .queue_depth = 1024,
                         .max_open_segments = 256,
                         .gc_bytes_per_second = 64u << 20,
                         .gc_batch_bytes = 1u << 20};
@@ -63,8 +61,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     rs_options options = o ? *o : rs_defaults();
     if (!options.max_open_segments)
         options.max_open_segments = 256;
-    if (!options.queue_depth || !options.flush_ms || !options.buffer_bytes ||
-        !options.queue_bytes || !options.memory_limit)
+    if (options.queue_bytes < sizeof(request) || !options.flush_ms || !options.buffer_bytes ||
+        !options.memory_limit)
         return RS_INVALID;
     rs_store *s = calloc(1, sizeof *s);
     if (!s)

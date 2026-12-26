@@ -236,7 +236,7 @@ int main(int argc, char **argv) {
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
     if (atoi(argv[7]))
-        o.queue_depth = atoi(argv[7]);
+        o.queue_bytes = (size_t)atoi(argv[7]);
     OK(rs_create_ex(argv[1], &o, &store));
     worker *workers = calloc(threads, sizeof(worker));
     uint64_t *latency = calloc(count, sizeof *latency), *commit = calloc(count, sizeof *commit);
@@ -301,8 +301,8 @@ int main(int argc, char **argv) {
     }
     OK(rs_close(store));
     double syncs = after.sync_groups - before.sync_groups;
-    printf("%s,%u,%u,%u,%u,%zu,%.0f,%.0f,%.2f,%.2f,%.1f", argv[2], bytes, batch, threads,
-           o.queue_depth, count, mutations / seconds, count / seconds,
+    printf("%s,%u,%u,%u,%zu,%zu,%.0f,%.0f,%.2f,%.2f,%.1f", argv[2], bytes, batch, threads,
+           o.queue_bytes, count, mutations / seconds, count / seconds,
            mutations * bytes / 1048576. / seconds, cpu / 1e9 / seconds, put_ns / mutations);
     percentiles(latency, count);
     percentiles(commit, count);

@@ -51,13 +51,12 @@ typedef enum {
 #endif
 
 typedef struct {
-    size_t memory_limit;     /* bytes of engine heap per store */
-    size_t queue_bytes;      /* Put bytes, including blocks being processed */
-    size_t buffer_bytes;     /* append buffer, rounded up to fit one record */
-    uint64_t reserve_bytes;  /* keep free when accepting new puts */
-    uint32_t flush_ms;       /* maximum buffering delay before write, not sync */
-    uint32_t maintenance_ms; /* zero disables periodic maintenance */
-    uint32_t queue_depth;
+    size_t memory_limit;          /* bytes of engine heap per store */
+    size_t queue_bytes;           /* Ring capacity including descriptors and alignment */
+    size_t buffer_bytes;          /* append buffer, rounded up to fit one record */
+    uint64_t reserve_bytes;       /* keep free when accepting new puts */
+    uint32_t flush_ms;            /* maximum buffering delay before write, not sync */
+    uint32_t maintenance_ms;      /* zero disables periodic maintenance */
     uint32_t max_open_segments;   /* reader descriptors per store, zero selects 256 */
     uint32_t gc_bytes_per_second; /* periodic copying, zero disables throttling */
     uint32_t gc_batch_bytes;      /* soft limit, a single larger record is allowed */
@@ -116,7 +115,7 @@ typedef struct {
     uint64_t commit_seq, covered_seq, live_records, log_bytes, sync_groups;
     uint32_t active_segment, sealed_segments, pinned_segments;
     size_t open_batches, delta_entries, frozen_entries, buffered_bytes, memory_bytes;
-    size_t queued_bytes, queued_requests;
+    size_t queued_bytes, queued_requests; /* Includes processing requests and their headers */
     uint64_t queue_waits, buffer_writes, checkpoints, reclaimed_segments;
     rs_result maintenance_error;
     uint64_t space_available, space_rejections; /* last filesystem sample, denied admissions */

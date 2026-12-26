@@ -4,6 +4,7 @@
 #include <time.h>
 #include "base/codec.h"
 #include "base/io.h"
+#include "engine/channel.h"
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -868,7 +869,7 @@ static void staged_outcome(void) {
 static void backpressure(void) {
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
-    o.queue_depth = 1;
+    o.queue_bytes = (size_t)rsi_request_bytes(1);
     rs_store *s;
     OK(rs_create_ex("pressure", &o, &s));
     rs_batch *b[3];
@@ -906,8 +907,7 @@ static void background(void) {
     rs_options o = rs_defaults();
     o.maintenance_ms = 20;
     o.flush_ms = 3;
-    o.queue_depth = 1;
-    o.queue_bytes = 256;
+    o.queue_bytes = 256 + sizeof(request);
     rs_store *s;
     OK(rs_create_ex("auto", &o, &s));
     rs_batch *b;

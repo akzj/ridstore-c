@@ -39,6 +39,7 @@ static void exercise(const char *path, uint32_t high, bool dense) {
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
     o.memory_limit = 2u << 20;
+    o.queue_bytes = 256u << 10;
     OK(rs_create_ex(path, &o, &s));
     OK(rs_checkpoint(s));
     OK(rs_close(s));

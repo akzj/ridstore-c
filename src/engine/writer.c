@@ -118,25 +118,20 @@ static rs_result execute(rs_store *s, group_replies *g, space_sample *sample, co
     }
 }
 
-static void process(rs_store *s, const channel_view *view) {
+static void process(rs_store *s, channel_view *view) {
     /* Replies live only for this drain. No staged group may cross drains. */
     assert(!rsi_commit_count(s));
     group_replies group = {0};
     space_sample sample = {0};
-    for (unsigned i = 0; i < view->count; i++) {
-        const channel_block *block = view->blocks[i];
-        const uint8_t *data = (const uint8_t *)block->items + block->top + block->bytes;
-        for (size_t k = 0; k < block->count; k++) {
-            const request *j = &block->items[k];
-            data -= j->len;
-            rs_result e = execute(s, &group, &sample, j, data);
-            if (j->ack)
-                j->ack->rc = e;
-            else if (e)
-                rsi_batch_fail(j->batch, e);
-            if (rsi_commit_count(s) == COMMIT_GROUP_LIMIT)
-                sync_group(s, &group);
-        }
+    const request *j;
+    while ((j = rsi_channel_next(view))) {
+        rs_result e = execute(s, &group, &sample, j, j + 1);
+        if (j->ack)
+            j->ack->rc = e;
+        else if (e)
+            rsi_batch_fail(j->batch, e);
+        if (rsi_commit_count(s) == COMMIT_GROUP_LIMIT)
+            sync_group(s, &group);
     }
     sync_group(s, &group);
 }
@@ -152,20 +147,20 @@ void *rsi_writer_main(void *arg) {
     struct timespec deadline = {0};
     channel_view view;
     while (rsi_channel_take(s, &view, armed ? &deadline : NULL)) {
-        if (view.count)
+        if (view.available)
             rs_test_point("writer-drained");
         rs_test_point("drain-wait");
         pthread_rwlock_wrlock(&s->lock);
         rs_test_point("writer-lock-start");
         if (s->log.buffered && expired(s->log.deadline))
             flush_tail(s, false);
-        if (view.count)
+        if (view.available)
             process(s, &view);
         armed = s->log.buffered && !s->failed;
         deadline = s->log.deadline;
         rs_test_point("writer-lock-end");
         pthread_rwlock_unlock(&s->lock);
-        if (view.count)
+        if (view.available)
             rsi_channel_release(s, &view);
     }
     return NULL;

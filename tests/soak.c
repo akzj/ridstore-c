@@ -70,7 +70,6 @@ int main(int argc, char **argv) {
     char tmp[] = "/tmp/rs-soak-XXXXXX";
     assert(mkdtemp(tmp) && !chdir(tmp));
     rs_options o = rs_defaults();
-    o.queue_depth = 2;
     o.max_open_segments = 2;
     o.queue_bytes = 2048;
     o.buffer_bytes = 8192;

@@ -3,7 +3,8 @@
 #include "base/common.h"
 #include <pthread.h>
 typedef struct {
-    struct channel *channel;
+    uint8_t *ring;
+    size_t head, tail, wrap; /* Under control, includes the Writer-owned prefix. */
     pthread_t thread;
     pthread_cond_t ready, space;
     size_t queued, queued_bytes;

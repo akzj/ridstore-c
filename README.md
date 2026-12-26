@@ -4,7 +4,7 @@
 
 [换段协议与实测](design/02-log.md#换段与同步)采用固定 92 字节 CURRENT。换段只追加后继标记，常规换段从 5 次同步减为 3 次。
 
-[Writer 多生产者基准](docs/writer-matrix.md)覆盖入队、同步、整批延迟和两次载荷复制。开发版默认 queue_depth 从 128 调整到 1024，queue_bytes 仍为 16 MiB。依赖旧背压行为的应用可显式设置 128。
+[Channel](docs/channel.md) 使用固定大小的环形内存，按请求实际占用背压。已删除 queue_depth，应用需重新编译。queue_bytes 默认 16 MiB，包含描述符、载荷和对齐开销。参见[吞吐与延迟对照](docs/writer-matrix.md)。
 
 **v1.0.0-rc.1** 已完成[三后端升级、故障恢复和一亿条规模验证](docs/rc.md)。这是候选版本。升级前请备份并重新编译应用。
 
