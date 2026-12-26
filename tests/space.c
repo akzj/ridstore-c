@@ -21,6 +21,7 @@ int main(void) {
     rs_store s = {0};
     s.format.max_changes = 1;
     s.log.seg = 1;
+    s.segments.count = 1;
     s.budget.reserve = 1u << 24;
     const uint64_t need = 40 + PAGE + 4 + 8192 + 16;
     space_sample sample = {0};

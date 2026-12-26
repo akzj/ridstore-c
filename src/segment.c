@@ -74,7 +74,8 @@ rs_result rsi_segments_reserve(rs_store *s, uint32_t count) {
      * explicitly rather than copying its object representation. */
     for (size_t i = 0; i < capacity; i++) {
         uint32_t handle = 0;
-        if (i < d->capacity) {
+        if (i < d->count) {
+            p[i].id = d->entries[i].id;
             p[i].end = d->entries[i].end;
             handle = atomic_load_explicit(&d->entries[i].handle, memory_order_relaxed);
         }
@@ -86,13 +87,44 @@ rs_result rsi_segments_reserve(rs_store *s, uint32_t count) {
     return RS_OK;
 }
 
-static rs_result describe(rs_store *s, uint64_t addr, record_pin *out) {
+void rsi_segment_append(segment_directory *d, uint32_t id, uint32_t end) {
+    segment_entry *entry = &d->entries[d->count++];
+    entry->id = id;
+    entry->end = end;
+    atomic_store(&entry->handle, 0);
+}
+
+segment_entry *rsi_segment_find(segment_directory *d, uint32_t id) {
+    uint32_t lo = 0, hi = d->count;
+    /* Direct hit for a contiguous suffix, including the active segment. */
+    if (hi) {
+        uint32_t distance = d->entries[hi - 1].id - id;
+        if (distance < hi && d->entries[hi - 1 - distance].id == id)
+            return &d->entries[hi - 1 - distance];
+    }
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (d->entries[mid].id == id)
+            return &d->entries[mid];
+        if (d->entries[mid].id < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return NULL;
+}
+
+static rs_result describe(rs_store *s, uint64_t addr, record_pin *out, segment_entry **found) {
     uint32_t id = addr >> 32, off = (uint32_t)addr;
     if (!id || id > s->log.seg || off < SEG_HEADER || off % 8)
         return RS_CORRUPT;
+    segment_entry *entry = rsi_segment_find(&s->segments, id);
+    if (!entry)
+        return RS_CORRUPT;
+    if (found)
+        *found = entry;
     /* Read-ahead must stop before the writer's unflushed tail. */
-    uint32_t end =
-        id == s->log.seg ? s->log.end - (uint32_t)s->log.buffered : s->segments.entries[id - 1].end;
+    uint32_t end = id == s->log.seg ? s->log.end - (uint32_t)s->log.buffered : entry->end;
     if (off > end || end - off < HEADER)
         return RS_CORRUPT;
     *out = (record_pin){.fd = -1, .end = end, .addr = addr};
@@ -105,7 +137,7 @@ static int open_segment(rs_store *s, uint32_t id) {
     return openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 }
 rs_result rsi_segment_open(rs_store *s, uint64_t addr, record_pin *out) {
-    rs_result e = describe(s, addr, out);
+    rs_result e = describe(s, addr, out, NULL);
     if (e)
         return e;
     out->fd = open_segment(s, addr >> 32);
@@ -133,7 +165,7 @@ static segment_slot *victim(segment_directory *d) {
             continue;
         if (!atomic_compare_exchange_strong(&slot->pins, &idle, 0))
             continue;
-        atomic_store(&d->entries[slot->id - 1].handle, 0);
+        atomic_store(&rsi_segment_find(d, slot->id)->handle, 0);
         discard(d, slot);
         d->evictions++;
         return slot;
@@ -141,8 +173,9 @@ static segment_slot *victim(segment_directory *d) {
     return NULL;
 }
 
-static bool try_pin(segment_directory *d, uint32_t id, record_pin *out) {
-    uint32_t handle = atomic_load(&d->entries[id - 1].handle);
+static bool try_pin(segment_directory *d, segment_entry *entry, record_pin *out) {
+    uint32_t id = entry->id;
+    uint32_t handle = atomic_load(&entry->handle);
     if (!handle)
         return false;
     segment_slot *slot = &d->slots[handle - 1];
@@ -161,11 +194,12 @@ static bool try_pin(segment_directory *d, uint32_t id, record_pin *out) {
 }
 
 /* Cache mutex held. Recheck after waiting for a competing fill. */
-static rs_result fill_slot(rs_store *s, uint32_t id, record_pin *out, uint64_t *epoch) {
+static rs_result fill_slot(rs_store *s, segment_entry *entry, record_pin *out, uint64_t *epoch) {
+    uint32_t id = entry->id;
     segment_directory *d = &s->segments;
-    if (try_pin(d, id, out))
+    if (try_pin(d, entry, out))
         return RS_OK;
-    if (atomic_load(&d->entries[id - 1].handle))
+    if (atomic_load(&entry->handle))
         return RS_LIMIT; /* Reader counter saturated. Never create a second slot. */
     segment_slot *slot = victim(d);
     if (!slot) {
@@ -185,7 +219,7 @@ static rs_result fill_slot(rs_store *s, uint32_t id, record_pin *out, uint64_t *
     slot->id = id;
     atomic_store(&slot->recent, true);
     atomic_store(&slot->pins, tag(id) + 1);
-    atomic_store(&d->entries[id - 1].handle, (uint32_t)(slot - d->slots) + 1);
+    atomic_store(&entry->handle, (uint32_t)(slot - d->slots) + 1);
     d->open++;
     d->misses++;
     out->slot = slot;
@@ -194,17 +228,17 @@ static rs_result fill_slot(rs_store *s, uint32_t id, record_pin *out, uint64_t *
 }
 
 rs_result rsi_segment_pin(rs_store *s, uint64_t addr, record_pin *out, uint64_t *epoch) {
-    rs_result e = describe(s, addr, out);
+    segment_entry *entry;
+    rs_result e = describe(s, addr, out, &entry);
     if (e)
         return e;
-    uint32_t id = addr >> 32;
     segment_directory *d = &s->segments;
     if (!d->slots)
         return RS_INVALID;
-    if (try_pin(d, id, out))
+    if (try_pin(d, entry, out))
         return RS_OK;
     pthread_mutex_lock(&d->mutex);
-    e = fill_slot(s, id, out, epoch);
+    e = fill_slot(s, entry, out, epoch);
     pthread_mutex_unlock(&d->mutex);
     return e;
 }
@@ -243,13 +277,24 @@ void rsi_segment_unpin(rs_store *s, record_pin *pin) {
 void rsi_segment_retire(rs_store *s, uint32_t id) {
     segment_directory *d = &s->segments;
     pthread_mutex_lock(&d->mutex);
-    uint32_t handle = atomic_exchange(&d->entries[id - 1].handle, 0);
+    segment_entry *entry = rsi_segment_find(d, id);
+    uint32_t handle = atomic_exchange(&entry->handle, 0);
     if (handle) {
         segment_slot *slot = &d->slots[handle - 1];
         uint64_t prior = atomic_fetch_and(&slot->pins, UINT32_MAX);
         if (!(uint32_t)prior)
             discard(d, slot);
     }
+    /* Pins refer to stable cache slots, never entries. No directory
+     * lookup can overlap this shift under the exclusive state lock. */
+    for (segment_entry *next = entry + 1; next < d->entries + d->count; ++next, ++entry) {
+        entry->id = next->id;
+        entry->end = next->end;
+        atomic_store_explicit(&entry->handle,
+                              atomic_load_explicit(&next->handle, memory_order_relaxed),
+                              memory_order_relaxed);
+    }
+    d->count--;
     pthread_mutex_unlock(&d->mutex);
 }
 

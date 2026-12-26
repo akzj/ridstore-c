@@ -13,7 +13,7 @@ allowed = {
     "segment": "budget codec io",
     "manifest": "segment budget codec io",
     "log": "segment budget codec io manifest",
-    "snapshot": "budget codec io log",
+    "snapshot": "budget codec io log segment",
     "mapping": "budget codec snapshot",
     "batch": "budget codec mapping log",
     "checkpoint": "segment budget io log manifest snapshot",

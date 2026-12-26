@@ -82,6 +82,26 @@ static void lifecycle(void) {
     OK(rs_abort(b));
     OK(rs_close(s));
 }
+/* Repeated overwrites create a dead prefix. Retiring the fourth source
+ * changes the seven-segment manifest from dense to sparse. */
+static void sparse_transition(void) {
+    rs_options o = options();
+    OK(rs_create_ex("db", &o, &s));
+    puts("ready");
+    rs_batch *b = begin();
+    allocate(b, 1, 1);
+    for (unsigned i = 0; i < 5; i++)
+        put(b, 1, 'a' + i, 256);
+    commit(b, "1:e:256");
+    OK(rs_checkpoint(s));
+    for (unsigned i = 1; i <= 5; i++) {
+        uint32_t retired;
+        OK(rs_compact(s, &retired));
+        assert(retired == i);
+    }
+    OK(rs_close(s));
+}
+
 static void split_writes(void) {
     create(true);
     OK(rs_checkpoint(s));
@@ -162,6 +182,8 @@ int main(int argc, char **argv) {
     tracing = strcmp(argv[1], "probe") != 0;
     if (!strcmp(argv[1], "lifecycle"))
         lifecycle();
+    else if (!strcmp(argv[1], "sparse"))
+        sparse_transition();
     else if (!strcmp(argv[1], "split"))
         split_writes();
     else if (!strcmp(argv[1], "recover")) {

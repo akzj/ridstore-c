@@ -14,6 +14,8 @@ void rsi_segment_header(rs_store *s, uint32_t id, uint8_t *h);
 rs_result rsi_segment_create(rs_store *s, uint32_t id, int *out);
 rs_result rsi_segments_init(rs_store *s);
 void rsi_segments_destroy(rs_store *s);
+segment_entry *rsi_segment_find(segment_directory *d, uint32_t id);
+void rsi_segment_append(segment_directory *d, uint32_t id, uint32_t end);
 rs_result rsi_segments_reserve(rs_store *s, uint32_t count);
 /* Acquire with state lock. On BUSY drop it, wait and repeat the mapping lookup.
  * A pin holds a stable slot, never a pointer into the resizable directory. */

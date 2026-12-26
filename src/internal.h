@@ -60,11 +60,13 @@ typedef struct {
 } maintenance_state;
 
 typedef struct {
-    uint32_t end;
+    uint32_t id, end;
     _Atomic uint32_t handle; /* 1-based slot index, zero when not cached */
 } segment_entry;
 typedef struct {
+    /* Sorted by id, active segment last. Protected by the state lock. */
     segment_entry *entries;
+    uint32_t count;
     size_t capacity;
     struct segment_slot *slots;
     uint32_t hand, limit, open;

@@ -53,12 +53,11 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
                    .log_bytes = s->log.end,
                    .sync_groups = s->writer.sync_groups};
     rs_result e = s->failed ? RS_IO : RS_OK;
-    for (uint32_t i = 1; i < s->log.seg; i++) {
-        if (!s->segments.entries[i - 1].end)
-            continue;
-        st.sealed_segments++;
-        st.log_bytes += s->segments.entries[i - 1].end;
-        if (rsi_batch_pins(s, i))
+    st.sealed_segments = s->segments.count - 1;
+    for (uint32_t i = 0; i < st.sealed_segments; i++) {
+        segment_entry *entry = &s->segments.entries[i];
+        st.log_bytes += entry->end;
+        if (rsi_batch_pins(s, entry->id))
             st.pinned_segments++;
     }
     rsi_segment_stats(s, &st);

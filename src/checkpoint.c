@@ -31,7 +31,9 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     uint64_t max_pages = s->base.pages + (s->index.active.used + ITEMS - 1) / ITEMS;
     if (max_pages > UINT32_MAX)
         return RS_LIMIT;
-    rs_result e = rsi_space(s, true, PREFIX + max_pages * PAGE + 4ull * s->log.seg + 4096);
+    rs_result e = rsi_space(s, true,
+                            PREFIX + max_pages * PAGE +
+                                rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
     if (e)
         return e;
     snapshot_state next = {.fd = -1,
@@ -83,16 +85,11 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     /* Only rebase the snapshot fields: segment rotation may have advanced
      * while the builder ran. Keep the old fd and directory until install. */
     snapshot_state old = s->base;
-    uint32_t old_end = retire ? s->segments.entries[retire - 1].end : 0;
     if (!e) {
         s->base = next;
-        if (retire)
-            s->segments.entries[retire - 1].end = 0;
-        e = rsi_install(s);
+        e = rsi_install(s, retire);
         if (e) {
             s->base = old;
-            if (retire)
-                s->segments.entries[retire - 1].end = old_end;
         }
     }
     if (e) {

@@ -2,6 +2,7 @@
 #include "budget.h"
 #include "snapshot.h"
 #include "codec.h"
+#include "manifest.h"
 
 #include <stdlib.h>
 #include <sys/statvfs.h>
@@ -79,7 +80,8 @@ rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint
     uint64_t pages =
         s->base.pages +
         (s->index.active.used + s->index.frozen.used + s->format.max_changes + ITEMS - 1) / ITEMS;
-    uint64_t need = rsi_span(PUT, len) + s->log.buffered + PAGE * pages + 4ull * s->log.seg + 8192 +
+    uint64_t need = rsi_span(PUT, len) + s->log.buffered + PAGE * pages +
+                    rsi_manifest_payload(s->log.seg, s->segments.count) + 8192 +
                     16ull * s->format.max_changes;
     if (relocation) {
         sample->remaining = 0;

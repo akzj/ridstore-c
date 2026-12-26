@@ -228,14 +228,18 @@ def negative_controls(events, baseline):
 
 def main():
     recovered = {}
-    for scenario in ("lifecycle", "split"):
+    for scenario in ("lifecycle", "split", "sparse"):
         initial, events, final = trace(scenario)
         cases = replay(initial, events, final=final)
         recovered.update(check(scenario, cases))
         if scenario == "lifecycle":
             negative_controls(events, cases)
-        else:
+        elif scenario == "split":
             assert any(c.hole for c in cases)
+        else:
+            assert final["CURRENT"].startswith(b"RIDLOG03")
+            assert any(dict(c.image)["CURRENT"].startswith(b"RIDLOG03")
+                       and "seg-00000004" in dict(c.image) for c in cases)
     interrupt_recovery(recovered)
 
 

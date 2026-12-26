@@ -1,6 +1,10 @@
 # ridstore-c
 
-用纯 C 重新设计一个嵌入式记录存储引擎。v0.5.4 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。本轮新增[稳态负载与写放大测量](docs/steady.md)，记录清单增长和后台回收积压。
+用纯 C 重新设计一个嵌入式记录存储引擎。v0.6.0 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。本轮引入[稀疏段目录、清单和有预算的后台回收](docs/sparse.md)。
+
+**升级前请保留旧库备份。** 新版能读 RIDLOG02 和 RIDLOG03。首次写入 RIDLOG03 清单后，v0.5.x 无法直接打开该清单。公共 API、段地址和快照格式不变。
+
+v0.5.4 新增[稳态负载与写放大测量](docs/steady.md)，记录清单增长和后台回收积压。
 
 v0.5.3 新增[资源耗尽与 I/O 故障注入](docs/faults.md)，检查失败后能否继续写入、关闭与恢复。
 
@@ -33,6 +37,7 @@ make concurrent
 make concurrent-tsan
 make faults
 make steady
+make sparse
 make writebench
 make writeprofile
 make mixedbench
@@ -47,7 +52,7 @@ make tsan
 make soak SOAK_SECONDS=120
 ```
 
-`make check` 运行短稳态回归、故障注入、共享 RID 并发验证、随机状态机、崩溃回放、崩溃一致性、混合组提交、双配置测试、软件 CRC32C 回归、批量搬迁、增量检查点测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
+`make check` 运行稀疏目录回归、短稳态回归、故障注入、共享 RID 并发验证、随机状态机、崩溃回放、崩溃一致性、混合组提交、双配置测试、软件 CRC32C 回归、批量搬迁、增量检查点测试和模块依赖检查。单独执行 `make check-modules` 需要 Python 3 和 nm。仅构建库无需 Python。
 
 产物为 `build/libridstore.a` 和 `build/basic`。应用链接时加 `-pthread`。示例涵盖创建、提交、检查点、离线校验、重开和读回。详见[公共头文件](include/ridstore.h)、[示例](examples/basic.c)和[测试](tests/test.c)。
 

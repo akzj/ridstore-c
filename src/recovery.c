@@ -7,6 +7,7 @@
 #include "mapping.h"
 #include "budget.h"
 #include <fcntl.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -90,6 +91,54 @@ static rs_result scan(rs_store *s, uint32_t id, uint32_t end) {
     return RS_OK;
 }
 
+/* After a crash the retired file can outlive publication. Enumerate
+ * actual names instead of issuing one unlink per historical segment. */
+static rs_result cleanup_retired(rs_store *s) {
+    if (s->segments.count == s->log.seg)
+        return RS_OK;
+    int fd = fcntl(s->dir, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+        return RS_IO;
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        close(fd);
+        return RS_IO;
+    }
+    rs_result result = RS_OK;
+    for (;;) {
+        errno = 0;
+        struct dirent *d = readdir(dir);
+        if (!d) {
+            if (errno)
+                result = RS_IO;
+            break;
+        }
+        const char *name = d->d_name;
+        if (strncmp(name, "seg-", 4) || strlen(name) != 12)
+            continue;
+        uint32_t id = 0;
+        for (unsigned i = 4; i < 12; i++) {
+            char c = name[i];
+            if (c >= '0' && c <= '9')
+                id = id * 16 + (c - '0');
+            else if (c >= 'a' && c <= 'f')
+                id = id * 16 + (c - 'a' + 10);
+            else {
+                id = 0;
+                break;
+            }
+        }
+        if (id && id < s->log.seg && !rsi_segment_find(&s->segments, id) &&
+            unlinkat(s->dir, name, 0) && errno != ENOENT) {
+            result = RS_IO;
+            break;
+        }
+    }
+    if (closedir(dir))
+        return RS_IO;
+    return result;
+}
+
 rs_result rsi_recovery_open(rs_store *s, bool create) {
     if (create) {
         int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -113,14 +162,11 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     if (e)
         return e;
     char path[32];
-    for (uint32_t id = 1;; id++) {
-        rsi_segment_name(path, id);
+    for (uint32_t pos = 0; pos < s->segments.count; pos++) {
+        segment_entry *entry = &s->segments.entries[pos];
+        uint32_t id = entry->id;
         bool last = id == s->log.seg;
-        if (!last && !s->segments.entries[id - 1].end) {
-            if (id >= s->base.cut >> 32)
-                return RS_CORRUPT;
-            continue;
-        }
+        rsi_segment_name(path, id);
         s->log.fd =
             openat(s->dir, path, (last && !s->verify ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
         if (s->log.fd < 0)
@@ -129,7 +175,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         if (fstat(s->log.fd, &st))
             return RS_IO;
         if (st.st_size < SEG_HEADER || st.st_size > s->format.capacity ||
-            (!last && st.st_size != s->segments.entries[id - 1].end))
+            (!last && st.st_size != entry->end))
             return RS_CORRUPT;
         uint8_t h[SEG_HEADER], want[SEG_HEADER];
         rsi_segment_header(s, id, want);
@@ -154,13 +200,9 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         return RS_IO;
     s->ids.rid = s->ids.rid_high;
     s->ids.bid = s->ids.bid_high;
-    for (uint32_t id = 1; id < s->log.seg; id++) {
-        if (s->segments.entries[id - 1].end)
-            continue;
-        rsi_segment_name(path, id);
-        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
-            return RS_IO;
-    }
+    e = cleanup_retired(s);
+    if (e)
+        return e;
     /* A failed rotation can leave only the next, unpublished segment. */
     if (s->base.generation > 1) {
         snprintf(path, sizeof path, "map-%016llx", (unsigned long long)(s->base.generation - 1));

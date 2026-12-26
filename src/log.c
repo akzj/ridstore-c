@@ -16,13 +16,13 @@ rs_result rsi_rotate(rs_store *s) {
     if (s->log.seg == UINT32_MAX)
         return RS_LIMIT;
     uint32_t id = s->log.seg + 1;
-    rs_result reserved = rsi_segments_reserve(s, id);
+    rs_result reserved = rsi_segments_reserve(s, s->segments.count + 1);
     if (reserved)
         return reserved;
     if (s->log.seg) {
         if (rsi_flush(s->log.fd))
             return RS_IO;
-        s->segments.entries[s->log.seg - 1].end = s->log.end;
+        s->segments.entries[s->segments.count - 1].end = s->log.end;
     }
 
     int fd;
@@ -30,7 +30,8 @@ rs_result rsi_rotate(rs_store *s) {
     if (e)
         return e;
     s->log.seg = id;
-    e = rsi_install(s);
+    rsi_segment_append(&s->segments, id, 0);
+    e = rsi_install(s, 0);
     if (e) {
         close(fd);
         return e;

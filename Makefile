@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults steady-test
+check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults steady-test sparse
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -191,3 +191,9 @@ steady-test: override STEADY_WINDOWS = 4
 steady-test: override STEADY_MS = 0
 steady steady-test: build/steady
 	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/steady",d.name,*sys.argv[1:]],check=True)' "$(STEADY_WINDOWS)" "$(STEADY_MS)"
+
+.PHONY: sparse
+build/sparse: tests/sparse.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter-out -DRS_TESTING,$(SMALL)) $(SRC) $< -o $@
+sparse: build/sparse
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/sparse",d.name],check=True)'

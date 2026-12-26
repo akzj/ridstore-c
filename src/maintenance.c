@@ -116,14 +116,16 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
     if (retired)
         *retired = 0;
     pthread_rwlock_rdlock(&s->lock);
-    uint32_t limit = s->log.seg;
+    uint32_t limit = s->segments.count - 1;
     bool failed = s->failed;
     pthread_rwlock_unlock(&s->lock);
     if (failed)
         return RS_IO;
-    for (uint32_t i = 1; i < limit; i++) {
+    /* Maintenance is serialized. The writer can only append entries. */
+    for (uint32_t pos = 0; pos < limit; pos++) {
         pthread_rwlock_rdlock(&s->lock);
-        uint32_t end = s->segments.entries[i - 1].end;
+        uint32_t i = s->segments.entries[pos].id;
+        uint32_t end = s->segments.entries[pos].end;
         bool skip = !end || rsi_batch_pins(s, i);
         pthread_rwlock_unlock(&s->lock);
         if (skip)
@@ -163,6 +165,29 @@ rs_result rs_compact(rs_store *s, uint32_t *retired) {
     return e;
 }
 
+/* Sealed count bounds useful work. Stop on the first empty scan, error,
+ * or elapsed budget. A single relocation is never interrupted mid-flight. */
+static rs_result reclaim_tick(rs_store *s, uint32_t sealed) {
+    enum { MAX_RETIRE = 16, BUDGET_NS = 8000000 };
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start))
+        return RS_IO;
+    for (uint32_t i = 0; i < sealed && i < MAX_RETIRE; i++) {
+        if (i) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now))
+                return RS_IO;
+            if ((now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec >=
+                BUDGET_NS)
+                break;
+        }
+        rs_result e = compact(s, NULL);
+        if (e)
+            return e;
+    }
+    return RS_OK;
+}
+
 void *rsi_maintenance_main(void *arg) {
     rs_store *s = arg;
     pthread_mutex_lock(&s->control);
@@ -183,10 +208,10 @@ void *rsi_maintenance_main(void *arg) {
                  (s->index.active.used * 4 >= s->format.delta_limit * 3ull ||
                   s->log.seg > (s->base.cut >> 32)))
             e = rsi_checkpoint_locked(s, 0);
-        bool gc = s->log.seg > 1;
+        uint32_t sealed = s->segments.count - 1;
         pthread_rwlock_unlock(&s->lock);
-        if (!e && gc)
-            e = compact(s, NULL);
+        if (!e && sealed)
+            e = reclaim_tick(s, sealed);
         pthread_rwlock_wrlock(&s->lock);
         s->maintenance.error = e == RS_NOT_FOUND ? RS_OK : e;
         pthread_rwlock_unlock(&s->lock);
