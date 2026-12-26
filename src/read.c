@@ -66,6 +66,10 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.buffered_bytes = s->log.buffered;
     st.memory_bytes = atomic_load(&s->budget.bytes);
     st.buffer_writes = s->log.writes;
+    st.gc_scans = atomic_load(&s->maintenance.scans);
+    st.gc_scan_bytes = atomic_load(&s->maintenance.scan_bytes);
+    st.gc_copy_bytes = atomic_load(&s->maintenance.copy_bytes);
+    st.gc_yields = atomic_load(&s->maintenance.yields);
     st.checkpoints = s->maintenance.checkpoints;
     st.reclaimed_segments = s->maintenance.reclaimed;
     st.maintenance_error = s->maintenance.error;

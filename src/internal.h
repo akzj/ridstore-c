@@ -68,6 +68,8 @@ typedef struct {
     pthread_cond_t tick, thaw;
     bool stop, building;
     uint64_t checkpoints, reclaimed;
+    uint64_t credit, last_ns; /* background worker only */
+    _Atomic uint64_t scans, scan_bytes, copy_bytes, yields;
     rs_result error;
 } maintenance_state;
 

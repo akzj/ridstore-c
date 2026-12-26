@@ -125,11 +125,39 @@ static void measure_once(void) {
     OK(rs_close(store));
     OK(rs_verify("measure"));
 }
+static void throttle(void) {
+    char dir[] = "throttle-XXXXXX";
+    assert(mkdtemp(dir) && !chdir(dir));
+    prepare();
+    rs_options o = options();
+    o.maintenance_ms = 10;
+    o.gc_bytes_per_second = 80;
+    o.gc_batch_bytes = 40;
+    OK(rs_open_ex("db", &o, &store));
+    rs_stats st;
+    for (int i = 0; i < 200; i++) {
+        OK(rs_status(store, &st));
+        if (st.gc_yields)
+            break;
+        nanosleep(&(struct timespec){0, 5000000}, NULL);
+    }
+    assert(st.gc_yields && st.gc_copy_bytes >= 80 && !st.reclaimed_segments);
+    assert(!st.maintenance_error && st.gc_scans >= 2 && st.gc_scan_bytes > st.gc_copy_bytes);
+    OK(rs_close(store));
+    verify();
+    OK(rs_open_ex("db", &o, &store));
+    OK(rs_compact(store, NULL));
+    OK(rs_close(store));
+    verify();
+    assert(!chdir(".."));
+}
 int main(int argc, char **argv) {
     bool bench = argc == 3 && !strcmp(argv[2], "--bench");
     assert((argc == 2 || bench) && !chdir(argv[1]));
     if (!bench)
         measure_once();
+    if (!bench)
+        throttle();
     for (scenario = NORMAL; scenario <= FAIL; scenario++) {
         char dir[] = "case-XXXXXX";
         assert(mkdtemp(dir) && !chdir(dir));

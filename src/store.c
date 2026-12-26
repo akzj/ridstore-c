@@ -24,7 +24,9 @@ rs_options rs_defaults(void) {
                         .flush_ms = 5,
                         .maintenance_ms = 2000,
                         .queue_depth = 128,
-                        .max_open_segments = 256};
+                        .max_open_segments = 256,
+                        .gc_bytes_per_second = 64u << 20,
+                        .gc_batch_bytes = 1u << 20};
 }
 static void release(rs_store *s) {
     rsi_channel_destroy(s);
@@ -68,6 +70,10 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     s->log.fd = s->dir = s->base.fd = -1;
     s->verify = verify;
     atomic_init(&s->budget.bytes, 0);
+    atomic_init(&s->maintenance.scans, 0);
+    atomic_init(&s->maintenance.scan_bytes, 0);
+    atomic_init(&s->maintenance.copy_bytes, 0);
+    atomic_init(&s->maintenance.yields, 0);
 #ifdef RSI_MEASURE_HEAP
     atomic_init(&s->budget.peak, 0);
 #endif

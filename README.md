@@ -1,5 +1,7 @@
 # ridstore-c
 
+v0.9.5 增加[后台搬迁限速与调度统计](docs/gc-policy.md)。rs_options 和 rs_stats 已扩展，应用需要重新编译。
+
 v0.9.4 缓存[封闭段存活字节](docs/gc-policy.md)，减少重复筛选。
 
 v0.9.3 增加[离散批次索引和段级未提交引用计数](docs/transactions.md)。

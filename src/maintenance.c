@@ -46,7 +46,8 @@ static rs_result relocate(rs_store *s, rs_batch **pending, uint32_t limit, uint6
 
 /* The maintenance mutex serializes retirement; the file stays open while
  * the foreground writer continues to publish newer versions. */
-static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy, uint64_t *live) {
+static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy, bool background,
+                             uint64_t *live) {
     rs_test_point("gc-source-scan");
     char path[32];
     rsi_segment_name(path, seg);
@@ -59,6 +60,10 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
         s->format.max_changes < RELOCATION_LIMIT ? s->format.max_changes : RELOCATION_LIMIT;
 
     rs_batch *pending = NULL;
+    uint64_t batch_bytes = 0, scanned = 0, copied = 0;
+    bool paused = false;
+    maintenance_state *m = &s->maintenance;
+    atomic_fetch_add(&m->scans, 1);
     for (uint32_t off = SEG_HEADER; off < end;) {
         uint64_t addr = rsi_address(seg, off);
         log_frame frame;
@@ -69,6 +74,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
             e = RS_CORRUPT;
             break;
         }
+        scanned += frame.span;
         record r = frame.rec;
         uint32_t n = frame.span;
         if (r.type == PUT) {
@@ -82,6 +88,27 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                 *live += n;
 
                 if (copy) {
+                    if (pending && s->options.gc_batch_bytes &&
+                        batch_bytes + n > s->options.gc_batch_bytes) {
+                        e = finish_moves(&pending, RS_OK);
+                        if (e)
+                            break;
+                    }
+                    if (!pending)
+                        batch_bytes = 0;
+                    if (background && s->options.gc_bytes_per_second && m->credit < n) {
+                        paused = true;
+                        break;
+                    }
+                    if (background && !pending) {
+                        pthread_mutex_lock(&s->control);
+                        bool busy = s->writer.queued > s->options.queue_depth / 2;
+                        pthread_mutex_unlock(&s->control);
+                        if (busy) {
+                            paused = true;
+                            break;
+                        }
+                    }
                     /* Empty values still need checksum verification and relocation. */
                     void *data = r.len ? rsi_alloc(s, 1, r.len) : NULL;
                     if (r.len && !data) {
@@ -92,6 +119,10 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                     if (!e) {
                         rs_test_point("before-relocate");
                         e = relocate(s, &pending, limit, r.arg, addr, data, r.len);
+                        batch_bytes += n;
+                        copied += n;
+                        if (background && s->options.gc_bytes_per_second)
+                            m->credit -= n;
                     }
                     rsi_free(data);
                     if (e)
@@ -102,8 +133,14 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
         off += (uint32_t)n;
     }
     close(fd);
+    atomic_fetch_add(&m->scan_bytes, scanned);
+    atomic_fetch_add(&m->copy_bytes, copied);
     if (copy)
-        return finish_moves(&pending, e);
+        e = finish_moves(&pending, e);
+    if (!e && paused) {
+        atomic_fetch_add(&m->yields, 1);
+        return RS_BUSY;
+    }
     return e;
 }
 
@@ -113,7 +150,7 @@ static rs_result measure(rs_store *s, uint32_t pos, uint32_t id, uint32_t end, u
                          uint64_t *live) {
     if (*live)
         return RS_OK;
-    rs_result e = walk_source(s, id, end, false, live);
+    rs_result e = walk_source(s, id, end, false, false, live);
     if (e)
         return e;
     pthread_rwlock_wrlock(&s->lock);
@@ -129,20 +166,33 @@ static bool worthwhile(rs_store *s, uint32_t end, uint64_t live, uint32_t count)
     uint64_t cost = live + (count / limit) * rsi_span(COMMIT, 16 * limit);
     if (count % limit)
         cost += rsi_span(COMMIT, 16 * (count % limit));
+    /* The byte cap may force extra partial batches. Bound their headers. */
+    if (s->options.gc_batch_bytes && s->options.gc_batch_bytes < live)
+        cost += (uint64_t)(count - (count + limit - 1) / limit) * HEADER;
     return live * 2 <= end - SEG_HEADER && cost < end - SEG_HEADER;
 }
 
-static rs_result compact(rs_store *s, uint32_t *retired) {
+static rs_result compact(rs_store *s, uint32_t *retired, bool background) {
     if (retired)
         *retired = 0;
     pthread_rwlock_rdlock(&s->lock);
     uint32_t limit = s->segments.count - 1;
     bool failed = s->failed;
+    /* Empty segments need no copy budget. Always select one first in the worker. */
+    uint32_t first = 0;
+    if (background)
+        for (uint32_t j = 0; j < limit; j++) {
+            segment_entry *seg = &s->segments.entries[j];
+            if (!seg->live && !seg->pending) {
+                first = j;
+                break;
+            }
+        }
     pthread_rwlock_unlock(&s->lock);
     if (failed)
         return RS_IO;
     /* Maintenance is serialized. The writer can only append entries. */
-    for (uint32_t pos = 0; pos < limit; pos++) {
+    for (uint32_t pos = first; pos < limit; pos++) {
         pthread_rwlock_rdlock(&s->lock);
         uint32_t i = s->segments.entries[pos].id;
         uint32_t end = s->segments.entries[pos].end;
@@ -157,9 +207,13 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
             continue;
         rs_result e = RS_OK;
         if (refs) {
+            bool stable = live != 0;
             e = measure(s, pos, i, end, refs, &live);
             if (e)
                 return e;
+            /* Defer the first measurement to a later tick and bound scan work. */
+            if (background && !stable)
+                return RS_NOT_FOUND;
             if (!worthwhile(s, end, live, refs))
                 continue;
             pthread_rwlock_wrlock(&s->lock);
@@ -168,7 +222,7 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
             pthread_rwlock_unlock(&s->lock);
             if (e)
                 return e;
-            e = walk_source(s, i, end, true, &live);
+            e = walk_source(s, i, end, true, background, &live);
             if (e)
                 return e;
         }
@@ -185,7 +239,7 @@ rs_result rs_compact(rs_store *s, uint32_t *retired) {
     if (!s)
         return RS_INVALID;
     pthread_mutex_lock(&s->maintenance.serial);
-    rs_result e = compact(s, retired);
+    rs_result e = compact(s, retired, false);
     pthread_mutex_unlock(&s->maintenance.serial);
     return e;
 }
@@ -197,6 +251,29 @@ static rs_result reclaim_tick(rs_store *s, uint32_t sealed) {
     struct timespec start;
     if (clock_gettime(CLOCK_MONOTONIC, &start))
         return RS_IO;
+    uint64_t rate = s->options.gc_bytes_per_second;
+    if (rate) {
+        maintenance_state *m = &s->maintenance;
+        uint64_t ns = (uint64_t)start.tv_sec * 1000000000 + start.tv_nsec;
+        uint64_t cap = rsi_span(PUT, s->format.max_value);
+        if (cap < rate)
+            cap = rate;
+        if (!m->last_ns)
+            m->credit = rate;
+        else {
+            uint64_t elapsed = ns - m->last_ns;
+            uint64_t secs = elapsed / 1000000000;
+            uint64_t earned =
+                secs > cap / rate ? cap : secs * rate + (elapsed % 1000000000) * rate / 1000000000;
+            if (earned) {
+                m->credit += earned;
+                if (m->credit > cap)
+                    m->credit = cap;
+            } else
+                ns = m->last_ns;
+        }
+        m->last_ns = ns;
+    }
     for (uint32_t i = 0; i < sealed && i < MAX_RETIRE; i++) {
         if (i) {
             struct timespec now;
@@ -206,7 +283,9 @@ static rs_result reclaim_tick(rs_store *s, uint32_t sealed) {
                 BUDGET_NS)
                 break;
         }
-        rs_result e = compact(s, NULL);
+        rs_result e = compact(s, NULL, true);
+        if (e == RS_BUSY)
+            return RS_OK;
         if (e)
             return e;
     }
