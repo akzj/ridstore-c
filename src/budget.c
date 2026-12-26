@@ -1,6 +1,6 @@
 #include "internal.h"
 #include "budget.h"
-#include "snapshot.h"
+#include "backend.h"
 #include "codec.h"
 #include "manifest.h"
 
@@ -77,10 +77,8 @@ rs_result rsi_space(rs_store *s, bool maintenance, uint64_t bytes) {
 }
 
 rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint32_t len) {
-    uint64_t pages =
-        s->base.pages +
-        (s->index.active.used + s->index.frozen.used + s->format.max_changes + ITEMS - 1) / ITEMS;
-    uint64_t need = rsi_span(PUT, len) + s->log.buffered + PAGE * pages +
+    uint64_t changes = s->index.active.used + s->index.frozen.used + s->format.max_changes;
+    uint64_t need = rsi_span(PUT, len) + s->log.buffered + rsi_backend_bytes(&s->base, changes) +
                     rsi_manifest_payload(s->log.seg, s->segments.count) + 8192 +
                     16ull * s->format.max_changes;
     if (relocation) {

@@ -52,7 +52,7 @@ void rs_test_point(const char *point) {
         cloned = true;
     if (corrupt_clone && !strcmp(point, "snapshot-cloned")) {
         char name[32];
-        rsi_snapshot_name(name, s->base.generation + 1);
+        rsi_backend_name(name, s->base.generation + 1);
         int fd = openat(s->dir, name, O_RDWR);
         uint8_t page[PAGE];
         off_t offset = PREFIX + (off_t)corrupt_page * PAGE;
@@ -126,17 +126,17 @@ static void seed(void) {
  * must reject the reference even if the entire snapshot would be reused. */
 static void refuse_live(void) {
     delta_table empty = {0};
-    snapshot_input in = {
+    backend_input in = {
         .dir = s->dir, .uuid = s->format.uuid, .base = &s->base, .frozen = &empty, .retire = 1};
-    snapshot_state out = {.fd = -1, .generation = s->base.generation + 1};
+    backend_state out = {.fd = -1, .generation = s->base.generation + 1};
     OK(rsi_snapshot_directory(s, &out, s->base.pages));
     entry scratch;
     cloned = false;
-    assert(rsi_snapshot_build(&in, &scratch, &out) == RS_BUSY);
+    assert(rsi_backend_build(&in, &scratch, &out) == RS_BUSY);
     assert(!close(out.fd));
     if (cloned) {
         corrupt_clone = true;
-        assert(rsi_snapshot_build(&in, &scratch, &out) == RS_CORRUPT);
+        assert(rsi_backend_build(&in, &scratch, &out) == RS_CORRUPT);
         corrupt_clone = false;
         assert(!close(out.fd));
     }
@@ -144,7 +144,7 @@ static void refuse_live(void) {
         /* Only segment 2 is dead. Force the scan through the short final group. */
         in.retire = 2;
         profile.reads = 0;
-        OK(rsi_snapshot_build(&in, &scratch, &out));
+        OK(rsi_backend_build(&in, &scratch, &out));
         assert(profile.reads == 33 && !close(out.fd));
         in.output = rsi_alloc(s, SNAPSHOT_BATCH_PAGES, PAGE);
         assert(in.output);
@@ -153,28 +153,28 @@ static void refuse_live(void) {
         for (unsigned i = 0; i < 3; i++) {
             corrupt_page = bad[i];
             profile.reads = 0;
-            assert(rsi_snapshot_build(&in, &scratch, &out) == RS_CORRUPT);
+            assert(rsi_backend_build(&in, &scratch, &out) == RS_CORRUPT);
             assert(profile.reads == i + 1 && !close(out.fd));
         }
         corrupt_clone = false;
         corrupt_page = 0;
         fail_read = 2;
         profile.reads = 0;
-        assert(rsi_snapshot_build(&in, &scratch, &out) == RS_IO);
+        assert(rsi_backend_build(&in, &scratch, &out) == RS_IO);
         assert(profile.reads == fail_read && !close(out.fd));
         fail_read = 0;
         /* Read 16 pages, emit one identical page, then read another 16.
          * Reusing the output buffer must not overwrite a pending write. */
         entry middle = {.id = s->base.first[16]};
-        OK(rsi_snapshot_lookup(&s->base, middle.id, &middle.addr));
+        OK(rsi_backend_lookup(&s->base, middle.id, &middle.addr));
         delta_table delta = {.items = &middle, .slots = 1, .used = 1};
         in.frozen = &delta;
         profile.reads = pages = 0;
-        OK(rsi_snapshot_build(&in, &scratch, &out));
+        OK(rsi_backend_build(&in, &scratch, &out));
         assert(profile.reads == 2 && pages == 1 && out.pages == 33);
         assert(!memcmp(out.checksums, s->base.checksums, out.pages * 4));
         uint64_t addr;
-        OK(rsi_snapshot_lookup(&out, middle.id, &addr));
+        OK(rsi_backend_lookup(&out, middle.id, &addr));
         assert(addr == middle.addr && !close(out.fd));
         rsi_free(in.output);
     }
@@ -190,7 +190,7 @@ static void refuse_live(void) {
                 in.output = ((pair + j) % 2) ? buffer : NULL;
                 unsigned width = in.output ? SNAPSHOT_BATCH_PAGES : 1;
                 memset(&profile, 0, sizeof profile);
-                OK(rsi_snapshot_build(&in, &scratch, &out));
+                OK(rsi_backend_build(&in, &scratch, &out));
                 assert(out.pages == s->base.pages && out.live == s->base.live);
                 assert(profile.reads == (out.pages + width - 1) / width);
                 assert(!memcmp(out.checksums, s->base.checksums, out.pages * 4ull));

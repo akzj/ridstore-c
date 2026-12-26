@@ -1,207 +1,213 @@
+MAPPING ?= snapshot
+ifeq ($(MAPPING),snapshot)
+OUT = build
+else
+$(error Unknown MAPPING=$(MAPPING))
+endif
 CC ?= cc
 CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 SRC = src/codec.c src/segment.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
-      src/snapshot.c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
+      src/$(MAPPING).c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
       src/maintenance.c src/read.c src/store.c
-OBJ = $(SRC:src/%.c=build/%.o)
+OBJ = $(SRC:src/%.c=$(OUT)/%.o)
 HEADERS = include/ridstore.h $(wildcard src/*.h)
 SMALL = -DRS_TESTING -DRIDSTORE_MAX_RECORD_SIZE=256 -DRIDSTORE_SEGMENT_SIZE=352 -DRIDSTORE_MAX_BATCH_MUTATIONS=8 -DRIDSTORE_DELTA_LIMIT=16
 .PHONY: all test sanitize tsan
-all: build/libridstore.a build/basic
-build:
-	mkdir -p build
-build/%.o: src/%.c $(HEADERS) | build
+all: $(OUT)/libridstore.a $(OUT)/basic
+$(OUT):
+	mkdir -p $(OUT)
+$(OUT)/%.o: src/%.c $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
-build/libridstore.a: $(OBJ)
+$(OUT)/libridstore.a: $(OBJ)
 	$(AR) rcs $@ $^
-build/test: tests/test.c build/libridstore.a
+$(OUT)/test: tests/test.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
-build/small: tests/test.c $(SRC) $(HEADERS) | build
+$(OUT)/small: tests/test.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) tests/test.c -o $@
-test: build/test build/small
-	./build/test
-	./build/small
-sanitize: | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer $(SRC) tests/test.c -o build/sanitize
-	./build/sanitize
+test: $(OUT)/test $(OUT)/small
+	./$(OUT)/test
+	./$(OUT)/small
+sanitize: | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer $(SRC) tests/test.c -o $(OUT)/sanitize
+	./$(OUT)/sanitize
 
-tsan: | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=thread $(SRC) tests/test.c -o build/tsan
-	./build/tsan
+tsan: | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=thread $(SRC) tests/test.c -o $(OUT)/tsan
+	./$(OUT)/tsan
 
-build/basic: examples/basic.c build/libridstore.a
+$(OUT)/basic: examples/basic.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
 
 SOAK_SECONDS ?= 60
 SOAK_FLAGS = -DRIDSTORE_SEGMENT_SIZE=131072 -DRIDSTORE_MAX_RECORD_SIZE=4096 -DRIDSTORE_MAX_BATCH_MUTATIONS=64 -DRIDSTORE_DELTA_LIMIT=128
 .PHONY: soak
-build/soak: tests/soak.c $(SRC) $(HEADERS) | build
+$(OUT)/soak: tests/soak.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) $(SRC) tests/soak.c -o $@
-soak: build/soak
-	./build/soak $(SOAK_SECONDS)
+soak: $(OUT)/soak
+	./$(OUT)/soak $(SOAK_SECONDS)
 
 .PHONY: soak-tsan
-soak-tsan: | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -O1 -fsanitize=thread $(SRC) tests/soak.c -o build/soak-tsan
-	./build/soak-tsan $(SOAK_SECONDS)
+soak-tsan: | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -O1 -fsanitize=thread $(SRC) tests/soak.c -o $(OUT)/soak-tsan
+	./$(OUT)/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
 check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults steady-test sparse reuse
-build/portable: tests/test.c $(SRC) $(HEADERS) | build
+$(OUT)/portable: tests/test.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
-portable: build/portable
-	./build/portable
+portable: $(OUT)/portable
+	./$(OUT)/portable
 check-modules: $(OBJ)
 	python3 tools/check_modules.py $(OBJ)
 
 .PHONY: relocation
-build/relocation: tests/relocation.c $(SRC) $(HEADERS) | build
+$(OUT)/relocation: tests/relocation.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -DRS_TESTING $(SRC) $< -o $@
-relocation: build/relocation
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/relocation",d.name],check=True)'
+relocation: $(OUT)/relocation
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/relocation",d.name],check=True)'
 
 .PHONY: readbench
-build/readbench: tests/readbench.c build/libridstore.a
+$(OUT)/readbench: tests/readbench.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
-readbench: build/readbench
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/readbench",d.name+"/db"],check=True)'
+readbench: $(OUT)/readbench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/readbench",d.name+"/db"],check=True)'
 
-build/scale: tests/scale.c $(SRC) $(HEADERS) | build
+$(OUT)/scale: tests/scale.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
 
 SCALE_RECORDS ?= 1000000
 SCALE_LOAD ?= load
 .PHONY: scale
-scale: build/scale
-	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./build/scale",d.name,sys.argv[1],mode],check=True) for mode in (sys.argv[2],"measure")]' "$(SCALE_RECORDS)" "$(SCALE_LOAD)"
+scale: $(OUT)/scale
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./$(OUT)/scale",d.name,sys.argv[1],mode],check=True) for mode in (sys.argv[2],"measure")]' "$(SCALE_RECORDS)" "$(SCALE_LOAD)"
 
 .PHONY: incremental
-build/incremental: tests/incremental.c $(SRC) $(HEADERS) | build
+$(OUT)/incremental: tests/incremental.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRIDSTORE_SEGMENT_SIZE=2097152 $(SRC) $< -o $@
-incremental: build/incremental
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/incremental",d.name],check=True)'
+incremental: $(OUT)/incremental
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/incremental",d.name],check=True)'
 
 .PHONY: segmentbench
-build/segmentbench: tests/readbench.c $(SRC) $(HEADERS) | build
+$(OUT)/segmentbench: tests/readbench.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRIDSTORE_SEGMENT_SIZE=65536 -DRIDSTORE_MAX_RECORD_SIZE=4096 -DRIDSTORE_MAX_BATCH_MUTATIONS=128 $(SRC) $< -o $@
-segmentbench: build/segmentbench
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/segmentbench",d.name+"/db"],check=True)'
+segmentbench: $(OUT)/segmentbench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/segmentbench",d.name+"/db"],check=True)'
 
 .PHONY: readprofile
-build/readprofile: tests/readbench.c $(SRC) $(HEADERS) | build
+$(OUT)/readprofile: tests/readbench.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_PROFILE $(SRC) $< -o $@
-readprofile: build/readprofile
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/readprofile",d.name+"/db"],check=True)'
+readprofile: $(OUT)/readprofile
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/readprofile",d.name+"/db"],check=True)'
 
 .PHONY: channel-test
-build/channel-test: tests/channel.c $(SRC) $(HEADERS) | build
+$(OUT)/channel-test: tests/channel.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRIDSTORE_MAX_RECORD_SIZE=65536 $(SRC) $< -o $@
-channel-test: build/channel-test
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/channel-test",d.name+"/db"],check=True)'
+channel-test: $(OUT)/channel-test
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/channel-test",d.name+"/db"],check=True)'
 
 .PHONY: writebench
-build/writebench: tests/writebench.c build/libridstore.a
+$(OUT)/writebench: tests/writebench.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
-writebench: build/writebench
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/writebench",d.name+"/db"],check=True)'
+writebench: $(OUT)/writebench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/writebench",d.name+"/db"],check=True)'
 
 .PHONY: writeprofile
-build/writeprofile: tests/writebench.c $(SRC) $(HEADERS) | build
+$(OUT)/writeprofile: tests/writebench.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
-writeprofile: build/writeprofile
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/writeprofile",d.name+"/db"],check=True)'
+writeprofile: $(OUT)/writeprofile
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/writeprofile",d.name+"/db"],check=True)'
 
 .PHONY: space-test
-build/space-test: tests/space.c src/budget.c $(HEADERS) | build
+$(OUT)/space-test: tests/space.c src/budget.c $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Dfstatvfs=test_statvfs src/budget.c $< -o $@
-space-test: build/space-test
-	./build/space-test
+space-test: $(OUT)/space-test
+	./$(OUT)/space-test
 
 .PHONY: mixedbench
-build/mixedbench: tests/mixedbench.c build/libridstore.a
+$(OUT)/mixedbench: tests/mixedbench.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
-mixedbench: build/mixedbench
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench",d.name+"/db"],check=True)'
+mixedbench: $(OUT)/mixedbench
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/mixedbench",d.name+"/db"],check=True)'
 
 .PHONY: mixedbench-slow
-build/mixedbench-slow: tests/mixedbench.c $(SRC) $(HEADERS) | build
+$(OUT)/mixedbench-slow: tests/mixedbench.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(SRC) $< -o $@
-mixedbench-slow: build/mixedbench-slow
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench-slow",d.name+"/db"],check=True)'
+mixedbench-slow: $(OUT)/mixedbench-slow
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/mixedbench-slow",d.name+"/db"],check=True)'
 
 .PHONY: mixedprofile
-build/mixedprofile: tests/mixedbench.c $(SRC) $(HEADERS) | build
+$(OUT)/mixedprofile: tests/mixedbench.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRS_MIXED_PROFILE $(SRC) $< -o $@
-mixedprofile: build/mixedprofile
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedprofile",d.name+"/db"],check=True)'
+mixedprofile: $(OUT)/mixedprofile
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/mixedprofile",d.name+"/db"],check=True)'
 
 .PHONY: mixedbench-paced
-build/mixedbench-paced: tests/mixedbench.c build/libridstore.a
+$(OUT)/mixedbench-paced: tests/mixedbench.c $(OUT)/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_MIXED_PACED $^ -o $@
-mixedbench-paced: build/mixedbench-paced
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/mixedbench-paced",d.name+"/db"],check=True)'
+mixedbench-paced: $(OUT)/mixedbench-paced
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/mixedbench-paced",d.name+"/db"],check=True)'
 
 .PHONY: consistency
-build/consistency: tests/consistency.c $(SRC) $(HEADERS) | build
+$(OUT)/consistency: tests/consistency.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
-consistency: build/consistency
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/consistency",d.name],check=True)'
+consistency: $(OUT)/consistency
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/consistency",d.name],check=True)'
 
 CRASH_SRC = tests/crash/driver.c tests/crash/trace.c
-build/crash: $(CRASH_SRC) tests/crash/hooks.h $(SRC) $(HEADERS) | build
+$(OUT)/crash: $(CRASH_SRC) tests/crash/hooks.h $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -include tests/crash/hooks.h $(SRC) $(CRASH_SRC) -o $@
 
 .PHONY: crash
-crash: build/crash
-	python3 tests/crash/model.py ./build/crash
+crash: $(OUT)/crash
+	python3 tests/crash/model.py ./$(OUT)/crash
 
 STATE_SEEDS ?= 1 16 42 20261225
 STATE_ROUNDS ?= 6
 .PHONY: state
-build/state: tests/state.c $(SRC) $(HEADERS) | build
+$(OUT)/state: tests/state.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
-state: build/state
-	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./build/state",d.name+"/"+str(i),s,sys.argv[1]],check=True) for i,s in enumerate(sys.argv[2:])]' "$(STATE_ROUNDS)" $(STATE_SEEDS)
+state: $(OUT)/state
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./$(OUT)/state",d.name+"/"+str(i),s,sys.argv[1]],check=True) for i,s in enumerate(sys.argv[2:])]' "$(STATE_ROUNDS)" $(STATE_SEEDS)
 
 CONCURRENT_ROUNDS ?= 32
 .PHONY: concurrent concurrent-tsan
-build/concurrent: tests/concurrent.c $(SRC) $(HEADERS) | build
+$(OUT)/concurrent: tests/concurrent.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
-concurrent: build/concurrent
-	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/concurrent",d.name,sys.argv[1]],check=True)' "$(CONCURRENT_ROUNDS)"
-concurrent-tsan: | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=thread $(SRC) tests/concurrent.c -o build/concurrent-tsan
-	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/concurrent-tsan",d.name,sys.argv[1]],check=True)' "$(CONCURRENT_ROUNDS)"
+concurrent: $(OUT)/concurrent
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/concurrent",d.name,sys.argv[1]],check=True)' "$(CONCURRENT_ROUNDS)"
+concurrent-tsan: | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=thread $(SRC) tests/concurrent.c -o $(OUT)/concurrent-tsan
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/concurrent-tsan",d.name,sys.argv[1]],check=True)' "$(CONCURRENT_ROUNDS)"
 
 FAULT_SRC = tests/faults/inject.c tests/faults/driver.c
 .PHONY: faults
-build/faults: $(FAULT_SRC) tests/faults/hooks.h tests/faults/inject.h $(SRC) $(HEADERS) | build
+$(OUT)/faults: $(FAULT_SRC) tests/faults/hooks.h tests/faults/inject.h $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -include tests/faults/hooks.h $(SRC) $(FAULT_SRC) -o $@
-faults: build/faults
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/faults",d.name],check=True)'
+faults: $(OUT)/faults
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/faults",d.name],check=True)'
 
 STEADY_WINDOWS ?= 32
 STEADY_MS ?= 0
 .PHONY: steady steady-test
-build/steady: tests/steady.c tests/steady.h $(SRC) $(HEADERS) | build
+$(OUT)/steady: tests/steady.c tests/steady.h $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -include tests/steady.h $(SRC) $< -o $@
 steady-test: override STEADY_WINDOWS = 4
 steady-test: override STEADY_MS = 0
-steady steady-test: build/steady
-	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/steady",d.name,*sys.argv[1:]],check=True)' "$(STEADY_WINDOWS)" "$(STEADY_MS)"
+steady steady-test: $(OUT)/steady
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/steady",d.name,*sys.argv[1:]],check=True)' "$(STEADY_WINDOWS)" "$(STEADY_MS)"
 
 .PHONY: sparse
-build/sparse: tests/sparse.c $(SRC) $(HEADERS) | build
+$(OUT)/sparse: tests/sparse.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter-out -DRS_TESTING,$(SMALL)) $(SRC) $< -o $@
-sparse: build/sparse
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/sparse",d.name],check=True)'
+sparse: $(OUT)/sparse
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/sparse",d.name],check=True)'
 
 REUSE_PAGES ?= 4096
 .PHONY: reuse reusebench
-build/reuse: tests/reuse.c $(SRC) $(HEADERS) | build
+$(OUT)/reuse: tests/reuse.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRIDSTORE_SEGMENT_SIZE=2097152 $(SRC) $< -o $@
 reuse: override REUSE_PAGES = 32
-reuse reusebench: build/reuse
-	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/reuse",d.name,sys.argv[1]],check=True)' "$(REUSE_PAGES)"
+reuse reusebench: $(OUT)/reuse
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/reuse",d.name,sys.argv[1]],check=True)' "$(REUSE_PAGES)"

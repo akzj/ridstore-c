@@ -2,7 +2,7 @@
 #include "mapping.h"
 #include "budget.h"
 #include "codec.h"
-#include "snapshot.h"
+#include "backend.h"
 #include "segment.h"
 
 /* Linear probing, zero key denotes an unused slot. Deleted keys keep their slot. */
@@ -23,7 +23,7 @@ rs_result rsi_mapping_get(rs_store *s, uint64_t id, uint64_t *out) {
         *out = v->addr;
         return RS_OK;
     }
-    return rsi_snapshot_lookup(&s->base, id, out);
+    return rsi_backend_lookup(&s->base, id, out);
 }
 rs_result rsi_mapping_reserve(rs_store *s, size_t extra) {
     if (extra > s->format.delta_limit)
@@ -81,7 +81,7 @@ rs_result rsi_mapping_recount_delta(rs_store *s) {
         if (!v.id)
             continue;
         uint64_t old;
-        rs_result e = rsi_snapshot_lookup(&s->base, v.id, &old);
+        rs_result e = rsi_backend_lookup(&s->base, v.id, &old);
         if (e)
             return e;
         replace_reference(s, old >> 32, v.addr >> 32);

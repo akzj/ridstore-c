@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "runtime.h"
+#include "backend.h"
 #include "batch.h"
 #include "channel.h"
 #include "budget.h"
@@ -32,8 +33,7 @@ static void release(rs_store *s) {
         close(s->log.fd);
     if (s->dir >= 0)
         close(s->dir);
-    if (s->base.fd >= 0)
-        close(s->base.fd);
+    rsi_backend_close(&s->base);
     pthread_mutex_destroy(&s->maintenance.serial);
     pthread_cond_destroy(&s->writer.ready);
     pthread_cond_destroy(&s->writer.space);
@@ -46,7 +46,6 @@ static void release(rs_store *s) {
     rsi_free(s->txn.prior_segments);
     rsi_free(s->log.buffer);
     rsi_free(s->index.frozen.items);
-    rsi_free(s->base.first);
     rsi_free(s->index.active.items);
     free(s);
 }

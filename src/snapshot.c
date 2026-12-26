@@ -9,12 +9,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-void rsi_snapshot_name(char p[32], uint64_t gen) {
+void rsi_backend_name(char p[32], uint64_t gen) {
     snprintf(p, 32, "map-%016llx", (unsigned long long)gen);
 }
 /* Keep the expected page checksums beside the sparse RID directory. This
  * lets a clone inherit the checksums of untouched pages without rereading them. */
-rs_result rsi_snapshot_directory(rs_store *s, snapshot_state *base, size_t pages) {
+rs_result rsi_snapshot_directory(rs_store *s, backend_state *base, size_t pages) {
     if (!pages)
         return RS_OK;
     base->first = rsi_alloc(s, pages, sizeof(uint64_t) + 4);
@@ -24,7 +24,7 @@ rs_result rsi_snapshot_directory(rs_store *s, snapshot_state *base, size_t pages
     return RS_OK;
 }
 
-static rs_result validate_page(const snapshot_state *base, uint32_t i, uint8_t *p, bool known) {
+static rs_result validate_page(const backend_state *base, uint32_t i, uint8_t *p, bool known) {
     uint32_t sum = rsi_u32(p + 12), count = rsi_u32(p + 8);
     rsi_set32(p + 12, 0);
     if (!count || count > ITEMS || (i + 1 < base->pages && count != ITEMS) || rsi_u64(p) != i ||
@@ -33,7 +33,7 @@ static rs_result validate_page(const snapshot_state *base, uint32_t i, uint8_t *
     rsi_set32(p + 12, sum);
     return RS_OK;
 }
-static rs_result read_page(const snapshot_state *base, uint32_t i, uint8_t *p) {
+static rs_result read_page(const backend_state *base, uint32_t i, uint8_t *p) {
     rs_result e = rsi_transfer(base->fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
     return e ? e : validate_page(base, i, p, true);
 }
@@ -42,11 +42,11 @@ static entry at(uint8_t *page, uint32_t i) {
     return (entry){rsi_u64(p), rsi_u64(p + 8)};
 }
 
-rs_result rsi_snapshot_open(rs_store *s) {
+rs_result rsi_backend_open(rs_store *s) {
     if (!s->base.generation)
         return RS_OK;
     char path[32];
-    rsi_snapshot_name(path, s->base.generation);
+    rsi_backend_name(path, s->base.generation);
     s->base.fd = openat(s->dir, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (s->base.fd < 0)
         return errno == ENOENT ? RS_CORRUPT : RS_IO;
@@ -99,7 +99,7 @@ rs_result rsi_snapshot_open(rs_store *s) {
     return s->base.live == rsi_u64(h + 40) ? RS_OK : RS_CORRUPT;
 }
 
-rs_result rsi_snapshot_lookup(const snapshot_state *base, uint64_t id, uint64_t *addr) {
+rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *addr) {
     *addr = 0;
     if (!base->pages || id > base->last_id || id < base->first[0])
         return RS_OK;
@@ -190,7 +190,7 @@ static rs_result emit_page(builder *b) {
 
 /* Retirement must prove that even the inherited output has no reference
  * to the source. Read the clone itself and check against the old directory. */
-static rs_result check_retirement(const snapshot_state *base, builder *b, uint32_t end,
+static rs_result check_retirement(const backend_state *base, builder *b, uint32_t end,
                                   uint32_t retire) {
     /* The preceding flush releases the whole output buffer. Its capacity
      * falls back to one page when the optional scratch allocation failed. */
@@ -221,8 +221,8 @@ static rs_result check_retirement(const snapshot_state *base, builder *b, uint32
 
 /* Called only at a common page boundary, before consuming any source entry.
  * The next first key also bounds holes where a late RID might be inserted. */
-static rs_result reuse_pages(const snapshot_input *in, builder *b, const entry *next) {
-    const snapshot_state *base = in->base;
+static rs_result reuse_pages(const backend_input *in, builder *b, const entry *next) {
+    const backend_state *base = in->base;
     uint32_t end = b->pages;
     while (end < base->pages &&
            (!next || (end + 1 < base->pages && next->id >= base->first[end + 1])))
@@ -249,7 +249,7 @@ static rs_result reuse_pages(const snapshot_input *in, builder *b, const entry *
     return RS_OK;
 }
 
-static rs_result merge(const snapshot_input *in, builder *b, entry *delta) {
+static rs_result merge(const backend_input *in, builder *b, entry *delta) {
     uint8_t p[PAGE];
     uint32_t page = 0, i = 0, n = 0;
     size_t k = 0;
@@ -303,8 +303,8 @@ static rs_result merge(const snapshot_input *in, builder *b, entry *delta) {
 
 /* Early deletions can shift most of the file. Prefer sequential output
  * for those and dense or scattered updates. */
-static int clone_source(const snapshot_input *in, const entry *delta, size_t count) {
-    const snapshot_state *base = in->base;
+static int clone_source(const backend_input *in, const entry *delta, size_t count) {
+    const backend_state *base = in->base;
     if (base->pages < SNAPSHOT_BATCH_PAGES)
         return -1;
     /* Sparse random writes can be much slower than sequential output.
@@ -326,7 +326,7 @@ static int clone_source(const snapshot_input *in, const entry *delta, size_t cou
     return base->fd;
 }
 
-rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_state *out) {
+rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state *out) {
     uint8_t single[PAGE];
     builder b = {.fd = -1,
                  .first = out->first,
@@ -342,7 +342,7 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
             delta[k++] = in->frozen->items[i];
     qsort(delta, k, sizeof *delta, order);
     char path[32];
-    rsi_snapshot_name(path, out->generation);
+    rsi_backend_name(path, out->generation);
     if (!e && unlinkat(in->dir, path, 0) && errno != ENOENT)
         e = RS_IO;
     if (in->retire)
@@ -398,7 +398,7 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
     out->last_id = b.last_id;
     return e;
 }
-rs_result rsi_snapshot_verify(rs_store *s) {
+rs_result rsi_backend_verify(rs_store *s) {
     for (uint32_t i = 0; i < s->base.pages; i++) {
         uint8_t page[PAGE];
         rs_result e = read_page(&s->base, i, page);
@@ -410,6 +410,39 @@ rs_result rsi_snapshot_verify(rs_store *s) {
             if (e)
                 return e;
         }
+    }
+    return RS_OK;
+}
+
+rs_result rsi_backend_prepare(rs_store *s, backend_state *next, uint64_t bytes) {
+    if (bytes / PAGE > UINT32_MAX)
+        return RS_LIMIT;
+    return rsi_snapshot_directory(s, next, bytes / PAGE);
+}
+void rsi_backend_close(backend_state *base) {
+    if (base->fd >= 0)
+        close(base->fd);
+    rsi_free(base->first);
+}
+void rsi_backend_retire(rs_store *s, backend_state *old) {
+    rsi_backend_close(old);
+    if (old->generation) {
+        char path[32];
+        rsi_backend_name(path, old->generation);
+        unlinkat(s->dir, path, 0);
+    }
+}
+rs_result rsi_backend_cleanup(rs_store *s) {
+    char path[32];
+    if (s->base.generation > 1) {
+        snprintf(path, sizeof path, "map-%016llx", (unsigned long long)(s->base.generation - 1));
+        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
+            return RS_IO;
+    }
+    if (s->base.generation < UINT64_MAX) {
+        snprintf(path, sizeof path, "map-%016llx", (unsigned long long)(s->base.generation + 1));
+        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
+            return RS_IO;
     }
     return RS_OK;
 }

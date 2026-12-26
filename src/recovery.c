@@ -1,7 +1,7 @@
 #include "internal.h"
 #include "runtime.h"
 #include "log.h"
-#include "snapshot.h"
+#include "backend.h"
 #include "manifest.h"
 #include "io.h"
 #include "mapping.h"
@@ -158,7 +158,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     rs_result e = rsi_manifest_load(s);
     if (e)
         return e;
-    e = rsi_snapshot_open(s);
+    e = rsi_backend_open(s);
     if (e)
         return e;
     char path[32];
@@ -193,7 +193,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         s->log.fd = -1;
     }
     if (s->verify)
-        return rsi_snapshot_verify(s);
+        return rsi_backend_verify(s);
     e = rsi_mapping_recount_delta(s);
     if (e)
         return e;
@@ -206,17 +206,9 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     e = cleanup_retired(s);
     if (e)
         return e;
-    /* A failed rotation can leave only the next, unpublished segment. */
-    if (s->base.generation > 1) {
-        snprintf(path, sizeof path, "map-%016llx", (unsigned long long)(s->base.generation - 1));
-        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
-            return RS_IO;
-    }
-    if (s->base.generation < UINT64_MAX) {
-        snprintf(path, sizeof path, "map-%016llx", (unsigned long long)(s->base.generation + 1));
-        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
-            return RS_IO;
-    }
+    e = rsi_backend_cleanup(s);
+    if (e)
+        return e;
     if (unlinkat(s->dir, "CURRENT.tmp", 0) && errno != ENOENT)
         return RS_IO;
     if (s->log.seg < UINT32_MAX) {

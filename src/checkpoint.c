@@ -1,5 +1,5 @@
 #include "internal.h"
-#include "snapshot.h"
+#include "backend.h"
 #include "runtime.h"
 #include "batch.h"
 #include "manifest.h"
@@ -63,30 +63,27 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     }
     if (s->base.generation == UINT64_MAX)
         return RS_LIMIT;
-    uint64_t max_pages = s->base.pages + (s->index.active.used + ITEMS - 1) / ITEMS;
-    if (max_pages > UINT32_MAX)
-        return RS_LIMIT;
-    rs_result e = rsi_space(s, true,
-                            PREFIX + max_pages * PAGE +
-                                rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
+    uint64_t bytes = rsi_backend_bytes(&s->base, s->index.active.used);
+    rs_result e = rsi_space(
+        s, true, PREFIX + bytes + rsi_manifest_payload(s->log.seg, s->segments.count) + 4096);
     if (e)
         return e;
-    snapshot_state next = {.fd = -1,
-                           .generation = s->base.generation + 1,
-                           .covered = s->index.seq,
-                           .cut = rsi_address(s->log.seg, s->log.end),
-                           .reserved_rid = s->ids.rid_high,
-                           .reserved_bid = s->ids.bid_high};
-    e = rsi_snapshot_directory(s, &next, max_pages);
+    backend_state next = {.fd = -1,
+                          .generation = s->base.generation + 1,
+                          .covered = s->index.seq,
+                          .cut = rsi_address(s->log.seg, s->log.end),
+                          .reserved_rid = s->ids.rid_high,
+                          .reserved_bid = s->ids.bid_high};
+    e = rsi_backend_prepare(s, &next, bytes);
     if (e)
         return e;
     entry *delta = rsi_alloc(s, s->index.active.used + 1, sizeof(entry));
     if (!delta) {
-        rsi_free(next.first);
+        rsi_backend_close(&next);
         return RS_NOMEM;
     }
     if (rsi_drain(s, true)) {
-        rsi_free(next.first);
+        rsi_backend_close(&next);
         rsi_free(delta);
         return RS_IO;
     }
@@ -96,17 +93,18 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     pthread_mutex_lock(&s->control);
     s->maintenance.building = true;
     pthread_mutex_unlock(&s->control);
-    snapshot_input input = {.dir = s->dir,
-                            .uuid = s->format.uuid,
-                            .base = &s->base,
-                            .frozen = &s->index.frozen,
-                            .retire = retire};
-    if (max_pages >= SNAPSHOT_BATCH_PAGES)
+    backend_input input = {.dir = s->dir,
+                           .uuid = s->format.uuid,
+                           .base = &s->base,
+                           .frozen = &s->index.frozen,
+                           .retire = retire,
+                           .owner = s};
+    if (bytes >= SNAPSHOT_BATCH_PAGES * PAGE)
         input.output = rsi_alloc(s, SNAPSHOT_BATCH_PAGES, PAGE);
     pthread_rwlock_unlock(&s->lock);
     rs_test_point("frozen");
 
-    e = rsi_snapshot_build(&input, delta, &next);
+    e = rsi_backend_build(&input, delta, &next);
     rsi_free(input.output);
     rsi_free(delta);
     pthread_rwlock_wrlock(&s->lock);
@@ -121,7 +119,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
      * while the builder ran. Keep the old fd and directory until install. */
     if (!e && retire && !can_retire(s, retire))
         e = RS_BUSY;
-    snapshot_state old = s->base;
+    backend_state old = s->base;
     if (!e) {
         s->base = next;
         e = rsi_install(s, retire);
@@ -130,22 +128,14 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
         }
     }
     if (e) {
-        if (next.fd >= 0)
-            close(next.fd);
-        rsi_free(next.first);
+        rsi_backend_close(&next);
         /* A frozen layer may still be needed for reads. Fail closed and
          * let replay reconstruct both layers from the last valid cut. */
         s->failed = true;
         return e;
     }
 
-    if (old.fd >= 0) {
-        char path[32];
-        rsi_snapshot_name(path, old.generation);
-        close(old.fd);
-        unlinkat(s->dir, path, 0);
-    }
-    rsi_free(old.first);
+    rsi_backend_retire(s, &old);
     rsi_free(s->index.frozen.items);
     s->index.frozen = (delta_table){0};
     s->maintenance.checkpoints++;

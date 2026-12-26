@@ -22,7 +22,7 @@ allowed = {
     "read": "segment io batch log mapping",
     "recovery": "segment budget codec io log manifest mapping snapshot",
     "maintenance": "segment batch budget checkpoint io log mapping writer",
-    "store": "channel segment batch budget checkpoint io log maintenance recovery writer",
+    "store": "channel segment batch budget checkpoint io log maintenance recovery writer snapshot",
 }
 
 sources = {path.stem for path in Path("src").glob("*.c")}
