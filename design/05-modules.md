@@ -28,7 +28,7 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 ## 提交、读取与重放
 
 1. Put 可以提前追加。即使字节已经落盘，没有 Commit 的 Put 也不会成为可见版本。BatchID 关联同一批的记录，CommitSeq 表示提交次序。
-2. Writer 按整组检查增量表和 Commit 编码缓冲余量。Commit 模块逐个验证条件、预留 Mapping 容量并追加 Commit。同组后续条件写能查到前面暂存的有序 Commit，外部读者只查询已发布的 Mapping。
+2. Writer 按整组检查增量表和 Commit 编码缓冲余量。Commit 模块逐个验证条件、预留 Mapping 容量并追加 Commit。Writer 可见序号未变化时，允许[复用首次 Put 查到的地址](../docs/transactions.md)，仍需验证条件。同组后续条件写能查到前面暂存的有序 Commit，外部读者只查询已发布的 Mapping。
 3. v0.4.3 起，正常组提交在[写出尾部和同步期间释放状态锁](../docs/publication.md)。重新持有写锁后按顺序调用 [rsi_index_publish](../src/storage/index.c)，先应用映射，再遍历同一份编码更新段计数，发布成功再应答。若同步失败，已暂存的提交返回 `RS_UNKNOWN`，实例停止正常读写。调用方需重开并核对业务结果，不能把未知当成回滚。
 4. Get 按活动表、冻结表、快照的次序查询。命中地址零表示删除，不能继续向旧层查找。查询错误原样返回。读者固定地址、段末及[共享读描述符](../docs/segments.md)后解锁，读取后归还引用。槽位不足时先释放状态锁，等待后重新解析 RID。即使这时旧段已被移除，先前固定的文件仍可读。
 5. 恢复从快照切点开始，验证序号、ID 顺序、地址范围及所引用 Put 的 ID 和 BatchID，再复用同一套预留和应用函数。Get、恢复和回收共用 `rsi_log_frame`。成功且 `span == 0` 表示物理短尾，只有正常打开时的活动段允许截短。封段和离线检查遇到短尾都报告损坏。

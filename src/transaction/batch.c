@@ -16,7 +16,7 @@ typedef struct {
 struct rs_batch {
     batch_index writes, guards;
     rs_store *s;
-    uint64_t id;
+    uint64_t id, observed_seq;
     size_t count, capacity, slot;
     mutation *items;
     entry *conditions;
@@ -51,6 +51,7 @@ void rsi_batch_dispose(rs_store *s) {
 static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
     b->s = s;
     b->id = id;
+    b->observed_seq = UINT64_MAX;
     b->count = 0;
     b->checks = 0;
     b->error = RS_OK;
@@ -210,14 +211,18 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
         return RS_LIMIT;
     size_t k = lookup(s, &b->writes, b->items, sizeof(mutation), b->count, id);
     mutation *m = k == b->count ? NULL : b->items + k;
+    uint64_t prior = 0;
     if (!m) {
         if (id > s->ids.rid_high)
             return RS_NOT_FOUND;
         if (!del) {
-            uint64_t addr;
-            rs_result status = rsi_commit_lookup(s, id, &addr);
-            if (status || !addr)
+            rs_result status = rsi_commit_lookup(s, id, &prior);
+            if (status || !prior)
                 return status ? status : RS_NOT_FOUND;
+            /* Never refresh this lower bound on a later Put. Earlier
+             * observations must also be valid when the batch commits. */
+            if (b->observed_seq == UINT64_MAX)
+                b->observed_seq = rsi_commit_visible_seq(s);
         }
         rs_result e = reserve_items(b, 1);
         if (e)
@@ -235,7 +240,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
     }
     if (!m) {
         m = b->items + b->count++;
-        *m = (mutation){.change.id = id};
+        *m = (mutation){.change.id = id, .prior = prior};
     }
     if (del && id > s->ids.rid)
         b->future_delete = true;
@@ -321,6 +326,7 @@ rs_result rsi_batch_abort(rs_batch *b) {
 rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
     rs_store *s = b->s;
     commit_input in = {.id = b->id,
+                       .observed_seq = b->observed_seq,
                        .items = b->items,
                        .count = b->count,
                        .conditions = b->conditions,

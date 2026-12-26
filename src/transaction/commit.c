@@ -60,6 +60,10 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
         return RS_IO;
     if (UINT64_MAX - s->index.seq <= s->commits.staged)
         return RS_LIMIT;
+    /* No intervening logical commit means every saved address is current.
+     * Checkpoints alone do not move records. GC moves commit normally. */
+    uint64_t visible = rsi_commit_visible_seq(s);
+    bool unchanged = b->observed_seq == visible;
     /* Allocation ranges arrive in RID order, even with interleaved batches. */
     for (size_t i = 1; i < b->count; i++) {
         if (b->items[i - 1].change.id > b->items[i].change.id) {
@@ -93,7 +97,9 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
         /* Only this batch can create its freshly issued IDs. Another batch
          * can stage a delete, but the prior address is still zero. */
         uint64_t old = 0;
-        if (!m || !m->allocated) {
+        if (unchanged && m && m->prior)
+            old = m->prior;
+        else if (!m || !m->allocated) {
             rs_result status = rsi_commit_lookup(s, m ? m->change.id : cond->id, &old);
             if (status)
                 return status;
@@ -121,7 +127,7 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
     rs_result e = rsi_index_reserve(s, (offset + n) / CHANGE_BYTES);
     if (e)
         return e;
-    uint64_t next = s->index.seq + s->commits.staged + 1;
+    uint64_t next = visible + 1;
     e = rsi_append(s, (record){COMMIT, n, b->id, next}, p, false, NULL);
     if (!e) {
         /* Transfer pins to the encoded group until publication or failed sync.

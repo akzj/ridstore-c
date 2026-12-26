@@ -13,7 +13,7 @@ static atomic_uint paused_pages;
 static atomic_bool release_pages, installing, pause_before_root, before_root;
 static atomic_bool pause_write, at_write, fail_write;
 static atomic_bool hold, paused, fail_sync;
-static atomic_uint lookups, sorts;
+static atomic_uint lookups, sorts, pages;
 static atomic_uint writes, syncs, checks, drains;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
@@ -25,6 +25,8 @@ void rs_test_point(const char *where) {
         while (pause_before_root)
             tick();
     }
+    if (!strcmp(where, "snapshot-lookup-page"))
+        pages++;
     if (cold_reader && !strcmp(where, "snapshot-lookup-page")) {
         cold_reader = false;
         paused_pages++;
@@ -283,6 +285,83 @@ static void byte_limit(rs_store *s, uint64_t id) {
     assert(!rs_batch_wait(j.b));
     assert(read_id(s, id, NULL) == id + 1);
     assert(!rs_abort(j.b));
+}
+static void prior_address(rs_store *s) {
+    rs_batch *b, *other;
+    uint64_t id, v = 1;
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate_range(b, 2, &id));
+    assert(!rs_put(b, id, &v, sizeof v));
+    assert(!rs_put(b, id + 1, &v, sizeof v));
+    assert(!rs_commit(b, NULL));
+    assert(!rs_checkpoint(s));
+    rs_token token;
+    assert(read_id(s, id, &token) == 1);
+
+    /* A repeated Put preserves the original observation, even across a
+     * checkpoint. The condition is allowed to arrive after both writes. */
+    lookups = pages = 0;
+    assert(!rs_begin(s, &b));
+    assert(!rs_put(b, id, &v, sizeof v));
+    v = 2;
+    assert(!rs_put(b, id, &v, sizeof v));
+    assert(!rs_batch_wait(b));
+    assert(lookups == 1 && pages > 0);
+    assert(!rs_checkpoint(s));
+    pages = 0;
+    assert(!rs_expect(b, id, &token));
+    assert(!rs_commit(b, NULL));
+    assert(lookups == 1 && !pages);
+    assert(read_id(s, id, &token) == 2);
+
+    /* A newer Put on another key cannot refresh an older observation. */
+    assert(!rs_begin(s, &b));
+    assert(!rs_put(b, id, &v, sizeof v));
+    assert(!rs_batch_wait(b));
+    assert(!rs_begin(s, &other));
+    v = 3;
+    assert(!rs_put(other, id, &v, sizeof v));
+    assert(!rs_commit(other, NULL));
+    assert(!rs_checkpoint(s));
+    assert(!rs_put(b, id + 1, &v, sizeof v));
+    assert(!rs_expect(b, id, &token));
+    assert(rs_commit(b, NULL) == RS_CONFLICT);
+    assert(read_id(s, id, NULL) == 3 && read_id(s, id + 1, NULL) == 1);
+
+    /* Unchanged sequence permits reuse, not bypassing the stale guard. */
+    lookups = 0;
+    assert(!rs_begin(s, &b));
+    assert(!rs_expect(b, id, &token));
+    assert(!rs_put(b, id, &v, sizeof v));
+    assert(rs_commit(b, NULL) == RS_CONFLICT && lookups == 1);
+
+    /* A delete-first mutation never looked up its prior address. */
+    lookups = 0;
+    assert(!rs_begin(s, &b));
+    assert(!rs_put(b, id, &v, sizeof v));
+    assert(!rs_delete(b, id + 1));
+    assert(!rs_put(b, id + 1, &v, sizeof v));
+    assert(!rs_commit(b, NULL) && lookups == 2);
+    assert(read_id(s, id + 1, NULL) == v);
+
+    /* Delete is staged after the observation but before this batch's
+     * Commit in the same group. Published CommitSeq alone would miss it. */
+    job jobs[2] = {0};
+    assert(!rs_begin(s, &jobs[0].b));
+    assert(!rs_begin(s, &jobs[1].b));
+    rs_batch *guard = freeze(s);
+    uint64_t groups = stats(s).sync_groups;
+    assert(!rs_put(jobs[1].b, id, &v, sizeof v));
+    assert(!rs_delete(jobs[0].b, id));
+    submit(s, jobs, 4);
+    submit(s, jobs + 1, 5);
+    hold = false;
+    done(jobs, RS_OK);
+    done(jobs + 1, RS_CONFLICT);
+    assert(stats(s).sync_groups == groups + 1);
+    size_t n = 0;
+    assert(rs_get(s, id, NULL, &n, NULL) == RS_NOT_FOUND);
+    assert(!rs_abort(guard));
 }
 static void staged_delete(rs_store *s, uint64_t id) {
     job jobs[3] = {0};
@@ -628,6 +707,7 @@ int main(int argc, char **argv) {
     parallel_begin(s);
     begin_order(s);
     cold_visibility(s);
+    prior_address(s);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
     o.queue_bytes = 31;
