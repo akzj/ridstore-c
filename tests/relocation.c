@@ -1,0 +1,151 @@
+#include "ridstore.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+#define OK(x) assert((x) == RS_OK)
+enum { LIVE = 129 };
+static rs_store *store;
+static uint64_t ids[LIVE];
+static unsigned groups;
+static enum { NORMAL, RACE, CRASH, FAIL } scenario;
+static bool fail_read;
+
+bool rs_test_fail(const char *where) {
+    if (fail_read && !strcmp(where, "read")) {
+        fail_read = false;
+        return true;
+    }
+    return false;
+}
+
+void rs_test_point(const char *where) {
+    if (!strcmp(where, "relocation-staged") && scenario == FAIL)
+        fail_read = true;
+    if (strcmp(where, "before-relocation-commit"))
+        return;
+    groups++;
+    if (scenario == CRASH && groups == 2)
+        _exit(42);
+    if (scenario != RACE || groups > 2)
+        return;
+    rs_batch *b;
+    OK(rs_begin(store, &b));
+    if (groups == 1) {
+        OK(rs_put(b, ids[0], "new", 3));
+        OK(rs_delete(b, ids[1]));
+    } else {
+        for (unsigned i = 64; i < 128; i++)
+            OK(rs_delete(b, ids[i]));
+    }
+    OK(rs_commit(b, NULL));
+}
+
+static rs_options options(void) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    return o;
+}
+
+static void prepare(void) {
+    rs_options o = options();
+    OK(rs_create_ex("db", &o, &store));
+    rs_batch *b;
+    for (unsigned i = 0; i < LIVE; i++) {
+        if (i % 64 == 0)
+            OK(rs_begin(store, &b));
+        OK(rs_allocate(b, &ids[i]));
+        OK(rs_put(b, ids[i], &i, sizeof i));
+        if (i % 64 == 63 || i + 1 == LIVE)
+            OK(rs_commit(b, NULL));
+    }
+    OK(rs_begin(store, &b));
+    char pad[4096] = {0};
+    for (unsigned i = 0; i < 32; i++)
+        OK(rs_put(b, ids[0], pad, sizeof pad));
+    OK(rs_abort(b));
+    OK(rs_checkpoint(store));
+    OK(rs_close(store));
+}
+
+static void verify(void) {
+    OK(rs_verify("db"));
+    rs_options o = options();
+    OK(rs_open_ex("db", &o, &store));
+    for (unsigned i = 0; i < LIVE; i++) {
+        unsigned v;
+        size_t n = sizeof v;
+        rs_result e = rs_get(store, ids[i], &v, &n, NULL);
+        if (scenario == RACE && (i == 1 || (i >= 64 && i < 128))) {
+            assert(e == RS_NOT_FOUND);
+            continue;
+        }
+        OK(e);
+        if (scenario == RACE && i == 0)
+            assert(n == 3 && !memcmp(&v, "new", 3));
+        else
+            assert(n == sizeof v && v == i);
+    }
+    OK(rs_close(store));
+}
+
+int main(int argc, char **argv) {
+    bool bench = argc == 3 && !strcmp(argv[2], "--bench");
+    assert((argc == 2 || bench) && !chdir(argv[1]));
+    for (scenario = NORMAL; scenario <= FAIL; scenario++) {
+        char dir[] = "case-XXXXXX";
+        assert(mkdtemp(dir) && !chdir(dir));
+        groups = 0;
+        prepare();
+        rs_options o = options();
+        if (scenario == CRASH) {
+            pid_t child = fork();
+            assert(child >= 0);
+            if (!child) {
+                OK(rs_open_ex("db", &o, &store));
+                rs_compact(store, NULL);
+                _exit(1);
+            }
+            int status;
+            assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                   WEXITSTATUS(status) == 42);
+            assert(!access("db/seg-00000001", F_OK));
+            verify();
+        } else {
+            OK(rs_open_ex("db", &o, &store));
+            rs_stats a, b;
+            OK(rs_status(store, &a));
+            assert(a.active_segment == 2);
+            struct timespec start, end;
+            clock_gettime(CLOCK_MONOTONIC, &start);
+            uint32_t retired = 0;
+            rs_result rc = rs_compact(store, &retired);
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            OK(rs_status(store, &b));
+            assert(!b.open_batches);
+            uint64_t syncs = b.sync_groups - a.sync_groups;
+            if (scenario == NORMAL) {
+                printf("GC: %d live, %llu sync groups, %.3f ms\n", LIVE, (unsigned long long)syncs,
+                       (end.tv_sec - start.tv_sec) * 1000.0 + (end.tv_nsec - start.tv_nsec) / 1e6);
+                if (!bench)
+                    assert(syncs == 3 && groups == 3);
+            } else if (scenario == RACE)
+                assert(syncs == 4 && groups == 3);
+            if (scenario == FAIL)
+                assert(rc == RS_IO && !retired && !access("db/seg-00000001", F_OK));
+            else
+                assert(rc == RS_OK && retired == 1);
+            OK(rs_close(store));
+            verify();
+        }
+        if (bench)
+            return 0;
+        assert(!chdir(".."));
+    }
+    puts("relocation PASS");
+}

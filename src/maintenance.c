@@ -9,25 +9,41 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static rs_result relocate(rs_store *s, uint64_t rid, uint64_t addr, void *data, size_t len) {
-    rs_batch *b;
-    rs_result e = rsi_relocation_begin(s, &b);
-    if (e)
-        return e;
+enum { RELOCATION_LIMIT = 64 };
 
+static rs_result finish_moves(rs_batch **pending, rs_result status) {
+    rs_batch *b = *pending;
+    *pending = NULL;
+    if (!b)
+        return status;
+    if (status || !rsi_batch_size(b)) {
+        rs_result e = rs_abort(b);
+        return e ? e : status;
+    }
+    rs_test_point("before-relocation-commit");
+    rs_result e = rs_commit(b, NULL);
+    return e == RS_CONFLICT ? RS_OK : e;
+}
+
+static rs_result relocate(rs_store *s, rs_batch **pending, uint32_t limit, uint64_t rid,
+                          uint64_t addr, const void *data, size_t len) {
+    if (!*pending) {
+        rs_result e = rsi_relocation_begin(s, pending);
+        if (e)
+            return e;
+    }
     rs_token token = {.addr = addr};
     memcpy(token.store, s->format.uuid, 16);
-    e = rs_put(b, rid, data, len);
+    rs_result e = rs_put(*pending, rid, data, len);
+    if (e == RS_NOT_FOUND)
+        return RS_OK;
     if (!e)
-        e = rs_expect(b, rid, &token);
+        e = rs_expect(*pending, rid, &token);
     if (!e)
-        e = rs_commit(b, NULL);
-    else {
-        rs_result a = rs_abort(b);
-        if (a)
-            return a;
-    }
-    return (e == RS_CONFLICT || e == RS_NOT_FOUND) ? RS_OK : e;
+        rs_test_point("relocation-staged");
+    if (!e && rsi_batch_size(*pending) == limit)
+        return finish_moves(pending, RS_OK);
+    return e;
 }
 
 /* The maintenance mutex serializes retirement; the file stays open while
@@ -40,7 +56,10 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
         return RS_IO;
     *live = 0;
     rs_result e = RS_OK;
-    uint64_t copy_cost = 0;
+    uint32_t limit =
+        s->format.max_changes < RELOCATION_LIMIT ? s->format.max_changes : RELOCATION_LIMIT;
+    uint32_t count = 0;
+    rs_batch *pending = NULL;
     for (uint32_t off = SEG_HEADER; off < end;) {
         uint64_t addr = rsi_address(seg, off);
         log_frame frame;
@@ -62,7 +81,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                 break;
             if (now == addr) {
                 *live += n;
-                copy_cost += n + rsi_span(COMMIT, 16);
+                count++;
                 if (copy) {
                     void *data = rsi_alloc(s, 1, r.len);
                     if (!data) {
@@ -72,7 +91,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                     e = rsi_log_payload(fd, addr, &frame, data);
                     if (!e) {
                         rs_test_point("before-relocate");
-                        e = relocate(s, r.arg, addr, data, r.len);
+                        e = relocate(s, &pending, limit, r.arg, addr, data, r.len);
                     }
                     rsi_free(data);
                     if (e)
@@ -83,9 +102,13 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
         off += (uint32_t)n;
     }
     close(fd);
-    /* Relocations currently emit one commit per live Put. Don't repeatedly
-     * rewrite output segments whose copy cost leaves no reclaimable bytes. */
-    if (!copy && copy_cost && copy_cost >= end - SEG_HEADER)
+    if (copy)
+        return finish_moves(&pending, e);
+    /* Charge one Commit header per group, including the partial final group. */
+    uint64_t cost = *live + (count / limit) * rsi_span(COMMIT, 16 * limit);
+    if (count % limit)
+        cost += rsi_span(COMMIT, 16 * (count % limit));
+    if (cost && cost >= end - SEG_HEADER)
         *live = end;
     return e;
 }

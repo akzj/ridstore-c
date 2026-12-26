@@ -48,6 +48,12 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules
-check: test check-modules
+check: test check-modules relocation
 check-modules: $(OBJ)
 	python3 tools/check_modules.py $(OBJ)
+
+.PHONY: relocation
+build/relocation: tests/relocation.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOAK_FLAGS) -DRS_TESTING $(SRC) $< -o $@
+relocation: build/relocation
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/relocation",d.name],check=True)'

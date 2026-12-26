@@ -216,12 +216,22 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
         rs_result status = current_address(s, m->change.id, &old);
         if (status)
             return status;
-        if ((m->conditional && old != m->expected) || (!m->allocated && m->change.addr && !old))
+        /* Relocations are independent copies. Only encode those still current.
+         * A user batch must always pass every condition or fail as a whole. */
+        if (b->relocation) {
+            if (!m->conditional || !m->expected || !m->change.addr)
+                return RS_INVALID;
+            if (old != m->expected) {
+                m->changed = false;
+                continue;
+            }
+        } else if ((m->conditional && old != m->expected) ||
+                   (!m->allocated && m->change.addr && !old))
             return RS_CONFLICT;
         n += 16;
     }
     if (!n)
-        return RS_INVALID;
+        return b->relocation ? RS_CONFLICT : RS_INVALID;
     rs_result e = rsi_mapping_reserve(s, n / 16);
     if (e)
         return e;
