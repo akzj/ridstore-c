@@ -1,0 +1,180 @@
+#include "ridstore.h"
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <inttypes.h>
+#include <string.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "line %d: %s failed\n", __LINE__, #x);                                 \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+#define OK(x)                                                                                      \
+    do {                                                                                           \
+        rs_result rc = (x);                                                                        \
+        if (rc) {                                                                                  \
+            fprintf(stderr, "line %d: %s returned %d\n", __LINE__, #x, rc);                        \
+            exit(1);                                                                               \
+        }                                                                                          \
+    } while (0)
+static uint64_t now(void) {
+    struct timespec ts;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &ts));
+    return ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+}
+static double ms(uint64_t start) {
+    return (now() - start) / 1e6;
+}
+
+static rs_options options(void) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    return o;
+}
+
+static void load(uint64_t count) {
+    rs_store *s;
+    rs_options o = options();
+    OK(rs_create_ex("db", &o, &s));
+    uint64_t start = now();
+    for (uint64_t i = 0; i < count;) {
+        rs_batch *b;
+        OK(rs_begin(s, &b));
+        for (unsigned j = 0; j < 512 && i < count; j++) {
+            uint64_t id;
+            OK(rs_allocate(b, &id));
+            CHECK(id == i + 1);
+            OK(rs_put(b, id, &id, sizeof id));
+            i++;
+        }
+        OK(rs_commit(b, NULL));
+        if (i % 250000 < 512 || i == count)
+            printf("load %" PRIu64 " %.1f s\n", i, ms(start) / 1000);
+    }
+    OK(rs_checkpoint(s));
+    rs_stats st;
+    OK(rs_status(s, &st));
+    CHECK(st.live_records == count && !st.delta_entries);
+    printf("checkpoints=%" PRIu64 " log_bytes=%" PRIu64 "\n", st.checkpoints, st.log_bytes);
+    OK(rs_close(s));
+}
+enum { READS = 32768, CHANGES = 1024, ROUNDS = 5 };
+
+static int compare(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static uint64_t snapshot_bytes(void) {
+    DIR *d = opendir("db");
+    CHECK(d);
+    uint64_t bytes = 0;
+    struct dirent *p;
+    while ((p = readdir(d))) {
+        if (strncmp(p->d_name, "map-", 4))
+            continue;
+        struct stat st;
+        CHECK(!bytes && !fstatat(dirfd(d), p->d_name, &st, 0));
+        bytes = st.st_size;
+    }
+    CHECK(!closedir(d) && bytes);
+    return bytes;
+}
+
+static uint64_t read_value(rs_store *s, uint64_t id) {
+    uint64_t value;
+    size_t n = sizeof value;
+    OK(rs_get(s, id, &value, &n, NULL));
+    CHECK(n == sizeof value);
+    return value;
+}
+
+static void random_reads(rs_store *s, uint64_t count, uint64_t version) {
+    static uint64_t elapsed[READS];
+    uint64_t stride = count / CHANGES;
+    uint32_t seed = 1;
+    uint64_t start = now();
+    for (unsigned i = 0; i < READS; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        uint64_t offset = ((uint64_t)seed * count) >> 32;
+        uint64_t t = now();
+        uint64_t v = read_value(s, offset + 1);
+        elapsed[i] = now() - t;
+        bool changed = offset % stride == 0 && offset / stride < CHANGES;
+        CHECK(v == offset + 1 + (changed ? version : 0));
+    }
+    double rate = READS * 1000.0 / ms(start);
+    qsort(elapsed, READS, sizeof *elapsed, compare);
+    printf(" reads_s=%.0f p50_us=%.3f p99_us=%.3f", rate, elapsed[READS / 2] / 1e3,
+           elapsed[READS * 99 / 100] / 1e3);
+}
+
+static void check_changes(rs_store *s, uint64_t stride, uint64_t version) {
+    for (unsigned i = 0; i < CHANGES; i++) {
+        uint64_t id = 1 + i * stride;
+        CHECK(read_value(s, id) == id + version);
+    }
+}
+
+static void measure(uint64_t count) {
+    rs_options o = options();
+    uint64_t stride = count / CHANGES;
+    for (unsigned round = 1; round <= ROUNDS; round++) {
+        rs_store *s;
+        uint64_t start = now();
+        OK(rs_open_ex("db", &o, &s));
+        double clean = ms(start);
+        rs_stats st;
+        OK(rs_status(s, &st));
+        CHECK(st.live_records == count && !st.delta_entries);
+        uint64_t version = read_value(s, 1) - 1;
+        check_changes(s, stride, version);
+        printf("records=%" PRIu64 " round=%u clean_ms=%.3f heap=%zu", count, round, clean,
+               st.memory_bytes);
+        random_reads(s, count, version);
+        version += count;
+        rs_batch *b;
+        OK(rs_begin(s, &b));
+        for (unsigned j = 0; j < CHANGES; j++) {
+            uint64_t id = 1 + j * stride, v = id + version;
+            OK(rs_put(b, id, &v, sizeof v));
+        }
+        OK(rs_commit(b, NULL));
+        OK(rs_close(s));
+        start = now();
+        OK(rs_open_ex("db", &o, &s));
+        double replay = ms(start);
+        OK(rs_status(s, &st));
+        CHECK(st.delta_entries == CHANGES && st.live_records == count);
+        check_changes(s, stride, version);
+        start = now();
+        OK(rs_checkpoint(s));
+        double checkpoint = ms(start);
+        uint64_t bytes = snapshot_bytes();
+        printf(" replay_ms=%.3f replay_heap=%zu checkpoint_ms=%.3f snapshot=%" PRIu64 " amp=%.2f\n",
+               replay, st.memory_bytes, checkpoint, bytes, bytes / (8.0 * CHANGES));
+        check_changes(s, stride, version);
+        OK(rs_close(s));
+    }
+}
+
+int main(int argc, char **argv) {
+    setbuf(stdout, NULL);
+    CHECK(argc == 4 && !chdir(argv[1]));
+    char *end;
+    uint64_t count = strtoull(argv[2], &end, 10);
+    CHECK(!*end && count >= CHANGES && count <= 100000000);
+    if (!strcmp(argv[3], "load"))
+        load(count);
+    else if (!strcmp(argv[3], "measure"))
+        measure(count);
+    else
+        return 2;
+}

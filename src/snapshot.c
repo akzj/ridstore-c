@@ -112,8 +112,19 @@ typedef struct {
     int fd;
     uint32_t pages, n;
     uint64_t *first, total;
-    uint8_t page[PAGE];
+    uint8_t *buffer, *page;
+    uint32_t capacity, pending;
 } builder;
+
+/* Flush whole pages before publishing the header, including a short final group. */
+static rs_result flush_pages(builder *b) {
+    if (!b->pending)
+        return RS_OK;
+    off_t offset = PREFIX + (off_t)(b->pages - b->pending) * PAGE;
+    rs_result e = rsi_transfer(b->fd, b->buffer, b->pending * PAGE, offset, true);
+    b->pending = 0;
+    return e;
+}
 
 static rs_result emit_page(builder *b) {
     if (!b->n)
@@ -122,9 +133,10 @@ static rs_result emit_page(builder *b) {
     rsi_set32(b->page + 8, b->n);
     rsi_set32(b->page + 12, rsi_crc(b->page, PAGE));
     b->first[b->pages] = rsi_u64(b->page + 16);
-    rs_result e = rsi_transfer(b->fd, b->page, PAGE, PREFIX + (off_t)b->pages * PAGE, true);
     b->pages++;
     b->n = 0;
+    rs_result e = ++b->pending == b->capacity ? flush_pages(b) : RS_OK;
+    b->page = b->buffer + b->pending * PAGE;
     memset(b->page, 0, PAGE);
     return e;
 }
@@ -165,7 +177,13 @@ static rs_result merge(const snapshot_input *in, builder *b, entry *delta, uint3
 }
 
 rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_state *out) {
-    builder b = {.fd = -1, .first = out->first};
+    uint8_t single[PAGE];
+    builder b = {.fd = -1,
+                 .first = out->first,
+                 .buffer = in->output ? in->output : single,
+                 .capacity = in->output ? SNAPSHOT_BATCH_PAGES : 1};
+    b.page = b.buffer;
+    memset(b.page, 0, PAGE);
     rs_result e = RS_OK;
     size_t k = 0;
     for (size_t i = 0; i < in->frozen->slots; i++)
@@ -183,6 +201,8 @@ rs_result rsi_snapshot_build(const snapshot_input *in, entry *delta, snapshot_st
     }
     if (!e)
         e = merge(in, &b, delta, in->retire);
+    if (!e)
+        e = flush_pages(&b);
     if (!e) {
         uint8_t h[PREFIX] = {0};
         memcpy(h, "RIDMAP01", 8);

@@ -67,3 +67,11 @@ build/readbench: tests/readbench.c build/libridstore.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
 readbench: build/readbench
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/readbench",d.name+"/db"],check=True)'
+
+build/scale: tests/scale.c build/libridstore.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+
+SCALE_RECORDS ?= 1000000
+.PHONY: scale
+scale: build/scale
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./build/scale",d.name,sys.argv[1],mode],check=True) for mode in ("load","measure")]' "$(SCALE_RECORDS)"

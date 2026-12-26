@@ -195,7 +195,8 @@ static void snapshot(void) {
     OK(rs_begin(s, &a));
     OK(rs_allocate(a, &first));
     OK(rs_put(a, first, "pending", 7));
-    int total = RIDSTORE_SEGMENT_SIZE == 352 ? 32 : 520;
+    /* Exactly 16 full pages, then a pending RID forces the next group. */
+    int total = RIDSTORE_SEGMENT_SIZE == 352 ? 32 : 16 * 255;
     for (int j = 0; j < total; j += 8) {
         OK(rs_begin(s, &b));
         for (int k = 0; k < 8; k++) {
@@ -210,6 +211,25 @@ static void snapshot(void) {
     OK(rs_verify("snap"));
     OK(rs_open("snap", &s));
     check(s, first, "pending");
+    if (total == 16 * 255) {
+        OK(rs_checkpoint(s));
+        OK(rs_close(s));
+        OK(rs_verify("snap"));
+        OK(rs_open("snap", &s));
+        rs_stats base;
+        OK(rs_status(s, &base));
+        OK(rs_close(s));
+        /* Room for directory and scratch, but not another 64 KiB. */
+        rs_options o = rs_defaults();
+        o.memory_limit = base.memory_bytes + 4096;
+        o.maintenance_ms = 0;
+        OK(rs_open_ex("snap", &o, &s));
+        OK(rs_checkpoint(s));
+        OK(rs_close(s));
+        OK(rs_verify("snap"));
+        OK(rs_open("snap", &s));
+        check(s, first, "pending");
+    }
     for (uint64_t i = 2; i <= id; i++)
         check(s, i, "v");
     OK(rs_begin(s, &b));

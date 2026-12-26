@@ -57,11 +57,18 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     pthread_mutex_lock(&s->control);
     s->maintenance.building = true;
     pthread_mutex_unlock(&s->control);
-    snapshot_input input = {s->dir, s->format.uuid, &s->base, &s->index.frozen, retire};
+    snapshot_input input = {.dir = s->dir,
+                            .uuid = s->format.uuid,
+                            .base = &s->base,
+                            .frozen = &s->index.frozen,
+                            .retire = retire};
+    if (max_pages >= SNAPSHOT_BATCH_PAGES)
+        input.output = rsi_alloc(s, SNAPSHOT_BATCH_PAGES, PAGE);
     pthread_rwlock_unlock(&s->lock);
     rs_test_point("frozen");
 
     e = rsi_snapshot_build(&input, delta, &next);
+    rsi_free(input.output);
     rsi_free(delta);
     pthread_rwlock_wrlock(&s->lock);
     pthread_mutex_lock(&s->control);
