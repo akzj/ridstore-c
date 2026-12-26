@@ -22,6 +22,8 @@ static rs_result finish_moves(rs_batch **pending, rs_result status) {
     }
     rs_test_point("before-relocation-commit");
     rs_result e = rs_commit(b, NULL);
+    if (e == RS_OK)
+        rs_test_point("after-relocation-commit");
     return e == RS_CONFLICT ? RS_OK : e;
 }
 

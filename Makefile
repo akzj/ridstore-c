@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency crash state
+check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -164,3 +164,13 @@ build/state: tests/state.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
 state: build/state
 	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run(["./build/state",d.name+"/"+str(i),s,sys.argv[1]],check=True) for i,s in enumerate(sys.argv[2:])]' "$(STATE_ROUNDS)" $(STATE_SEEDS)
+
+CONCURRENT_ROUNDS ?= 32
+.PHONY: concurrent concurrent-tsan
+build/concurrent: tests/concurrent.c $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
+concurrent: build/concurrent
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/concurrent",d.name,sys.argv[1]],check=True)' "$(CONCURRENT_ROUNDS)"
+concurrent-tsan: | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -O1 -fsanitize=thread $(SRC) tests/concurrent.c -o build/concurrent-tsan
+	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/concurrent-tsan",d.name,sys.argv[1]],check=True)' "$(CONCURRENT_ROUNDS)"
