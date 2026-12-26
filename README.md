@@ -1,5 +1,7 @@
 # ridstore-c
 
+v0.9.3 增加[离散批次索引和段级未提交引用计数](docs/transactions.md)。
+
 v0.9.2 增加[批次状态与不确定提交查询](docs/transactions.md)。
 
 v0.9.1 支持[独立读条件](docs/transactions.md)，可只校验父页并修改叶页。

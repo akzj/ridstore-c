@@ -15,7 +15,7 @@ allowed = {
     "log": "segment budget codec io manifest",
     "snapshot": "budget codec io log segment",
     "mapping": "budget codec snapshot segment",
-    "batch": "budget codec mapping log",
+    "batch": "budget codec mapping log segment",
     "checkpoint": "mapping batch segment budget io log manifest snapshot",
     "channel": "budget",
     "writer": "batch channel checkpoint io log",

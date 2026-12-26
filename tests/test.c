@@ -1132,6 +1132,36 @@ static void checksums(void) {
     }
 }
 
+static void scattered(void) {
+    if (RIDSTORE_MAX_BATCH_MUTATIONS < 512 || RIDSTORE_MAX_BATCH_CONDITIONS < 512)
+        return;
+    rs_store *s;
+    rs_batch *b;
+    uint64_t first;
+    OK(rs_create("scattered", &s));
+    OK(rs_begin(s, &b));
+    OK(rs_allocate_range(b, 512, &first));
+    for (unsigned i = 0; i < 512; i++)
+        OK(rs_put(b, first + i, "a", 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_begin(s, &b));
+    for (unsigned i = 0; i < 512; i++) {
+        uint64_t id = first + ((i * 317u) & 511);
+        char data;
+        size_t n = 1;
+        rs_token t;
+        OK(rs_get(s, id, &data, &n, &t));
+        OK(rs_expect(b, id, &t));
+        OK(rs_put(b, id, "b", 1));
+    }
+    for (unsigned i = 0; i < 512; i += 2)
+        OK(rs_delete(b, first + i));
+    OK(rs_commit(b, NULL));
+    for (unsigned i = 0; i < 512; i++)
+        check(s, first + i, i % 2 ? "b" : NULL);
+    OK(rs_close(s));
+    cleanup("scattered");
+}
 static void history(void) {
     rs_store *s;
     rs_batch *a, *b;
@@ -1244,6 +1274,7 @@ int main(void) {
     corruption();
     truncation();
     model();
+    scattered();
     history();
     guards();
     transactions();

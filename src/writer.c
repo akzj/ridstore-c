@@ -44,7 +44,7 @@ static void sync_group(rs_store *s, commit_group *g) {
             assert(g->pending[i]);
             g->pending[i]->rc = RS_UNKNOWN;
         }
-        s->txn.staged = 0;
+        rsi_batch_unstage(s);
     } else {
         rs_test_point("after-commit-sync");
         rsi_batch_publish(s);

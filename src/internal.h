@@ -73,6 +73,7 @@ typedef struct {
 
 typedef struct {
     uint32_t id, end;
+    uint32_t pending;        /* Final Put addresses held by open and staged batches. */
     uint32_t live;           /* Published RID references, protected by the state lock. */
     _Atomic uint32_t handle; /* 1-based slot index, zero when not cached */
 } segment_entry;
@@ -107,10 +108,10 @@ struct rs_store {
         uint64_t rid, bid, rid_high, bid_high;
     } ids;
     struct {
-        /* Only the Writer links batches holding Put addresses. Checkout of
+        /* Checkout of
          * pooled handles and reserved BIDs takes lock exclusive or shared
          * plus control. Status reads the open count under both locks. */
-        rs_batch *pins, *pool;
+        rs_batch *pool;
         rs_batch *open[RIDSTORE_MAX_BATCHES];
         uint64_t staged_ids[COMMIT_GROUP_LIMIT];
         entry *history; /* Batch ID and CommitSeq (zero on abort). */

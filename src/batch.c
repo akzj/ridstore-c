@@ -1,6 +1,8 @@
 #include "internal.h"
 #include "batch.h"
 #include "history.h"
+#include "segment.h"
+#include <assert.h>
 #include "log.h"
 #include "mapping.h"
 #include "budget.h"
@@ -10,7 +12,12 @@ typedef struct {
     entry change;
     bool allocated, changed;
 } mutation;
+typedef struct {
+    uint32_t *slots;
+    size_t capacity, indexed;
+} batch_index;
 struct rs_batch {
+    batch_index writes, guards;
     rs_store *s;
     uint64_t id;
     size_t count, capacity, slot;
@@ -18,7 +25,7 @@ struct rs_batch {
     entry *conditions;
     size_t checks, check_capacity;
     rs_batch *next;
-    bool relocation, future_delete, linked;
+    bool relocation, future_delete;
     rs_result error;
 };
 
@@ -102,7 +109,7 @@ static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
     b->error = RS_OK;
     b->relocation = relocation;
     b->future_delete = false;
-    b->linked = false;
+
     b->next = NULL;
     b->slot = s->txn.batches++;
     s->txn.open[b->slot] = b;
@@ -155,17 +162,62 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
     return RS_OK;
 }
 
-static mutation *item(rs_batch *b, uint64_t id) {
-    /* Dense ID runs are common on insert. Verify the candidate for mixed batches. */
-    if (b->count) {
-        uint64_t offset = id - b->items[0].change.id;
-        if (offset < b->count && b->items[offset].change.id == id)
-            return b->items + offset;
+/* Both arrays have an entry as their first member. Use one-based offsets,
+ * never pointers into resizable arrays. Index only when dense lookup misses. */
+static uint64_t key_at(const void *base, size_t width, size_t i) {
+    return ((const entry *)((const unsigned char *)base + i * width))->id;
+}
+static size_t bucket(uint64_t id, size_t mask) {
+    id ^= id >> 33;
+    id *= UINT64_C(0xff51afd7ed558ccd);
+    return (id ^ (id >> 33)) & mask;
+}
+static size_t lookup(rs_store *s, batch_index *idx, const void *base, size_t width, size_t n,
+                     uint64_t id) {
+    if (!n)
+        return n;
+    uint64_t pos = id - key_at(base, width, 0);
+    if (pos < n && key_at(base, width, pos) == id)
+        return pos;
+    if (n >= 64 && n < UINT32_MAX && n < SIZE_MAX / 4) {
+        if (idx->capacity / 2 < n) {
+            size_t cap = 128;
+            while (cap / 2 < n)
+                cap *= 2;
+            uint32_t *slots = rsi_alloc(s, cap, sizeof *slots);
+            if (!slots)
+                goto linear;
+            rsi_free(idx->slots);
+            *idx = (batch_index){slots, cap, 0};
+        }
+        size_t mask = idx->capacity - 1;
+        while (idx->indexed < n) {
+            size_t i = bucket(key_at(base, width, idx->indexed), mask);
+            while (idx->slots[i])
+                i = (i + 1) & mask;
+            idx->slots[i] = (uint32_t)++idx->indexed;
+        }
+        size_t i = bucket(id, mask);
+        while (idx->slots[i]) {
+            size_t k = idx->slots[i] - 1;
+            if (key_at(base, width, k) == id)
+                return k;
+            i = (i + 1) & mask;
+        }
+        return n;
     }
-    for (size_t i = 0; i < b->count; i++)
-        if (b->items[i].change.id == id)
-            return b->items + i;
-    return NULL;
+linear:
+    for (size_t i = 0; i < n; i++)
+        if (key_at(base, width, i) == id)
+            return i;
+    return n;
+}
+static void unpin(rs_store *s, uint64_t a) {
+    if (!a)
+        return;
+    segment_entry *seg = rsi_segment_find(&s->segments, a >> 32);
+    assert(seg && seg->pending);
+    seg->pending--;
 }
 static rs_result reserve_items(rs_batch *b, uint32_t count) {
     if (count > b->s->format.max_changes - b->count)
@@ -216,7 +268,8 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
         return RS_IO;
     if (len > s->format.max_value)
         return RS_LIMIT;
-    mutation *m = item(b, id);
+    size_t k = lookup(s, &b->writes, b->items, sizeof(mutation), b->count, id);
+    mutation *m = k == b->count ? NULL : b->items + k;
     if (!m) {
         if (id > s->ids.rid_high)
             return RS_NOT_FOUND;
@@ -238,11 +291,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
         rs_result e = rsi_append(s, (record){PUT, (uint32_t)len, b->id, id}, data, false, &a);
         if (e)
             return e;
-        if (!b->linked) {
-            b->next = s->txn.pins;
-            s->txn.pins = b;
-            b->linked = true;
-        }
+        s->segments.entries[s->segments.count - 1].pending++;
     }
     if (!m) {
         m = b->items + b->count++;
@@ -250,6 +299,7 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
     }
     if (del && id > s->ids.rid)
         b->future_delete = true;
+    unpin(s, m->change.addr);
     m->changed = true;
     m->change.addr = a;
     return RS_OK;
@@ -262,9 +312,9 @@ rs_result rsi_batch_delete(rs_batch *b, uint64_t id) {
     return change(b, id, NULL, 0, true, NULL);
 }
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
-    for (size_t i = 0; i < b->checks; i++)
-        if (b->conditions[i].id == id)
-            return b->conditions[i].addr == a ? RS_OK : RS_INVALID;
+    size_t k = lookup(b->s, &b->guards, b->conditions, sizeof(entry), b->checks, id);
+    if (k < b->checks)
+        return b->conditions[k].addr == a ? RS_OK : RS_INVALID;
     /* GC uses internal conditions for individual copies, independently of the user limit. */
     size_t limit = b->relocation ? b->s->format.max_changes : RIDSTORE_MAX_BATCH_CONDITIONS;
     if (b->checks >= limit)
@@ -286,12 +336,12 @@ rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
 }
 
 void rsi_batch_finish(rs_batch *b) {
-    if (b->linked) {
-        rs_batch **at = &b->s->txn.pins;
-        while (*at != b)
-            at = &(*at)->next;
-        *at = b->next;
-    }
+    for (size_t i = 0; i < b->count; i++)
+        unpin(b->s, b->items[i].change.addr);
+    rsi_free(b->writes.slots);
+    rsi_free(b->guards.slots);
+    b->writes = (batch_index){0};
+    b->guards = (batch_index){0};
     rs_store *s = b->s;
     rs_batch *last = s->txn.open[--s->txn.batches];
     s->txn.open[b->slot] = last;
@@ -386,6 +436,11 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
     uint64_t next = s->index.seq + s->txn.staged + 1;
     e = rsi_append(s, (record){COMMIT, n, b->id, next}, p, false, NULL);
     if (!e) {
+        /* Transfer pins to the encoded group until publication or failed sync.
+         * Skipped relocation copies remain owned by the batch. */
+        for (size_t i = 0; i < b->count; i++)
+            if (b->items[i].changed)
+                b->items[i].change.addr = 0;
         s->txn.staged_ids[s->txn.staged] = b->id;
         s->txn.ends[++s->txn.staged] = offset + n;
         *seq = next;
@@ -400,21 +455,13 @@ void rsi_batch_publish(rs_store *s) {
                           s->txn.prior_segments + start / 16);
         rsi_remember(s, s->txn.staged_ids[i], s->index.seq);
     }
+    rsi_batch_unstage(s);
+}
+void rsi_batch_unstage(rs_store *s) {
+    for (uint32_t pos = 0; pos < s->txn.ends[s->txn.staged]; pos += 16)
+        unpin(s, rsi_u64(s->txn.commit_buf + pos + 8));
     s->txn.staged = 0;
 }
-
-bool rsi_batch_pins(rs_store *s, uint32_t id) {
-    /* The Batch object may already have returned to the pool during fsync. */
-    for (uint32_t pos = 0; pos < s->txn.ends[s->txn.staged]; pos += 16)
-        if ((rsi_u64(s->txn.commit_buf + pos + 8) >> 32) == id)
-            return true;
-    for (rs_batch *b = s->txn.pins; b; b = b->next)
-        for (size_t i = 0; i < b->count; i++)
-            if ((b->items[i].change.addr >> 32) == id)
-                return true;
-    return false;
-}
-
 uint64_t rs_batch_id(const rs_batch *b) {
     return b ? b->id : 0;
 }

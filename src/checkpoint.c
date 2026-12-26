@@ -27,7 +27,7 @@ void rsi_wait_for_snapshot_locked(rs_store *s) {
 
 static bool can_retire(rs_store *s, uint32_t id) {
     segment_entry *entry = rsi_segment_find(&s->segments, id);
-    return entry && id < s->log.seg && !entry->live && !rsi_batch_pins(s, id);
+    return entry && id < s->log.seg && !entry->live && !entry->pending;
 }
 
 /* CURRENT is durable before either the directory or the file changes. */

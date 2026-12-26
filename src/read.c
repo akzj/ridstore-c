@@ -58,7 +58,7 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
         segment_entry *entry = &s->segments.entries[i];
         st.live_records += entry->live;
         st.log_bytes += entry->end;
-        if (rsi_batch_pins(s, entry->id))
+        if (entry->pending)
             st.pinned_segments++;
     }
     rsi_segment_stats(s, &st);

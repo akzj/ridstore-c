@@ -130,7 +130,8 @@ static rs_result compact(rs_store *s, uint32_t *retired) {
         uint32_t refs = s->segments.entries[pos].live;
         /* Even empty values need a Put header. A concurrent overwrite
          * can only make a skipped candidate cheaper on the next pass. */
-        bool skip = !end || refs * rsi_span(PUT, 0) * 2 > end - SEG_HEADER || rsi_batch_pins(s, i);
+        bool skip = !end || refs * rsi_span(PUT, 0) * 2 > end - SEG_HEADER ||
+                    s->segments.entries[pos].pending;
         pthread_rwlock_unlock(&s->lock);
         if (skip)
             continue;
