@@ -137,7 +137,7 @@ static void conditions(rs_store *s, uint64_t id) {
     assert(!rs_delete(jobs[0].b, id));
     submit(s, jobs, 4);
     for (int i = 1; i <= 2; i++) {
-        assert(!rs_put(jobs[i].b, id, &v, sizeof v));
+        assert(!rs_put(jobs[i].b, id + (i == 2), &v, sizeof v));
         assert(!rs_expect(jobs[i].b, id, &t));
         submit(s, jobs + i, 4 + 3 * i);
     }
@@ -147,6 +147,7 @@ static void conditions(rs_store *s, uint64_t id) {
     done(jobs + 1, RS_OK);
     done(jobs + 2, RS_CONFLICT);
     assert(read_id(s, id, NULL) == v);
+    assert(read_id(s, id + 1, NULL) == id + 1);
     assert(!rs_abort(guard));
 }
 static void blocks(rs_store *s) {

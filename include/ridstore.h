@@ -10,6 +10,9 @@
 #ifndef RIDSTORE_MAX_BATCH_MUTATIONS
 #define RIDSTORE_MAX_BATCH_MUTATIONS 4096u
 #endif
+#ifndef RIDSTORE_MAX_BATCH_CONDITIONS
+#define RIDSTORE_MAX_BATCH_CONDITIONS 4096u
+#endif
 #ifndef RIDSTORE_SEGMENT_SIZE
 #define RIDSTORE_SEGMENT_SIZE (256u * 1024u * 1024u)
 #endif
@@ -78,7 +81,8 @@ rs_result rs_allocate_range(rs_batch *b, uint32_t count, uint64_t *first);
  * RS_OK means accepted. Deferred errors fail the batch at wait or commit. */
 rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t len);
 rs_result rs_delete(rs_batch *b, uint64_t id);
-/* Attach a precondition to an existing mutation. NULL means expect absent. */
+/* Check any RID at commit, independently of write order or membership.
+ * NULL expects absence. Equal repeats are idempotent. A commit requires a write. */
 rs_result rs_expect(rs_batch *b, uint64_t id, const rs_token *token);
 /* Await earlier operations without committing or forcing a disk flush. */
 rs_result rs_batch_wait(rs_batch *b);

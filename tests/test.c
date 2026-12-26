@@ -1120,6 +1120,54 @@ static void checksums(void) {
     }
 }
 
+static void guards(void) {
+    rs_store *s;
+    rs_batch *b;
+    uint64_t id;
+    rs_token t;
+    char data[8];
+    size_t n = sizeof data;
+    OK(rs_create("guards", &s));
+    OK(rs_begin(s, &b));
+    OK(rs_allocate_range(b, 2, &id));
+    OK(rs_put(b, id, "parent", 6));
+    OK(rs_put(b, id + 1, "old", 3));
+    OK(rs_commit(b, NULL));
+    OK(rs_get(s, id, data, &n, &t));
+    OK(rs_begin(s, &b));
+    OK(rs_expect(b, UINT64_MAX, NULL));
+    OK(rs_expect(b, id, &t));
+    OK(rs_expect(b, id, &t));
+    OK(rs_put(b, id + 1, "new", 3));
+    OK(rs_batch_wait(b));
+    OK(rs_commit(b, NULL));
+    OK(rs_begin(s, &b));
+    OK(rs_delete(b, id + 1));
+    OK(rs_expect(b, id, NULL));
+    assert(rs_commit(b, NULL) == RS_CONFLICT);
+    OK(rs_begin(s, &b));
+    OK(rs_expect(b, id, NULL));
+    OK(rs_expect(b, id, &t));
+    assert(rs_batch_wait(b) == RS_INVALID);
+    assert(rs_commit(b, NULL) == RS_INVALID);
+    OK(rs_begin(s, &b));
+    OK(rs_expect(b, id, &t));
+    assert(rs_commit(b, NULL) == RS_INVALID);
+    OK(rs_begin(s, &b));
+    for (uint64_t i = 1; i <= RIDSTORE_MAX_BATCH_CONDITIONS; i++)
+        OK(rs_expect(b, i, NULL));
+    OK(rs_expect(b, 1, NULL));
+    OK(rs_batch_wait(b));
+    OK(rs_expect(b, UINT64_MAX, NULL));
+    assert(rs_commit(b, NULL) == RS_LIMIT);
+    OK(rs_close(s));
+    OK(rs_open("guards", &s));
+    check(s, id, "parent");
+    check(s, id + 1, "new");
+    OK(rs_close(s));
+    cleanup("guards");
+}
+
 int main(void) {
     checksums();
     char path[] = "/tmp/ridstore-test-XXXXXX";
@@ -1139,6 +1187,7 @@ int main(void) {
     corruption();
     truncation();
     model();
+    guards();
     transactions();
     ranges();
     cleanup("ranges");

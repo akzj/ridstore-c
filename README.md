@@ -1,5 +1,7 @@
 # ridstore-c
 
+v0.9.1 支持[独立读条件](docs/transactions.md)，可只校验父页并修改叶页。
+
 用纯 C 重新设计一个嵌入式记录存储引擎。v0.9.0 提供 C17 静态库、独立写线程、后台检查点、自动段回收和[有界段文件缓存](docs/segments.md)。支持[编译期选择 Snapshot、Radix 或整数 LSM](docs/backends.md)。默认 Snapshot 兼容原有库。新建库时选定后端，重开时必须使用同一后端。
 
 v0.6.4 [批量校验退役时的克隆快照页](docs/retirement-reads.md)，复用现有的 64 KiB 缓冲区。

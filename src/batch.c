@@ -7,14 +7,15 @@
 
 typedef struct {
     entry change;
-    uint64_t expected;
-    bool allocated, changed, conditional;
+    bool allocated, changed;
 } mutation;
 struct rs_batch {
     rs_store *s;
     uint64_t id;
     size_t count, capacity;
     mutation *items;
+    entry *conditions;
+    size_t checks, check_capacity;
     rs_batch *next;
     bool relocation, future_delete, linked;
     rs_result error;
@@ -38,6 +39,7 @@ void rsi_batch_dispose(rs_store *s) {
         rs_batch *b = s->txn.pool;
         s->txn.pool = b->next;
         rsi_free(b->items);
+        rsi_free(b->conditions);
         rsi_free(b);
     }
 }
@@ -95,6 +97,7 @@ static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
     b->s = s;
     b->id = id;
     b->count = 0;
+    b->checks = 0;
     b->error = RS_OK;
     b->relocation = relocation;
     b->future_delete = false;
@@ -141,6 +144,7 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
     rs_result e = issue(s, true, 1, &id);
     if (e) {
         rsi_free(b->items);
+        rsi_free(b->conditions);
         rsi_free(b);
         return e;
     }
@@ -256,11 +260,26 @@ rs_result rsi_batch_delete(rs_batch *b, uint64_t id) {
     return change(b, id, NULL, 0, true, NULL);
 }
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
-    mutation *m = item(b, id);
-    if (!m || !m->changed || (m->conditional && m->expected != a))
-        return RS_INVALID;
-    m->expected = a;
-    m->conditional = true;
+    for (size_t i = 0; i < b->checks; i++)
+        if (b->conditions[i].id == id)
+            return b->conditions[i].addr == a ? RS_OK : RS_INVALID;
+    /* GC uses internal conditions for individual copies, independently of the user limit. */
+    size_t limit = b->relocation ? b->s->format.max_changes : RIDSTORE_MAX_BATCH_CONDITIONS;
+    if (b->checks >= limit)
+        return RS_LIMIT;
+    if (b->checks == b->check_capacity) {
+        size_t n = b->checks ? b->checks * 2 : 8;
+        if (n > limit)
+            n = limit;
+        if (n > SIZE_MAX / sizeof(entry))
+            return RS_NOMEM;
+        entry *p = rsi_grow(b->s, b->conditions, n * sizeof(entry));
+        if (!p)
+            return RS_NOMEM;
+        b->conditions = p;
+        b->check_capacity = n;
+    }
+    b->conditions[b->checks++] = (entry){id, a};
     return RS_OK;
 }
 
@@ -277,6 +296,11 @@ void rsi_batch_finish(rs_batch *b) {
         b->items = NULL;
         b->capacity = 0;
     }
+    if (b->check_capacity > 64) {
+        rsi_free(b->conditions);
+        b->conditions = NULL;
+        b->check_capacity = 0;
+    }
     b->next = b->s->txn.pool;
     b->s->txn.pool = b;
 }
@@ -288,7 +312,7 @@ rs_result rsi_batch_abort(rs_batch *b) {
     return e;
 }
 static int compare(const void *a, const void *b) {
-    uint64_t x = ((const mutation *)a)->change.id, y = ((const mutation *)b)->change.id;
+    uint64_t x = ((const entry *)a)->id, y = ((const entry *)b)->id;
     return (x > y) - (x < y);
 }
 rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
@@ -299,28 +323,42 @@ rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
         return RS_LIMIT;
     if (b->count > 1)
         qsort(b->items, b->count, sizeof *b->items, compare);
+    if (b->checks > 1)
+        qsort(b->conditions, b->checks, sizeof(entry), compare);
+    /* Merge both sets so a guarded write needs only one lookup. */
+    size_t c = 0;
     uint32_t offset = s->txn.ends[s->txn.staged];
     uint32_t n = 0;
-    for (size_t i = 0; i < b->count; i++) {
-        mutation *m = b->items + i;
-        if (!m->changed)
+    for (size_t i = 0; i < b->count || c < b->checks;) {
+        mutation *m = i < b->count ? b->items + i : NULL;
+        entry *cond = c < b->checks ? b->conditions + c : NULL;
+        if (cond && (!m || cond->id < m->change.id))
+            m = NULL;
+        if (m && cond && m->change.id < cond->id)
+            cond = NULL;
+        if (m)
+            i++;
+        if (cond)
+            c++;
+        if (!cond && !m->changed)
             continue;
         uint64_t old;
-        rs_result status = current_address(s, m->change.id, &old);
+        rs_result status = current_address(s, m ? m->change.id : cond->id, &old);
         if (status)
             return status;
         /* Relocations are independent copies. Only encode those still current.
          * A user batch must always pass every condition or fail as a whole. */
         if (b->relocation) {
-            if (!m->conditional || !m->expected || !m->change.addr)
+            if (!m || !cond || !cond->addr || !m->change.addr)
                 return RS_INVALID;
-            if (old != m->expected) {
+            if (old != cond->addr) {
                 m->changed = false;
                 continue;
             }
-        } else if ((m->conditional && old != m->expected) ||
-                   (!m->allocated && m->change.addr && !old))
+        } else if ((cond && old != cond->addr) || (m && !m->allocated && m->change.addr && !old))
             return RS_CONFLICT;
+        if (!m || !m->changed)
+            continue;
         s->txn.prior_segments[(offset + n) / 16] = old >> 32;
         n += 16;
     }
