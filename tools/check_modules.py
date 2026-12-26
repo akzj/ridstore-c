@@ -25,7 +25,18 @@ allowed = {
     "store": "channel segment batch budget checkpoint io log maintenance recovery writer snapshot",
 }
 
+selected = {Path(arg).stem for arg in sys.argv[1:]} & {"radix", "lsm", "snapshot"}
+if len(selected) != 1:
+    sys.exit("select exactly one persistent backend")
+backend = selected.pop()
+if backend != "snapshot":
+    allowed.pop("snapshot")
+    for name in allowed:
+        allowed[name] = allowed[name].replace("snapshot", backend + " runs")
+    allowed[backend] = "budget codec io log segment"
+    allowed["runs"] = backend + " budget codec io log segment"
 sources = {path.stem for path in Path("src").glob("*.c")}
+sources -= {"snapshot", "radix", "lsm", "runs"} - set(allowed)
 if sources != set(allowed):
     sys.exit(f"unaccounted sources: {sources ^ set(allowed)}")
 

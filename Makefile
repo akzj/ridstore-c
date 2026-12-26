@@ -1,6 +1,10 @@
 MAPPING ?= snapshot
 ifeq ($(MAPPING),snapshot)
 OUT = build
+else ifeq ($(MAPPING),radix)
+OUT = build/radix
+CPPFLAGS += -DRSI_RADIX
+EXTRA = src/runs.c
 else
 $(error Unknown MAPPING=$(MAPPING))
 endif
@@ -9,7 +13,7 @@ CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -D_DEFA
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 SRC = src/codec.c src/segment.c src/io.c src/budget.c src/manifest.c src/log.c src/recovery.c \
-      src/$(MAPPING).c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
+      $(EXTRA) src/$(MAPPING).c src/mapping.c src/checkpoint.c src/batch.c src/channel.c src/writer.c \
       src/maintenance.c src/read.c src/store.c
 OBJ = $(SRC:src/%.c=$(OUT)/%.o)
 HEADERS = include/ridstore.h $(wildcard src/*.h)
@@ -54,7 +58,10 @@ soak-tsan: | $(OUT)
 	./$(OUT)/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency crash state concurrent faults steady-test sparse reuse
+check: test check-modules relocation portable channel-test crash state concurrent faults steady-test
+ifeq ($(MAPPING),snapshot)
+check: incremental space-test consistency sparse reuse
+endif
 $(OUT)/portable: tests/test.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: $(OUT)/portable

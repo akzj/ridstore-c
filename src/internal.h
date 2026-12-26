@@ -46,8 +46,12 @@ typedef struct {
 typedef struct {
     uint64_t generation, covered, cut, reserved_rid, reserved_bid, live;
     int fd;
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+    struct run_set *set;
+#else
     uint64_t last_id, *first;
     uint8_t *checksums; /* LE page CRCs in the same allocation as first. */
+#endif
     uint32_t pages;
 } backend_state;
 typedef struct {

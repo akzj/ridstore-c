@@ -55,6 +55,16 @@ int main(int argc, char **argv) {
     OK(rs_commit(b, NULL));
     OK(rs_checkpoint(s));
     OK(rs_abort(late));
+    /* Remove one complete radix leaf. Its empty replacement must shadow
+     * all older addresses through incremental checkpoints and full merges. */
+    OK(rs_begin(s, &b));
+    for (unsigned i = 510; i < 1020; i++) {
+        model[i] = 0;
+        OK(rs_delete(b, i + 1));
+    }
+    OK(rs_commit(b, NULL));
+    OK(rs_checkpoint(s));
+    audit(s);
     for (unsigned r = 1; r <= ROUNDS; r++) {
         OK(rs_begin(s, &b));
         for (unsigned j = 0; j < 150; j++) {
