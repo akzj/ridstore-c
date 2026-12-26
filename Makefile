@@ -48,7 +48,7 @@ soak-tsan: | build
 	./build/soak-tsan $(SOAK_SECONDS)
 
 .PHONY: check check-modules portable
-check: test check-modules relocation portable incremental channel-test space-test consistency
+check: test check-modules relocation portable incremental channel-test space-test consistency crash
 build/portable: tests/test.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -DRS_PORTABLE_CRC $(SRC) $< -o $@
 portable: build/portable
@@ -148,3 +148,11 @@ build/consistency: tests/consistency.c $(SRC) $(HEADERS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) $< -o $@
 consistency: build/consistency
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./build/consistency",d.name],check=True)'
+
+CRASH_SRC = tests/crash/driver.c tests/crash/trace.c
+build/crash: $(CRASH_SRC) tests/crash/hooks.h $(SRC) $(HEADERS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) -include tests/crash/hooks.h $(SRC) $(CRASH_SRC) -o $@
+
+.PHONY: crash
+crash: build/crash
+	python3 tests/crash/model.py ./build/crash
