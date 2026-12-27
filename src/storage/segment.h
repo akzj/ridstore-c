@@ -9,7 +9,7 @@ void rsi_pending_release(segment_directory *d, uint64_t addr);
 /* Offline only. Legacy manifests supply the directory and require cleanup
  * after replay. For 04 build it from canonical filenames before replay. */
 rs_result rsi_segments_discover(segment_directory *segments, memory_budget *budget, int directory,
-                                uint32_t cut, uint32_t witness);
+                                uint32_t cut, uint32_t witness, uint32_t *highest);
 rs_result rsi_segments_cleanup_legacy(segment_directory *segments, int directory, uint32_t active);
 void rsi_segment_name(char path[32], uint32_t id);
 enum { SEAL_BYTES = 16 };

@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 #define OK(expr) assert((expr) == RS_OK)
-static void raw(const char *path, uint8_t *p, size_t n) {
+static void raw(const char *path, const uint8_t *p, size_t n) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     assert(fd >= 0 && write(fd, p, n) == (ssize_t)n && !close(fd));
 }
@@ -82,7 +82,53 @@ static void exercise(const char *path, uint32_t high, bool dense) {
     size_t bytes = dense ? 88 + 4 * high : 96;
     assert(load("CURRENT", original, sizeof original) == bytes && !memcmp(p, original, bytes));
     assert(!access("seg-00000001", F_OK));
+    /* A stale legacy manifest must not authorize discarding a successor
+     * with records, a foreign header, or an unexplained gap. */
+    char next[32], later[32];
+    rsi_segment_name(next, high + 1);
+    rsi_segment_name(later, high + 2);
+    uint8_t extra[SEG_HEADER + 1] = {0}, check[1024];
+    memcpy(extra, h, SEG_HEADER);
+    rsi_set32(extra + 12, high + 1);
+    rsi_set32(extra + 60, rsi_crc(extra, 60));
+    for (unsigned i = 0; i < 3; i++) {
+        const char *file = i == 2 ? later : next;
+        size_t len = i ? SEG_HEADER : sizeof extra;
+        const uint8_t *expected = i == 1 ? h : extra;
+        raw(file, expected, len);
+        if (i == 2) {
+            /* Even a repairable one-byte tail must survive a failed preflight. */
+            uint8_t short_tail[SEG_HEADER + 1] = {0};
+            memcpy(short_tail, h, SEG_HEADER);
+            raw(name, short_tail, sizeof short_tail);
+        }
+        assert(rs_open_ex(".", &o, &s) == RS_CORRUPT && !s);
+        assert(rs_verify(".") == RS_CORRUPT);
+        assert(load(file, check, sizeof check) == len && !memcmp(check, expected, len));
+        assert(load("CURRENT", check, sizeof check) == bytes && !memcmp(check, original, bytes));
+        assert(!access("seg-00000001", F_OK));
+        assert(!unlink(file));
+        if (i == 2) {
+            assert(load(name, check, sizeof check) == SEG_HEADER + 1);
+            raw(name, h, SEG_HEADER);
+        }
+    }
+    /* A retired name alone does not establish store identity. */
+    uint8_t old[SEG_HEADER], foreign[SEG_HEADER];
+    assert(load("seg-00000001", old, sizeof old) == SEG_HEADER);
+    memcpy(foreign, old, SEG_HEADER);
+    foreign[16] ^= 1;
+    save("seg-00000001", foreign, SEG_HEADER);
+    assert(rs_verify(".") == RS_CORRUPT);
+    assert(rs_open_ex(".", &o, &s) == RS_CORRUPT && !s);
+    assert(load("seg-00000001", check, sizeof check) == SEG_HEADER &&
+           !memcmp(check, foreign, SEG_HEADER));
+    raw("seg-00000001", old, SEG_HEADER);
+    raw(next, extra, dense ? 17 : SEG_HEADER);
+    OK(rs_verify("."));
+    assert(!access(next, F_OK));
     OK(rs_open_ex(".", &o, &s));
+    assert(access(next, F_OK));
     assert(access("seg-00000001", F_OK));
     assert(load("CURRENT", p, sizeof p) == 92 && !memcmp(p, RSI_FORMAT_TAG "04", 8));
     assert(rsi_u32(p + 84) == high - 1);

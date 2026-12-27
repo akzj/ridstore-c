@@ -185,10 +185,12 @@ static int compare_ids(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+typedef enum { DISCOVER, CHECK_LEGACY, CLEAN_LEGACY } directory_pass;
+
 /* Legacy manifests explicitly exclude retired files. In 04, enumerate
  * actual IDs, never allocate or probe the gaps in a retired prefix. */
 static rs_result enumerate(segment_directory *segments, memory_budget *budget, int directory,
-                           uint32_t cut, uint32_t witness, bool legacy) {
+                           uint32_t cut, uint32_t witness, directory_pass pass, uint32_t *highest) {
     int fd = fcntl(directory, F_DUPFD_CLOEXEC, 0);
     if (fd < 0)
         return RS_IO;
@@ -226,7 +228,7 @@ static rs_result enumerate(segment_directory *segments, memory_budget *budget, i
         }
         if (!id)
             continue;
-        if (!legacy) {
+        if (pass == DISCOVER) {
             if (count == capacity) {
                 if (capacity > SIZE_MAX / (2 * sizeof *ids)) {
                     result = RS_NOMEM;
@@ -241,18 +243,31 @@ static rs_result enumerate(segment_directory *segments, memory_budget *budget, i
                 ids = next;
             }
             ids[count++] = id;
-        } else if (id > witness && id - witness > 1) {
-            result = RS_CORRUPT;
-            break;
-        } else if (id < witness && !rsi_segment_find(segments, id) &&
-                   unlinkat(directory, name, 0) && errno != ENOENT) {
-            result = RS_IO;
-            break;
+        } else if (id > witness) {
+            if (id - witness != 1) {
+                result = RS_CORRUPT;
+                break;
+            }
+            if (pass == CHECK_LEGACY)
+                *highest = id;
+        } else if (id < witness && !rsi_segment_find(segments, id)) {
+            if (pass == CHECK_LEGACY) {
+                /* Retired files were once published. Require a complete
+                 * header belonging to this database before removing one. */
+                int old;
+                result = rsi_segment_open_file(directory, segments->format, id, false, &old, NULL);
+                if (result)
+                    break;
+                close(old);
+            } else if (unlinkat(directory, name, 0) && errno != ENOENT) {
+                result = RS_IO;
+                break;
+            }
         }
     }
     if (closedir(dir))
         result = RS_IO;
-    if (!result && !legacy) {
+    if (!result && pass == DISCOVER) {
         if (!count || count > UINT32_MAX)
             result = RS_CORRUPT;
         else
@@ -266,7 +281,8 @@ static rs_result enumerate(segment_directory *segments, memory_budget *budget, i
                 }
                 rsi_segment_append(segments, ids[i], 0);
             }
-            if (ids[count - 1] < witness)
+            *highest = ids[count - 1];
+            if (*highest < witness)
                 result = RS_CORRUPT;
         }
     }
@@ -275,9 +291,11 @@ static rs_result enumerate(segment_directory *segments, memory_budget *budget, i
 }
 
 rs_result rsi_segments_discover(segment_directory *segments, memory_budget *budget, int directory,
-                                uint32_t cut, uint32_t witness) {
-    return enumerate(segments, budget, directory, cut, witness, false);
+                                uint32_t cut, uint32_t witness, uint32_t *highest) {
+    *highest = witness;
+    directory_pass pass = segments->format->legacy_manifest ? CHECK_LEGACY : DISCOVER;
+    return enumerate(segments, budget, directory, cut, witness, pass, highest);
 }
 rs_result rsi_segments_cleanup_legacy(segment_directory *segments, int directory, uint32_t active) {
-    return enumerate(segments, NULL, directory, 0, active, true);
+    return enumerate(segments, NULL, directory, 0, active, CLEAN_LEGACY, NULL);
 }

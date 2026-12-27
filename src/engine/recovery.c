@@ -289,13 +289,15 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         (!rsi_budget_reserve_buffer(&s->budget, rsi_log_buffer_size(s)) ||
          !rsi_budget_reserve_buffer(&s->budget, rsi_commit_payload(s->format.max_changes))))
         return RS_NOMEM;
-    if (!s->format.legacy_manifest) {
-        e = rsi_segments_discover(&s->segments, &s->budget, s->dir, s->index.base.cut >> 32,
-                                  s->log.seg);
-        if (e)
-            return e;
-    }
-    uint32_t highest = s->segments.entries[s->segments.count - 1].id;
+    uint32_t highest;
+    e = rsi_segments_discover(&s->segments, &s->budget, s->dir, s->index.base.cut >> 32,
+                              s->log.seg, &highest);
+    /* Legacy manifests omit uninstalled successors. Check before replay
+     * can truncate the active tail. For 04 the seal chain decides. */
+    if (!e && s->format.legacy_manifest && highest > s->log.seg)
+        e = check_orphan(s, highest);
+    if (e)
+        return e;
     e = recover_segments(s);
     if (e)
         return e;
@@ -316,7 +318,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         return e;
     if (unlinkat(s->dir, "CURRENT.tmp", 0) && errno != ENOENT)
         return RS_IO;
-    if (highest > s->log.seg || (s->format.legacy_manifest && s->log.seg < UINT32_MAX)) {
+    if (highest > s->log.seg) {
         char path[32];
         rsi_segment_name(path, s->log.seg + 1);
         if (unlinkat(s->dir, path, 0) && errno != ENOENT)
