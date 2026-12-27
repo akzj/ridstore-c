@@ -36,11 +36,13 @@ static _Thread_local uint64_t started;
 static struct {
     uint64_t drains, encode, append, copies, admission, write_ns, reads, writes, bytes;
     uint64_t submit, finish, notify, signals, signal_ns;
+    uint64_t full_windows, full_budgets, fence_ns;
     _Atomic uint64_t sync_ns, syncs;
 } writer;
 static _Atomic bool measuring;
 void rs_test_point(const char *p) {
     static bool copying_put;
+    static uint64_t fence_start; /* Writer only */
     /* Only the busy Writer owns these counters. The Flusher also signals
      * replies, so scope signal timing to this thread's notification loop. */
     static _Thread_local uint64_t submit, finish, notify, signal_start;
@@ -75,7 +77,15 @@ void rs_test_point(const char *p) {
             writer.copies++;
         } else if (!strcmp(p, "space-end"))
             writer.admission += NS() - started;
-        else if (!strcmp(p, "submit-start"))
+        else if (!strcmp(p, "commit-window-full")) {
+            writer.full_windows++;
+            fence_start = NS();
+        } else if (!strcmp(p, "commit-budget-full")) {
+            writer.full_budgets++;
+            fence_start = NS();
+        } else if (!strcmp(p, "group-replied")) {
+            writer.fence_ns += NS() - fence_start;
+        } else if (!strcmp(p, "submit-start"))
             submit = NS();
         else if (!strcmp(p, "submit-end"))
             writer.submit += NS() - submit;
@@ -409,6 +419,8 @@ int main(int argc, char **argv) {
     printf(",%.2f,%.2f,%.2f,%.2f,%.1f", writer.submit * pct, writer.finish * pct,
            writer.notify * pct, 100. * writer.signals / count,
            writer.signals ? (double)writer.signal_ns / writer.signals : 0.);
+    printf(",%llu,%llu,%.2f", (unsigned long long)writer.full_windows,
+           (unsigned long long)writer.full_budgets, writer.fence_ns * pct);
 #endif
     printf(",%zu,%llu,%llu", o.mapping_cache_bytes,
            (unsigned long long)(after.mapping_hits - before.mapping_hits),

@@ -235,3 +235,7 @@ make -s writer-profile WRITER_ARGS="--bytes 64 --threads 1 8 32 --batch 1 10 100
 `--depth 0` 使用同步提交，正数指定每个生产者连续提交多少个独立 Batch 后统一等待。末组可不足指定数量。每个 Batch 的延迟截至整组等待返回，包含等待后续请求的时间。异步模式的 busy_signal_coverage_pct 仍以提交数为分母，多条应答共享一次唤醒，因此不再代表经过该路径的提交比例。
 
 为避免基准自身耗尽 Batch 句柄，脚本限制深度乘线程数不超过默认 256。mixed 每次提交后立即读回，只支持深度 0 或 1。详见[语义和实测](async-commit.md)。
+
+## 容量引起的同步屏障
+
+profile 模式的 window_fences 统计暂存提交数已到上限时再次提交的次数。budget_fences 统计槽位仍有空余但下一批的编码空间或增量表余量不足的次数。两个条件同时成立时只计入前者。capacity_fence_pct 统计这些屏障的总耗时占计时窗口的百分比，已包含在 submit_pct 中。屏障可能包含写出、等待同步、发布与通知，也可能在没有待提交记录时直接返回，次数不能当作 fsync 次数。参见[待发布窗口](commit-window.md)。

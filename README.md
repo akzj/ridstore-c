@@ -1,6 +1,6 @@
 # ridstore-c
 
-[异步提交和批量等待](docs/async-commit.md) 支持连续提交多个独立 Batch，按提交顺序一次收取结果。同步 rs_commit 仍可直接使用。
+[异步提交和批量等待](docs/async-commit.md) 支持连续提交多个独立 Batch，按提交顺序一次收取结果。同步 rs_commit 仍可直接使用。[待发布窗口](docs/commit-window.md)按并发 Batch 数和修改项预算确定，默认容纳 256 次提交。
 
 [普通写入与实测](docs/blind-writes.md) 已改为按提交顺序覆盖。删除后可再次 Put，需要防止并发覆盖时使用 rs_expect。后台 GC 可[独立启停](docs/gc-policy.md)。rs_stats.live_records 已移除，精确计数改用 rs_count_live，请重新编译应用。
 

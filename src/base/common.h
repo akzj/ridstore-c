@@ -8,7 +8,13 @@
 #include <sys/types.h>
 #include <string.h>
 
-enum { COMMIT_GROUP_LIMIT = 128 };
+/* Stage one full wave of open batches, bounded by the encoded change
+ * budget. Every staged commit contains at least one change. */
+enum {
+    COMMIT_GROUP_LIMIT = RIDSTORE_MAX_BATCHES < RIDSTORE_MAX_BATCH_MUTATIONS
+                             ? RIDSTORE_MAX_BATCHES
+                             : RIDSTORE_MAX_BATCH_MUTATIONS
+};
 
 #ifdef RS_TESTING
 void rs_test_point(const char *where);

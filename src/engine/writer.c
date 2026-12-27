@@ -12,6 +12,8 @@
 static rs_result stage(rs_store *s, rs_batch *b, reply *ack) {
     size_t n = rsi_batch_size(b);
     if (!rsi_commit_fits(s, n)) {
+        rs_test_point(rsi_commit_count(s) == COMMIT_GROUP_LIMIT ? "commit-window-full"
+                                                                : "commit-budget-full");
         rsi_publication_fence(s);
         rs_test_point("group-replied");
         if (s->failed)

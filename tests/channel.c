@@ -23,7 +23,7 @@ static atomic_uint paused_pages;
 static atomic_bool release_pages, installing, pause_before_root, before_root;
 static atomic_bool pause_write, at_write, fail_write;
 static atomic_bool hold, paused, fail_sync, stop_after_group, group_replied;
-static atomic_uint lookups, sorts, pages;
+static atomic_uint lookups, sorts, pages, full_windows;
 static atomic_bool gate, candidate, missed, hold_candidate;
 static atomic_uint permit;
 static atomic_uint writes, syncs, checks, drains;
@@ -97,6 +97,8 @@ void rs_test_point(const char *where) {
         installing = true;
     if (!strcmp(where, "commit-lookup"))
         lookups++;
+    if (!strcmp(where, "commit-window-full"))
+        full_windows++;
     if (!strcmp(where, "commit-sort"))
         sorts++;
     if (!strcmp(where, "checkpoint-wait"))
@@ -1554,13 +1556,27 @@ static void async_results(rs_store *s, uint64_t id) {
     enum { N = COMMIT_GROUP_LIMIT + 1 };
     rs_commit_result many[N];
     assert(!rs_commit_group_create(s, N, &g));
+    /* Stop the first sync so no prefix can free slots. Wait for recycling
+     * before opening the extra handle, even on a slow Writer. */
+    full_windows = syncs = permit = 0;
+    gate = true;
     for (unsigned i = 0; i < N; i++) {
+        if (i == COMMIT_GROUP_LIMIT) {
+            while (!syncs || stats(s).queued_bytes)
+                tick();
+            assert(!full_windows && !stats(s).open_batches);
+            assert(stats(s).commit_seq == seq && read_id(s, id, NULL) == old + 4);
+        }
         rs_batch *b;
         assert(!rs_begin(s, &b));
         assert(!rs_put(b, id, &old, sizeof old));
         assert(!rs_commit_async(b, g));
     }
+    while (!full_windows)
+        tick();
+    gate = false;
     assert(!rs_commit_wait(g, many, N, &n) && n == N);
+    assert(full_windows == 1 && read_id(s, id, NULL) == old);
     for (size_t i = 0; i < n; i++)
         assert(!many[i].result && many[i].commit_seq == ++seq);
     rs_batch *b;
