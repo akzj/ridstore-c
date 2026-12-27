@@ -25,13 +25,15 @@ void rsi_wait_for_snapshot_locked(rs_store *s) {
 
 /* GC has verified that no live or pending address points to exclude.
  * Build a durable root without that dependency. Never mutate the directory. */
-static rs_result checkpoint(rs_store *s, uint32_t exclude) {
+static rs_result checkpoint(rs_store *s, uint32_t exclude, bool reuse_only) {
     rsi_wait_for_snapshot_locked(s);
     if (rsi_failed(s))
         return RS_IO;
     /* Even a superseded post-cut Commit can replay a pre-cut PUT. */
     if (exclude && exclude < (s->index.base.cut >> 32) && s->index.seq == s->index.base.covered)
         return RS_OK;
+    if (reuse_only)
+        return RS_NO_SPACE;
     if (s->index.base.generation == UINT64_MAX)
         return RS_LIMIT;
     uint64_t bytes = rsi_backend_bytes(&s->index.base, s->index.active.used);
@@ -93,13 +95,13 @@ static rs_result checkpoint(rs_store *s, uint32_t exclude) {
 }
 
 rs_result rsi_checkpoint_locked(rs_store *s) {
-    return checkpoint(s, 0);
+    return checkpoint(s, 0, false);
 }
 
-rs_result rsi_checkpoint_exclude_locked(rs_store *s, uint32_t id) {
+rs_result rsi_checkpoint_exclude_locked(rs_store *s, uint32_t id, bool reuse_only) {
     if (!id || id >= s->log.seg)
         return RS_INVALID;
-    return checkpoint(s, id);
+    return checkpoint(s, id, reuse_only);
 }
 
 rs_result rs_checkpoint(rs_store *s) {

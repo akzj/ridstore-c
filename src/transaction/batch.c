@@ -91,7 +91,7 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode) {
          * consume a slot, even when rotation temporarily drops state. */
         pthread_mutex_unlock(&reg->mutex);
         uint64_t high;
-        e = rsi_reserve_bids(s, &high);
+        e = rsi_reserve_bids(s, mode == BEGIN_GC, &high);
         pthread_mutex_lock(&reg->mutex);
         if (e)
             goto done;
@@ -221,11 +221,12 @@ static rs_result change(rs_batch *b, uint64_t id, record_payload data, size_t le
         if (e)
             return e;
     }
+    uint64_t put_bytes = del ? 0 : rsi_span(PUT, (uint32_t)len);
+    rs_result admission = rsi_admit_change(s, sample, b->relocation, put_bytes);
+    if (admission)
+        return admission;
     uint64_t a = 0;
     if (!del) {
-        rs_result admission = rsi_admit_put(s, sample, b->relocation, (uint32_t)len);
-        if (admission)
-            return admission;
         rs_result e = rsi_append(s, (record){PUT, (uint32_t)len, b->id, id}, data, false, &a);
         if (e)
             return e;
@@ -244,8 +245,8 @@ rs_result rsi_batch_put(rs_batch *b, uint64_t id, record_payload p, size_t n,
                         struct space_sample *sample) {
     return change(b, id, p, n, false, sample);
 }
-rs_result rsi_batch_delete(rs_batch *b, uint64_t id) {
-    return change(b, id, (record_payload){0}, 0, true, NULL);
+rs_result rsi_batch_delete(rs_batch *b, uint64_t id, space_sample *sample) {
+    return change(b, id, (record_payload){0}, 0, true, sample);
 }
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
     size_t k = lookup(b->s, &b->guards, b->conditions, sizeof(entry), b->checks, id);
@@ -322,7 +323,16 @@ void rsi_batch_finish(rs_batch *b, rs_result result) {
 rs_result rsi_batch_abort(rs_batch *b) {
     if (!b)
         return RS_INVALID;
-    rs_result e = rsi_append(b->s, (record){ABORT, 0, b->id, 0}, (record_payload){0}, false, NULL);
+    /* A denied first MOVE has no staged address and no external owner.
+     * Retrying it must not fill the log with internal Abort markers. */
+    if (b->relocation && !b->count) {
+        recycle(b);
+        return RS_OK;
+    }
+    rs_result e = rsi_failed(b->s) ? RS_IO : rsi_admit_control(b->s, b->relocation, ABORT);
+    if (!e)
+        e = rsi_append(b->s, (record){ABORT, 0, b->id, 0}, (record_payload){0}, false, NULL);
+    /* A missing Abort marker cannot publish a Put. Always release the batch. */
     rsi_remember(b->s, b->id, 0);
     recycle(b);
     return e;

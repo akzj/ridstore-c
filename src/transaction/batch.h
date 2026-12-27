@@ -22,7 +22,7 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode);
 rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first);
 rs_result rsi_batch_put(rs_batch *b, uint64_t id, record_payload p, size_t n,
                         struct space_sample *sample);
-rs_result rsi_batch_delete(rs_batch *b, uint64_t id);
+rs_result rsi_batch_delete(rs_batch *b, uint64_t id, struct space_sample *sample);
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t expected);
 rs_result rsi_batch_abort(rs_batch *b);
 void rsi_batch_finish(rs_batch *b, rs_result result);

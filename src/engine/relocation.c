@@ -26,6 +26,9 @@ static rs_result finish_moves(rs_batch **pending, rs_result status) {
     if (status || !rsi_batch_size(b)) {
         rs_result e = rsi_channel_call(rsi_batch_store(b), (request){.op = CANCEL, .batch = b},
                                        NULL, NULL, NULL);
+        /* A denied Abort marker must not disguise a source read error. */
+        if (status && e == RS_NO_SPACE)
+            return status;
         return e ? e : status;
     }
     rs_test_point("before-relocation-commit");

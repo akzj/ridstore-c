@@ -967,12 +967,10 @@ static void background(void) {
     check(s, 2, "old");
     OK(rs_close(s));
     OK(rs_verify("auto"));
+    o.maintenance_ms = 0;
     o.reserve_bytes = UINT64_MAX;
     OK(rs_open_ex("auto", &o, &s));
-    OK(rs_begin(s, &b));
-    OK(rs_put(b, 2, "x", 1));
-    assert(rs_batch_wait(b) == RS_NO_SPACE);
-    OK(rs_abort(b));
+    assert(rs_begin(s, &b) == RS_NO_SPACE && !b);
     OK(rs_close(s));
     o.memory_limit = 1;
     assert(rs_open_ex("auto", &o, &s) == RS_NOMEM);

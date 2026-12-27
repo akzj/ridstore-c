@@ -9,7 +9,7 @@
 #include <sys/statvfs.h>
 
 /* A conservative admission check, never an assumption that a later write
- * must succeed. Commit and Abort can use the reserved headroom. */
+ * must succeed. An admitted batch can finish its Commit. */
 static rs_result check_space(rs_store *s, uint64_t keep, uint64_t need, uint64_t *usable) {
     struct statvfs st;
     rs_test_point("space-start");
@@ -35,9 +35,17 @@ rs_result rsi_space(rs_store *s, bool maintenance, uint64_t bytes) {
     return check_space(s, maintenance ? 0 : s->space.reserve, bytes, &unused);
 }
 
-rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint32_t len) {
+/* RESERVE and ABORT can grow the log even without any accepted changes. */
+rs_result rsi_admit_control(rs_store *s, bool relocation, uint32_t type) {
+    uint64_t keep = relocation ? s->options.gc_reserve_bytes : s->space.reserve;
+    uint64_t need = s->log.buffered + rsi_span(type, 0) + SEAL_BYTES + 8192;
+    uint64_t unused;
+    return check_space(s, keep, need, &unused);
+}
+
+rs_result rsi_admit_change(rs_store *s, space_sample *sample, bool relocation, uint64_t put_bytes) {
     uint64_t changes = s->index.active.used + s->index.frozen.used + s->format.max_changes;
-    uint64_t need = rsi_span(PUT, len) + s->log.buffered +
+    uint64_t need = put_bytes + s->log.buffered +
                     rsi_backend_bytes(&s->index.base, changes) + CURRENT_BYTES + SEAL_BYTES + 8192 +
                     16ull * s->format.max_changes;
     if (relocation) {
@@ -46,9 +54,9 @@ rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint
         return check_space(s, s->options.gc_reserve_bytes, need, &unused);
     }
 
-    /* Buffered bytes are charged on every Put. Any write, rotation or snapshot
+    /* Buffered bytes are charged on every change. Any write, rotation or snapshot
      * installation invalidates the estimate. A concurrent builder can consume
-     * space independently, so sample each Put while it runs. */
+     * space independently, so sample each change while it runs. */
     if (sample->remaining && !s->maintenance.building && sample->writes == s->log.writes &&
         sample->segment == s->log.seg && sample->generation == s->index.base.generation &&
         need <= sample->ceiling) {

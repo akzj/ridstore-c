@@ -17,6 +17,7 @@ rs_result rsi_recovery_open(rs_store *s, bool create);
 void rsi_wait_for_snapshot_locked(rs_store *s);
 rs_result rsi_checkpoint_locked(rs_store *s);
 /* GC only, maintenance.serial held. Source must be sealed, unpinned and empty.
- * Success proves replay and the durable Mapping no longer need this file. */
-rs_result rsi_checkpoint_exclude_locked(rs_store *s, uint32_t id);
+ * Success proves replay and the durable Mapping no longer need this file.
+ * reuse_only forbids building a new root if the proof changed during GC. */
+rs_result rsi_checkpoint_exclude_locked(rs_store *s, uint32_t id, bool reuse_only);
 #endif

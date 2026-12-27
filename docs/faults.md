@@ -6,7 +6,8 @@
 
 | 场景 | 本轮观测 | 处理方式 |
 | --- | --- | --- |
-| Put 空间预检未通过 | 入队成功，Wait 和 Commit 返回 `RS_NO_SPACE` | 结束该批，释放空间后用新批次重试 |
+| Put 或 Delete 空间预检未通过 | 入队成功，Wait 和 Commit 返回 `RS_NO_SPACE` | 结束该批，释放空间后用新批次重试 |
+| 发号扩展或 Abort 标记空间不足 | 对应调用返回 `RS_NO_SPACE` | 发号可重试，Abort 已消费句柄，参见[低空间处理](space.md) |
 | Get 在缓存未命中时遇到 `EMFILE` | `RS_IO`，释放描述符压力后读回成功 | 可以在原句柄重试该次读取 |
 | 提交前分配 Delta 失败 | `RS_NOMEM`，没有发布修改 | 原句柄可用，Commit 已消费该批 |
 | 检查点分配目录或 Delta 失败 | 冻结前返回 `RS_NOMEM` | 可在原句柄继续写入 |

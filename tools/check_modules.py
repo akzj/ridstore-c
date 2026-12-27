@@ -28,7 +28,7 @@ allowed = {
     "delta": "budget",
     "mapping": "delta budget codec snapshot",
     "index": "segment codec log mapping snapshot",
-    "allocator": "log",
+    "allocator": "log admission",
     "history": "budget",
     "commit": "budget codec mapping index log segment history",
     "batch": "allocator admission budget commit log segment history",

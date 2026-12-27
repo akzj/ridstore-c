@@ -54,7 +54,7 @@ typedef struct {
     size_t memory_limit;          /* bytes of engine heap per store */
     size_t queue_bytes;           /* Ring capacity including descriptors and alignment */
     size_t buffer_bytes;          /* append buffer, rounded up to fit one record */
-    uint64_t reserve_bytes;       /* keep free when accepting new puts */
+    uint64_t reserve_bytes;       /* headroom for maintenance, checked on business log admission */
     uint32_t flush_ms;            /* maximum buffering delay before write, not sync */
     uint32_t maintenance_ms;      /* zero disables periodic maintenance */
     uint32_t disable_segment_gc; /* nonzero disables automatic GC, not checkpoints */
@@ -81,7 +81,8 @@ rs_result rs_close(rs_store *s);
  * *size is capacity on entry, required size on OK or SMALL. Token is optional. */
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *size, rs_token *token);
 /* Opens a handle without waiting for earlier mutations or taking a snapshot.
- * May wait for durable BatchID reservation. RS_BUSY if all slots are in use. */
+ * May wait for durable BatchID reservation. Refilling can return RS_NO_SPACE.
+ * RS_BUSY if all slots are in use. */
 rs_result rs_begin(rs_store *s, rs_batch **out);
 typedef enum {
     RS_BATCH_OPEN,
@@ -125,7 +126,9 @@ rs_result rs_delete(rs_batch *b, uint64_t id);
 rs_result rs_expect(rs_batch *b, uint64_t id, const rs_token *token);
 /* Await earlier operations without committing or forcing a disk flush. */
 rs_result rs_batch_wait(rs_batch *b);
-/* Both consume the batch even on error. UNKNOWN requires reopening the store. */
+/* Both consume the batch even on error. UNKNOWN requires reopening the store.
+ * Abort releases pending writes even if its marker is denied with RS_NO_SPACE.
+ * In that case a later reopen may report the batch as EXPIRED. */
 rs_result rs_commit(rs_batch *b, uint64_t *seq);
 rs_result rs_abort(rs_batch *b);
 

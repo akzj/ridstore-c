@@ -40,6 +40,7 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
         return rsi_batch_begin(s, &j->ack->batch,
                                j->op == BEGIN_RELOCATION ? BEGIN_GC : BEGIN_WRITER);
     case CANCEL:
+        sample->remaining = 0;
         return rsi_batch_abort(b);
     default:
         break;
@@ -71,7 +72,7 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
         return e;
     }
     case DELETE_ID:
-        return rsi_batch_delete(b, j->id);
+        return rsi_batch_delete(b, j->id, sample);
     case EXPECT:
         return rsi_batch_expect(b, j->id, j->arg);
     case BARRIER:
@@ -86,6 +87,8 @@ static void process(rs_store *s, channel_view *view) {
     const request *j;
     while ((j = rsi_channel_next(view))) {
         rs_result e = execute(s, &sample, j, j + 1);
+        if (e)
+            sample.remaining = 0;
         bool submit = j->op == SUBMIT || j->op == WRITE_SUBMIT || j->op == WRITE_SUBMIT_CRC;
         /* A submission consumes the handle even if an earlier operation or
          * its final Put failed. No batch access after finish. */

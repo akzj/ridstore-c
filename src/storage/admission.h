@@ -7,5 +7,7 @@ typedef struct space_sample {
     uint64_t ceiling, writes, generation;
     uint32_t segment, remaining;
 } space_sample;
-rs_result rsi_admit_put(rs_store *s, space_sample *sample, bool relocation, uint32_t len);
+/* Delete adds no PUT, but its Commit and Mapping still consume space. */
+rs_result rsi_admit_change(rs_store *s, space_sample *sample, bool relocation, uint64_t put_bytes);
+rs_result rsi_admit_control(rs_store *s, bool relocation, uint32_t type);
 #endif

@@ -186,6 +186,45 @@ static void watermark(void) {
     OK(rs_close(s));
 }
 
+/* Segment 1 needs relocation. Later segments are empty and already
+ * excluded by the checkpoint. No new log record can be admitted. */
+static void low_space_gc(void) {
+    rs_store *s;
+    rs_options o = options();
+    OK(rs_create_ex("low-space", &o, &s));
+    uint64_t live = put(s, 0, 100, 'A');
+    uint64_t other = put(s, 0, 200, 'B');
+    for (int i = 0; i < 14; i++)
+        put(s, other, 200, 'C');
+    OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    o.reserve_bytes = o.gc_reserve_bytes = UINT64_MAX;
+    OK(rs_open_ex("low-space", &o, &s));
+    rs_stats before, after;
+    OK(rs_status(s, &before));
+    assert(before.sealed_segments >= 2);
+    uint32_t id;
+    for (uint32_t i = 2; i <= before.sealed_segments; i++) {
+        OK(rs_compact(s, &id));
+        assert(id == i);
+    }
+    assert(rs_compact(s, &id) == RS_NO_SPACE && !id);
+    OK(rs_status(s, &after));
+    assert(after.sealed_segments == 1 && !after.checkpoints && !after.open_batches);
+    assert(after.commit_seq == before.commit_seq && after.space_rejections);
+    assert(after.log_bytes < before.log_bytes && after.buffer_writes == 0);
+    read_value(s, live, 100, 'A');
+    read_value(s, other, 200, 'C');
+    OK(rs_close(s));
+    OK(rs_verify("low-space"));
+    o = options();
+    OK(rs_open_ex("low-space", &o, &s));
+    OK(rs_compact(s, &id));
+    assert(id == 1);
+    read_value(s, live, 100, 'A');
+    OK(rs_close(s));
+}
+
 static void pressure(void) {
     rs_store *s;
     rs_options o = options();
@@ -272,6 +311,7 @@ int main(int argc, char **argv) {
     reopen();
     restore_branch(argv[2]);
     watermark();
+    low_space_gc();
     pressure();
     terminal_error();
     reclaim("unlink", "segment-unlink", false);

@@ -252,6 +252,56 @@ static void close_failure(enum fault kind) {
     reopen();
     resume_store('c', false, 2);
 }
+/* A denied operation must never append metadata or poison the store. */
+static void metadata_pressure(void) {
+    fixture();
+    rs_stats before, after;
+    OK(rs_status(s, &before));
+    rs_batch *b = begin();
+    arm(FULL, 1);
+    OK(rs_delete(b, 2));
+    assert(rs_batch_wait(b) == RS_NO_SPACE && disarm());
+    assert(rs_commit(b, NULL) == RS_NO_SPACE);
+    OK(rs_status(s, &after));
+    assert(before.log_bytes == after.log_bytes && before.commit_seq == after.commit_seq);
+    b = begin();
+    uint64_t bid = rs_batch_id(b);
+    OK(rs_put(b, 1, "x", 1));
+    OK(rs_batch_wait(b));
+    OK(rs_status(s, &before));
+    arm(FULL, 1);
+    assert(rs_abort(b) == RS_NO_SPACE && disarm());
+    rs_batch_info info;
+    OK(rs_batch_status(s, bid, &info));
+    assert(info.state == RS_BATCH_ABORTED);
+    OK(rs_status(s, &after));
+    assert(before.log_bytes == after.log_bytes && before.commit_seq == after.commit_seq);
+    audit('c', false, 2);
+    close_store(RS_OK);
+    reopen();
+    OK(rs_batch_status(s, bid, &info));
+    assert(info.state == RS_BATCH_EXPIRED);
+    audit('c', false, 2);
+    OK(rs_status(s, &before));
+    b = NULL;
+    arm(FULL, 1);
+    assert(rs_begin(s, &b) == RS_NO_SPACE && !b && disarm());
+    OK(rs_status(s, &after));
+    assert(before.log_bytes == after.log_bytes);
+    b = begin();
+    OK(rs_status(s, &before));
+    uint64_t id = 42;
+    arm(FULL, 1);
+    assert(rs_allocate(b, &id) == RS_NO_SPACE && id == 42 && disarm());
+    OK(rs_status(s, &after));
+    assert(before.log_bytes == after.log_bytes);
+    OK(rs_allocate(b, &id));
+    assert(id == 1025);
+    OK(rs_abort(b));
+    injections += 4;
+    resume_store('c', false, 2);
+}
+
 static void retryable(void) {
     fixture();
     char c;
@@ -282,6 +332,7 @@ int main(int argc, char **argv) {
     options.flush_ms = 60000;
     options.buffer_bytes = 4096;
     options.max_open_segments = 1;
+    metadata_pressure();
     retryable();
     close_failure(SYNC);
     close_failure(WRITE);
