@@ -4,22 +4,11 @@
 #include "storage/log.h"
 #include <assert.h>
 
-/* Both locks protect transitions so checkpoint waiters can drop state. */
-static void pending(rs_store *s, bool value) {
-    pthread_mutex_lock(&s->control);
-    s->writer.pending = value;
-    if (!value)
-        pthread_cond_broadcast(&s->maintenance.thaw);
-    pthread_mutex_unlock(&s->control);
-}
-
 void rsi_publication_add(rs_store *s, publication *p, reply *ack) {
     unsigned n = rsi_commit_count(s);
     assert(n && n <= COMMIT_GROUP_LIMIT);
     pending_commit *last = p->entries + n - 1;
     if (!ack->rc) {
-        if (n == 1)
-            pending(s, true);
         *last = (pending_commit){rsi_address(s->log.seg, s->log.end), ack};
     } else {
         /* A rejection may depend on a still invisible predecessor. */
@@ -28,8 +17,7 @@ void rsi_publication_add(rs_store *s, publication *p, reply *ack) {
     }
 }
 
-void rsi_publication_collect(rs_store *s, publication *p) {
-    flush_result f = rsi_flusher_collect(s);
+reply *rsi_publication_collect(rs_store *s, publication *p, flush_result f) {
     s->writer.sync_groups = f.groups;
     s->writer.sync_ns = f.ns;
     s->writer.sync_max_ns = f.max_ns;
@@ -47,7 +35,7 @@ void rsi_publication_collect(rs_store *s, publication *p) {
         s->writer.synced_batches += count;
     }
     if (!count)
-        return;
+        return NULL;
     reply *replies = NULL;
     for (unsigned i = 0; i < count; i++) {
         reply *ack = p->entries[i].acks;
@@ -62,8 +50,14 @@ void rsi_publication_collect(rs_store *s, publication *p) {
     }
     memmove(p->entries, p->entries + count, (n - count) * sizeof *p->entries);
     if (count == n)
-        pending(s, false);
-    rsi_channel_notify(s, replies);
+        rsi_snapshot_wake_locked(s);
+    return replies;
+}
+
+/* Fences and errors have to settle replies inside the current drain. */
+static void settle(rs_store *s, publication *p) {
+    flush_result result = rsi_flusher_collect(s);
+    rsi_channel_notify(s, rsi_publication_collect(s, p, result));
 }
 
 void rsi_publication_submit(rs_store *s, publication *p) {
@@ -79,7 +73,7 @@ void rsi_publication_submit(rs_store *s, publication *p) {
         }
     }
     if (s->failed)
-        rsi_publication_collect(s, p);
+        settle(s, p);
 }
 
 void rsi_publication_fence(rs_store *s, publication *p) {
@@ -90,6 +84,6 @@ void rsi_publication_fence(rs_store *s, publication *p) {
     rsi_flusher_wait(s);
     rs_test_point("fence-wait");
     rsi_writer_io_end(s);
-    rsi_publication_collect(s, p);
+    settle(s, p);
     assert(!rsi_commit_count(s));
 }

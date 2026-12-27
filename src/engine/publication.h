@@ -13,7 +13,8 @@ typedef struct {
 } publication;
 
 void rsi_publication_add(rs_store *s, publication *p, reply *ack);
-void rsi_publication_collect(rs_store *s, publication *p);
+/* Caller owns the returned chain until it is handed to Channel once. */
+reply *rsi_publication_collect(rs_store *s, publication *p, flush_result f);
 void rsi_publication_submit(rs_store *s, publication *p);
 void rsi_publication_fence(rs_store *s, publication *p);
 #endif

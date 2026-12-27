@@ -43,8 +43,10 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     request *slot;
     while (!(slot = reserve(s, (size_t)cost))) {
         w->waits++;
+        w->blocked++;
         rs_test_point("queue-wait");
         pthread_cond_wait(&w->space, &s->control);
+        w->blocked--;
         rs_test_point("queue-resume");
     }
     *slot = req;
@@ -64,26 +66,6 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     }
     pthread_mutex_unlock(&s->control);
     return rc;
-}
-
-/* False means shutdown. An empty view means the append timer expired or a sync completed. */
-bool rsi_channel_take(rs_store *s, channel_view *view, const struct timespec *deadline) {
-    writer_state *w = &s->writer;
-    pthread_mutex_lock(&s->control);
-    while (!w->queued && !w->stop && !w->completion) {
-        if (!deadline)
-            pthread_cond_wait(&w->ready, &s->control);
-        else if (pthread_cond_timedwait(&w->ready, &s->control, deadline) == ETIMEDOUT)
-            break;
-    }
-    *view = (channel_view){.ring = w->ring,
-                           .cursor = w->head,
-                           .wrap = w->wrap,
-                           .available = w->queued_bytes,
-                           .completion = w->completion};
-    bool run = w->queued || !w->stop;
-    pthread_mutex_unlock(&s->control);
-    return run;
 }
 
 /* Walk the frozen extent without reading a moving producer tail. */
@@ -115,9 +97,11 @@ void rsi_channel_notify(rs_store *s, reply *acks) {
     pthread_mutex_unlock(&s->control);
 }
 
-void rsi_channel_release(rs_store *s, channel_view *view) {
-    writer_state *w = &s->writer;
-    pthread_mutex_lock(&s->control);
+static void release_locked(writer_state *w, channel_view *view) {
+    notify_locked(view->acks);
+    view->acks = NULL;
+    if (!view->available)
+        return;
     w->queued -= view->count;
     w->queued_bytes -= view->used;
     assert(view->used == view->available);
@@ -130,9 +114,37 @@ void rsi_channel_release(rs_store *s, channel_view *view) {
         w->head = w->wrap = 0;
     if (!w->queued)
         w->head = w->tail = 0;
-    notify_locked(view->acks);
-    view->acks = NULL;
-    pthread_cond_broadcast(&w->space);
+    if (w->blocked)
+        pthread_cond_broadcast(&w->space);
+}
+
+/* False means shutdown. An empty view means the append timer expired or a sync completed. */
+bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec *deadline) {
+    writer_state *w = &s->writer;
+    pthread_mutex_lock(&s->control);
+    release_locked(w, view);
+    while (!w->queued && !w->stop && !w->completion) {
+        if (!deadline)
+            pthread_cond_wait(&w->ready, &s->control);
+        else if (pthread_cond_timedwait(&w->ready, &s->control, deadline) == ETIMEDOUT)
+            break;
+    }
+    *view = (channel_view){.ring = w->ring,
+                           .cursor = w->head,
+                           .wrap = w->wrap,
+                           .available = w->queued_bytes,
+                           .completion = w->completion};
+    if (view->completion)
+        view->result = rsi_flusher_collect_locked(s);
+    bool run = w->queued || !w->stop;
+    pthread_mutex_unlock(&s->control);
+    return run;
+}
+
+void rsi_channel_release(rs_store *s, channel_view *view) {
+    pthread_mutex_lock(&s->control);
+    release_locked(&s->writer, view);
+    *view = (channel_view){0};
     pthread_mutex_unlock(&s->control);
 }
 

@@ -1,6 +1,7 @@
 #ifndef RIDSTORE_PRIVATE_CHANNEL_H
 #define RIDSTORE_PRIVATE_CHANNEL_H
 #include "engine/internal.h"
+#include "storage/flusher.h"
 
 typedef enum {
     BEGIN,
@@ -41,7 +42,8 @@ typedef struct {
     size_t cursor, wrap;
     size_t available, used, count;
     reply *acks;
-    bool completion;
+    bool completion; /* result is valid only for this snapshot. */
+    flush_result result;
 } channel_view;
 
 static inline uint64_t rsi_request_bytes(uint32_t len) {
@@ -56,7 +58,9 @@ void rsi_channel_destroy(rs_store *s);
 rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch **out,
                            uint64_t *value);
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload);
-bool rsi_channel_take(rs_store *s, channel_view *view, const struct timespec *deadline);
+/* Start with a zeroed view. Each advance returns the previous range and
+ * replies before waiting for and taking the next snapshot under one lock. */
+bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec *deadline);
 void rsi_channel_notify(rs_store *s, reply *acks);
 void rsi_channel_release(rs_store *s, channel_view *view);
 #endif

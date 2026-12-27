@@ -32,22 +32,28 @@ struct rs_store {
     bool failed, verify;
 };
 
+/* State protects all checkpoint predicates and the waiter count. A waiter
+ * takes control before dropping state, so a wake cannot pass its cond_wait. */
+static inline void rsi_snapshot_wake_locked(rs_store *s) {
+    if (!s->maintenance.waiters)
+        return;
+    pthread_mutex_lock(&s->control);
+    pthread_cond_broadcast(&s->maintenance.thaw);
+    pthread_mutex_unlock(&s->control);
+}
+
 /* Single Writer only. A new checkpoint must not take a cut while a
  * partially staged group is exposed. Existing builders are independent:
  * their cut predates this group and they can still replace the root. */
 static inline void rsi_writer_io_begin(rs_store *s) {
-    pthread_mutex_lock(&s->control);
     s->writer.io_active = true;
-    pthread_mutex_unlock(&s->control);
     rs_test_point("writer-lock-end");
     pthread_rwlock_unlock(&s->lock);
 }
 static inline void rsi_writer_io_end(rs_store *s) {
     pthread_rwlock_wrlock(&s->lock);
     rs_test_point("writer-lock-start");
-    pthread_mutex_lock(&s->control);
     s->writer.io_active = false;
-    pthread_cond_broadcast(&s->maintenance.thaw);
-    pthread_mutex_unlock(&s->control);
+    rsi_snapshot_wake_locked(s);
 }
 #endif

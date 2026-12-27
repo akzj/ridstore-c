@@ -4,6 +4,7 @@
 #include "mapping/backend.h"
 #include "mapping/mapping.h"
 #include "engine/runtime.h"
+#include "transaction/commit.h"
 #include "storage/manifest.h"
 #include "storage/log.h"
 #include "base/io.h"
@@ -13,18 +14,15 @@
 /* Enter and return holding the state write lock. Release the lock while waiting
  * so a builder can install its manifest or the writer can publish its group. */
 void rsi_wait_for_snapshot_locked(rs_store *s) {
-    while ((s->maintenance.building || s->writer.io_active || s->writer.pending) && !s->failed) {
+    while ((s->maintenance.building || s->writer.io_active || rsi_commit_count(s)) && !s->failed) {
         s->maintenance.waiters++;
         pthread_mutex_lock(&s->control);
         pthread_rwlock_unlock(&s->lock);
         rs_test_point("checkpoint-wait");
-        while (s->maintenance.building || s->writer.io_active || s->writer.pending)
-            pthread_cond_wait(&s->maintenance.thaw, &s->control);
+        pthread_cond_wait(&s->maintenance.thaw, &s->control);
         pthread_mutex_unlock(&s->control);
         pthread_rwlock_wrlock(&s->lock);
         s->maintenance.waiters--;
-        if (s->failed)
-            return;
     }
 }
 
@@ -74,9 +72,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
         return RS_IO;
     }
     rsi_mapping_freeze(&s->index);
-    pthread_mutex_lock(&s->control);
     s->maintenance.building = true;
-    pthread_mutex_unlock(&s->control);
     pthread_rwlock_unlock(&s->lock);
     rs_test_point("frozen");
     uint64_t started = rsi_now_ns();
@@ -90,10 +86,8 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     }
     bool root_locked = !e;
     pthread_rwlock_wrlock(&s->lock);
-    pthread_mutex_lock(&s->control);
     s->maintenance.building = false;
-    pthread_cond_broadcast(&s->maintenance.thaw);
-    pthread_mutex_unlock(&s->control);
+    rsi_snapshot_wake_locked(s);
     if (s->failed)
         e = RS_IO;
 

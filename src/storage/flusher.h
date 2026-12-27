@@ -11,5 +11,7 @@ void *rsi_flusher_main(void *arg);
 void rsi_flusher_stop(rs_store *s);
 void rsi_flusher_request(rs_store *s, int fd, uint64_t target);
 rs_result rsi_flusher_wait(rs_store *s);
+/* Take the completion in the same critical section as the FIFO snapshot. */
+flush_result rsi_flusher_collect_locked(rs_store *s);
 flush_result rsi_flusher_collect(rs_store *s);
 #endif

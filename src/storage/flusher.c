@@ -31,9 +31,11 @@ void *rsi_flusher_main(void *arg) {
             if (ns > f->max_ns)
                 f->max_ns = ns;
         }
+        if (!s->writer.completion && !s->writer.queued)
+            pthread_cond_signal(&s->writer.ready);
         s->writer.completion = true;
-        pthread_cond_signal(&s->writer.ready);
-        pthread_cond_broadcast(&f->done);
+        if (f->waiting && (f->failed || f->requested == f->durable))
+            pthread_cond_signal(&f->done);
     }
     pthread_mutex_unlock(&s->control);
     return NULL;
@@ -44,27 +46,39 @@ void rsi_flusher_request(rs_store *s, int fd, uint64_t target) {
     pthread_mutex_lock(&s->control);
     assert(target > f->requested);
     assert(f->requested == f->durable || f->fd == fd);
+    if (f->requested == f->durable)
+        pthread_cond_signal(&f->kick);
     f->requested = target;
     f->fd = fd;
-    pthread_cond_signal(&f->kick);
     pthread_mutex_unlock(&s->control);
 }
 
 rs_result rsi_flusher_wait(rs_store *s) {
     flusher_state *f = &s->flusher;
     pthread_mutex_lock(&s->control);
-    while (!f->failed && f->requested != f->durable)
+    /* Only the descriptor owner can wait. Checkpoint cuts exclude pending
+     * commits, and close joins the Writer before draining the log. */
+    while (!f->failed && f->requested != f->durable) {
+        assert(!f->waiting);
+        f->waiting = true;
         pthread_cond_wait(&f->done, &s->control);
+        f->waiting = false;
+    }
     rs_result e = f->failed ? RS_IO : RS_OK;
     pthread_mutex_unlock(&s->control);
     return e;
 }
 
-flush_result rsi_flusher_collect(rs_store *s) {
-    pthread_mutex_lock(&s->control);
+flush_result rsi_flusher_collect_locked(rs_store *s) {
     flusher_state *f = &s->flusher;
     flush_result result = {f->durable, f->groups, f->ns, f->max_ns, f->failed};
     s->writer.completion = false;
+    return result;
+}
+
+flush_result rsi_flusher_collect(rs_store *s) {
+    pthread_mutex_lock(&s->control);
+    flush_result result = rsi_flusher_collect_locked(s);
     pthread_mutex_unlock(&s->control);
     return result;
 }

@@ -7,9 +7,9 @@ typedef struct {
     size_t head, tail, wrap; /* Under control, includes the Writer-owned prefix. */
     pthread_t thread;
     pthread_cond_t ready, space;
-    size_t queued, queued_bytes;
+    size_t queued, queued_bytes, blocked;
     uint64_t waits, sync_groups, synced_batches, sync_ns, sync_max_ns;
-    bool stop, io_active, pending, completion;
+    bool stop, io_active, completion;
 } writer_state;
 typedef struct {
     pthread_t thread;

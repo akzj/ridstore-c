@@ -912,10 +912,22 @@ static void ring_test(void) {
     const size_t slot = (size_t)rsi_request_bytes(1);
     s.options.queue_bytes = slot * 4 + 3;
     assert(!rsi_channel_init(&s));
-    channel_view v;
+    /* A completion alone must make progress. A second completion racing
+     * a queued request must survive retirement of the first view. */
+    channel_view v = {0};
+    s.flusher.durable = 10;
+    s.writer.completion = true;
+    assert(rsi_channel_advance(&s, &v, NULL));
+    assert(!v.available && v.completion && v.result.durable == 10 && !s.writer.completion);
+    reply ack = {.ready = PTHREAD_COND_INITIALIZER};
+    v.acks = &ack;
+    s.flusher.durable = 20;
+    s.writer.completion = true;
     for (unsigned i = 1; i <= 3; i++)
         assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 1}, "x"));
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
+    assert(ack.done && !v.acks && v.completion && v.result.durable == 20);
+    assert(!pthread_cond_destroy(&ack.ready));
     assert(!rsi_channel_send(&s, (request){.id = 4, .op = WRITE, .len = 1}, "y"));
     assert(s.writer.queued_bytes == slot * 4);
     for (unsigned i = 1; i <= 3; i++) {
@@ -923,14 +935,13 @@ static void ring_test(void) {
         assert(q && q->id == i && *(const char *)(q + 1) == 'x');
     }
     assert(!rsi_channel_next(&v));
-    rsi_channel_release(&s, &v);
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
+    assert(!v.completion && !v.acks);
     for (unsigned i = 5; i <= 7; i++)
         assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 1}, "z"));
     const request *q = rsi_channel_next(&v);
     assert(q && q->id == 4 && *(const char *)(q + 1) == 'y' && !rsi_channel_next(&v));
-    rsi_channel_release(&s, &v);
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
     for (unsigned i = 5; i <= 7; i++) {
         q = rsi_channel_next(&v);
         assert(q && q->id == i && *(const char *)(q + 1) == 'z');
@@ -941,13 +952,13 @@ static void ring_test(void) {
      * append to the second range during processing belongs to the next. */
     for (unsigned i = 1; i <= 3; i++)
         assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = i, .len = 1}, "a"));
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
     assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = 4, .len = 1}, "b"));
     while (rsi_channel_next(&v)) {
     }
     rsi_channel_release(&s, &v);
     assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = 5, .len = 1}, "c"));
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
     assert(!rsi_channel_send(&s, (request){.op = WRITE, .id = 6, .len = 1}, "d"));
     for (unsigned i = 4; i <= 5; i++) {
         q = rsi_channel_next(&v);
@@ -956,7 +967,7 @@ static void ring_test(void) {
     assert(!rsi_channel_next(&v));
     rsi_channel_release(&s, &v);
     assert(s.writer.queued == 1 && s.writer.queued_bytes == slot);
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
     q = rsi_channel_next(&v);
     assert(q && q->id == 6 && !rsi_channel_next(&v));
     rsi_channel_release(&s, &v);
@@ -973,7 +984,7 @@ static void ring_test(void) {
         assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 64}, value));
     }
     assert(s.writer.queued == count && s.writer.queued_bytes == count * size);
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
     for (size_t i = 0; i < count; i++) {
         q = rsi_channel_next(&v);
         assert(q && q->id == i && !memcmp(q + 1, &i, sizeof i));
@@ -986,7 +997,7 @@ static void ring_test(void) {
     assert(!rsi_channel_send(&s, (request){.op = WRITE, .len = sizeof big}, big));
     assert(!rsi_channel_send(&s, (request){.op = EXPECT}, NULL));
     assert(s.writer.queued_bytes == sizeof big + 3 * sizeof(request));
-    assert(rsi_channel_take(&s, &v, NULL));
+    assert(rsi_channel_advance(&s, &v, NULL));
     for (unsigned i = 0; i < 3; i++) {
         q = rsi_channel_next(&v);
         assert(q && q->op == (i == 0 ? DELETE_ID : i == 1 ? WRITE : EXPECT));

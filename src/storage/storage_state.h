@@ -21,7 +21,7 @@ typedef struct {
     pthread_cond_t kick, done;
     int fd;
     uint64_t requested, durable, groups, ns, max_ns;
-    bool failed, stop;
+    bool failed, stop, waiting;
 } flusher_state;
 typedef struct {
     uint32_t id, end;

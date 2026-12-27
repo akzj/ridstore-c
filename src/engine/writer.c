@@ -110,16 +110,23 @@ void *rsi_writer_main(void *arg) {
     rs_store *s = arg;
     bool armed = false;
     struct timespec deadline = {0};
-    channel_view view;
+    channel_view view = {0};
     publication group = {0};
-    while (rsi_channel_take(s, &view, armed ? &deadline : NULL)) {
+    while (rsi_channel_advance(s, &view, armed ? &deadline : NULL)) {
         if (view.available)
             rs_test_point("writer-drained");
         rs_test_point(view.completion ? "fence-wait" : "drain-wait");
         pthread_rwlock_wrlock(&s->lock);
         rs_test_point("writer-lock-start");
-        if (view.completion)
-            rsi_publication_collect(s, &group);
+        if (view.completion) {
+            reply *ready = rsi_publication_collect(s, &group, view.result);
+            /* With more work, reply before it can delay the prior commits.
+             * Otherwise unlock state and notify while returning to sleep. */
+            if (view.available || s->log.buffered)
+                rsi_channel_notify(s, ready);
+            else
+                view.acks = ready;
+        }
         if (s->log.buffered && expired(s->log.deadline))
             rsi_write_tail(s);
         if (view.available)
@@ -128,8 +135,6 @@ void *rsi_writer_main(void *arg) {
         deadline = s->log.deadline;
         rs_test_point("writer-lock-end");
         pthread_rwlock_unlock(&s->lock);
-        if (view.available)
-            rsi_channel_release(s, &view);
     }
     pthread_rwlock_wrlock(&s->lock);
     rsi_publication_fence(s, &group);
