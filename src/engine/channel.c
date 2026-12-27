@@ -28,6 +28,59 @@ static request *reserve(rs_store *s, size_t cost) {
     return slot;
 }
 
+/* Keep small copies under control to avoid a second lock acquisition.
+ * Only unfinished copies need a marker. Each producer owns its marker
+ * until it unlinks it, even if later producers finish first. */
+enum { PARALLEL_COPY_BYTES = 64u << 10 };
+typedef struct pending_copy {
+    struct pending_copy *prev, *next;
+    size_t offset;
+} pending_copy;
+
+static size_t readable(const writer_state *w) {
+    if (!w->first_copy)
+        return w->queued_bytes;
+    size_t stop = w->first_copy->offset;
+    if (stop >= w->head)
+        return stop - w->head;
+    assert(w->wrap);
+    return w->wrap - w->head + stop;
+}
+
+static void copy_payload(request *slot, const void *payload, size_t len) {
+    rs_test_point("enqueue-copy-start");
+    memcpy(slot + 1, payload, len);
+    rs_test_point("enqueue-copy-end");
+}
+
+static void copy_unlocked(rs_store *s, request *slot, const void *payload, size_t len) {
+    writer_state *w = &s->writer;
+    pending_copy copy = {.prev = w->last_copy, .offset = (size_t)((uint8_t *)slot - w->ring)};
+    if (copy.prev)
+        copy.prev->next = &copy;
+    else
+        w->first_copy = &copy;
+    w->last_copy = &copy;
+    pthread_mutex_unlock(&s->control);
+
+    copy_payload(slot, payload, len);
+
+    rs_test_point("put-lock-start");
+    pthread_mutex_lock(&s->control);
+    rs_test_point("put-lock-end");
+    if (copy.next)
+        copy.next->prev = copy.prev;
+    else
+        w->last_copy = copy.prev;
+    if (copy.prev)
+        copy.prev->next = copy.next;
+    else {
+        w->first_copy = copy.next;
+        if (w->parked)
+            pthread_cond_signal(&w->ready);
+    }
+}
+
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     if (!s || (req.len && !payload))
         return RS_INVALID;
@@ -50,14 +103,16 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
         rs_test_point("queue-resume");
     }
     *slot = req;
-    if (req.len) {
-        rs_test_point("enqueue-copy-start");
-        memcpy(slot + 1, payload, req.len);
-        rs_test_point("enqueue-copy-end");
-    }
     w->queued_bytes += (size_t)cost;
-    if (++w->queued == 1)
-        pthread_cond_signal(&w->ready);
+    w->queued++;
+    if (req.len >= PARALLEL_COPY_BYTES)
+        copy_unlocked(s, slot, payload, req.len);
+    else {
+        if (req.len)
+            copy_payload(slot, payload, req.len);
+        if (w->queued == 1)
+            pthread_cond_signal(&w->ready);
+    }
     rs_result rc = RS_OK;
     if (req.ack) {
         while (!req.ack->done)
@@ -123,7 +178,7 @@ bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec 
     writer_state *w = &s->writer;
     pthread_mutex_lock(&s->control);
     release_locked(w, view);
-    while (!w->queued && !w->stop && !s->flusher.completion) {
+    while (!readable(w) && !w->stop && !s->flusher.completion) {
         w->parked = true;
         if (!deadline)
             pthread_cond_wait(&w->ready, &s->control);
@@ -131,10 +186,13 @@ bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec 
             break;
     }
     w->parked = false;
+    size_t bytes = readable(w);
+    /* A reservation can split either range. Retire a wrap only when
+     * this snapshot actually crosses it or ends exactly at it. */
     *view = (channel_view){.ring = w->ring,
                            .cursor = w->head,
-                           .wrap = w->wrap,
-                           .available = w->queued_bytes,
+                           .wrap = w->wrap && bytes > w->wrap - w->head ? w->wrap : 0,
+                           .available = bytes,
                            .completion = s->flusher.completion};
     if (view->completion)
         view->result = rsi_flusher_collect_locked(s);

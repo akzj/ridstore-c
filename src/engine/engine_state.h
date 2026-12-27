@@ -19,6 +19,7 @@ typedef struct {
     pthread_t thread;
     pthread_cond_t ready, space;
     size_t queued, queued_bytes, blocked;
+    struct pending_copy *first_copy, *last_copy; /* Under control, in FIFO order. */
     uint64_t waits, sync_groups, synced_batches, sync_ns, sync_max_ns;
     uint64_t idle_published_batches;
     bool stop, io_active, parked;

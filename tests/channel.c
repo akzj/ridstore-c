@@ -5,10 +5,13 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+static _Thread_local unsigned copy_id;
+static atomic_bool copying[10], hold_copy[10];
 static _Thread_local bool cold_reader, writer_thread;
 static atomic_bool pause_lookup, in_lookup, fail_lookup, stop_build, frozen;
 static atomic_uint paused_pages;
@@ -24,6 +27,11 @@ static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (copy_id && !strcmp(where, "enqueue-copy-start")) {
+        copying[copy_id] = true;
+        while (hold_copy[copy_id])
+            tick();
+    }
     if (!strcmp(where, "idle-candidate")) {
         candidate = true;
         while (hold_candidate)
@@ -959,6 +967,101 @@ static void begin_order(rs_store *s) {
     assert(!rs_abort(guard));
     assert(stats(s).open_batches == 0);
 }
+enum { LARGE = 65536 };
+typedef struct {
+    rs_store *s;
+    unsigned id;
+    pthread_t thread;
+} copy_job;
+
+static void send_large(rs_store *s, unsigned id) {
+    unsigned char *data = malloc(LARGE);
+    assert(data);
+    memset(data, id, LARGE);
+    assert(!rsi_channel_send(s, (request){.op = WRITE, .id = id, .len = LARGE}, data));
+    memset(data, 0, LARGE);
+    free(data);
+}
+
+static void *copy_producer(void *arg) {
+    copy_job *j = arg;
+    copy_id = j->id;
+    send_large(j->s, j->id);
+    return NULL;
+}
+
+static void start_copy(rs_store *s, copy_job *j, unsigned id) {
+    j->s = s;
+    j->id = id;
+    copying[id] = false;
+    hold_copy[id] = true;
+    assert(!pthread_create(&j->thread, NULL, copy_producer, j));
+    while (!copying[id])
+        tick();
+}
+
+static void finish_copy(copy_job *j) {
+    hold_copy[j->id] = false;
+    assert(!pthread_join(j->thread, NULL));
+}
+
+static void check_large(channel_view *v, unsigned id) {
+    const request *q = rsi_channel_next(v);
+    assert(q && q->id == id && q->len == LARGE);
+    const unsigned char *bytes = (const unsigned char *)(q + 1);
+    for (unsigned i = 0; i < LARGE; i++)
+        assert(bytes[i] == id);
+}
+
+/* Physical slots end up as [7,8,9,4,5,6]. Freeze 5 and 6 before
+ * wrap, and either 7 or 8 after it. A slow producer cannot expose a
+ * hole, pin the control mutex, or prevent a sync completion. */
+static void parallel_copy(rs_store *s, unsigned last) {
+    const size_t slot = (size_t)rsi_request_bytes(LARGE);
+    s->options.queue_bytes = 6 * slot + 3;
+    assert(!rsi_channel_init(s));
+    channel_view v = {0};
+    for (unsigned i = 1; i <= 3; i++)
+        send_large(s, i);
+    assert(rsi_channel_advance(s, &v, NULL));
+    send_large(s, 4);
+    for (unsigned i = 1; i <= 3; i++)
+        check_large(&v, i);
+    rsi_channel_release(s, &v);
+
+    copy_job a, b, c;
+    start_copy(s, &a, 5);
+    start_copy(s, &b, 6);
+    if (last == 8)
+        send_large(s, 7);
+    start_copy(s, &c, last);
+    for (unsigned i = last + 1; i <= 9; i++)
+        send_large(s, i);
+    assert(s->writer.queued_bytes == 6 * slot && s->writer.queued == 6);
+    finish_copy(&b);
+    assert(rsi_channel_advance(s, &v, NULL));
+    check_large(&v, 4);
+    assert(!rsi_channel_next(&v));
+    s->flusher.completion = true;
+    assert(rsi_channel_advance(s, &v, NULL));
+    assert(!v.available && v.completion && s->writer.queued_bytes == 5 * slot);
+
+    finish_copy(&a);
+    assert(rsi_channel_advance(s, &v, NULL));
+    for (unsigned i = 5; i < last; i++)
+        check_large(&v, i);
+    assert(!rsi_channel_next(&v));
+    finish_copy(&c);
+    assert(rsi_channel_advance(s, &v, NULL));
+    for (unsigned i = last; i <= 9; i++)
+        check_large(&v, i);
+    assert(!rsi_channel_next(&v));
+    rsi_channel_release(s, &v);
+    assert(!s->writer.queued && !s->writer.queued_bytes);
+    assert(!s->writer.first_copy && !s->writer.last_copy);
+    rsi_channel_destroy(s);
+}
+
 /* Drive the single consumer manually. Hold a view while producers append
  * to force wrap and exact fits without depending on thread scheduling. */
 static void ring_test(void) {
@@ -968,6 +1071,8 @@ static void ring_test(void) {
     assert(!pthread_mutex_init(&s.control, NULL));
     assert(!pthread_cond_init(&s.writer.ready, NULL));
     assert(!pthread_cond_init(&s.writer.space, NULL));
+    parallel_copy(&s, 7);
+    parallel_copy(&s, 8);
     const size_t slot = (size_t)rsi_request_bytes(1);
     s.options.queue_bytes = slot * 4 + 3;
     assert(!rsi_channel_init(&s));

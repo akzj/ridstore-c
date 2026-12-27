@@ -6,7 +6,7 @@
 
 [异步刷盘](docs/publication.md)让 Writer 在 Flusher 执行 fsync 时继续写入。Writer 空闲时，刷盘线程可直接发布 Mapping 并应答提交者。`rs_stats` 新增 `idle_published_batches`，应用需重新编译。文档包含跨轮合并、故障语义和新旧版本实测。
 
-[Channel](docs/channel.md) 使用固定大小的环形内存，按请求实际占用背压。Writer 每轮按 FIFO 处理取队列时的所有请求，批量随积压变化。已删除 queue_depth，应用需重新编译。queue_bytes 默认 16 MiB，包含描述符、载荷和对齐开销。参见[吞吐与延迟对照](docs/writer-matrix.md)。
+[Channel](docs/channel.md) 使用固定大小的环形内存，按请求实际占用背压。至少 64 KiB 的载荷可以并行复制。Writer 每轮按 FIFO 处理从队首开始已连续就绪的全部请求，批量随积压变化。已删除 queue_depth，应用需重新编译。queue_bytes 默认 16 MiB，包含描述符、载荷和对齐开销。参见[吞吐与延迟对照](docs/writer-matrix.md)。
 
 **v1.0.0-rc.1** 已完成[三后端升级、故障恢复和一亿条规模验证](docs/rc.md)。这是候选版本。升级前请备份并重新编译应用。
 

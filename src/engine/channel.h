@@ -35,7 +35,7 @@ typedef struct {
     operation op;
 } request;
 
-/* A drain covers exactly the FIFO present at take, including both
+/* A drain covers the ready FIFO prefix at take, including both
  * ranges if it has already wrapped. Producers can extend only the suffix. */
 typedef struct {
     const uint8_t *ring;
