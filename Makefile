@@ -322,10 +322,19 @@ mapping-smoke: $(OUT)/mapping-matrix
 	@python3 tools/mapping_matrix.py "$(abspath $<)" --records 8192 --ops 4096 --threads 1 4 --cache 0 1 --write 0 10 50 100 >/dev/null
 check: mapping-smoke
 
-.PHONY: lifecycle
+# Run the same boundary cases with the regular build and both sanitizers.
+.PHONY: lifecycle lifecycle-asan lifecycle-tsan channel-tsan
 check: lifecycle
+sanitize: lifecycle-asan
+tsan: lifecycle-tsan channel-tsan
 LIFECYCLE_FLAGS = -DRS_TESTING -DRIDSTORE_SEGMENT_SIZE=1024 -DRIDSTORE_MAX_RECORD_SIZE=256 -DRIDSTORE_MAX_BATCH_MUTATIONS=8 -DRIDSTORE_DELTA_LIMIT=16
-$(OUT)/lifecycle: tests/lifecycle.c $(SRC) $(HEADERS) | $(OUT)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIFECYCLE_FLAGS) $(SRC) $< -o $@
-lifecycle: $(OUT)/lifecycle $(OUT)/ridstore-tool
-	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/lifecycle",d.name,"$(abspath $(OUT)/ridstore-tool)"],check=True)'
+$(OUT)/lifecycle-asan: INSTRUMENT = -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
+$(OUT)/lifecycle-tsan: INSTRUMENT = -O1 -fsanitize=thread
+$(OUT)/lifecycle $(OUT)/lifecycle-asan $(OUT)/lifecycle-tsan: tests/lifecycle.c $(SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIFECYCLE_FLAGS) $(INSTRUMENT) $(SRC) $< -o $@
+lifecycle lifecycle-asan lifecycle-tsan: %: $(OUT)/% $(OUT)/ridstore-tool
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$<",d.name,"$(abspath $(OUT)/ridstore-tool)"],check=True)'
+$(OUT)/channel-tsan: tests/channel.c $(SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -DRIDSTORE_MAX_RECORD_SIZE=65536 -O1 -fsanitize=thread $(SRC) $< -o $@
+channel-tsan: $(OUT)/channel-tsan
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$<",d.name+"/db"],check=True)'

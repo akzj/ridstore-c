@@ -72,6 +72,22 @@ static rs_result retire_locked(rs_store *s, uint32_t id, uint32_t *retired) {
     return e;
 }
 
+/* The scan proved logical emptiness. Attach the durable proof only to
+ * the same sealed source, even if the directory grew during the build. */
+static rs_result exclude_locked(rs_store *s, uint32_t id, bool reuse_only) {
+    segment_entry *source = rsi_segment_find(&s->segments, id);
+    if (!source || !source->end || source->pending)
+        return RS_BUSY;
+    rs_result e = rsi_checkpoint_exclude_locked(s, id, reuse_only);
+    if (e)
+        return e;
+    source = rsi_segment_find(&s->segments, id);
+    if (!source || !source->end || source->pending || id >= (s->index.base.cut >> 32))
+        return RS_BUSY;
+    source->verified_empty = true;
+    return RS_OK;
+}
+
 rs_result rsi_compact_locked(rs_store *s, uint32_t *retired, bool background) {
     if (retired)
         *retired = 0;
@@ -156,17 +172,9 @@ rs_result rsi_compact_locked(rs_store *s, uint32_t *retired, bool background) {
                 return e ? e : RS_BUSY;
         }
         pthread_rwlock_wrlock(&s->lock);
-        seg = &s->segments.entries[pos];
-        if (seg->id != id || !seg->end || seg->pending) {
-            pthread_rwlock_unlock(&s->lock);
-            return RS_BUSY;
-        }
-        e = rsi_checkpoint_exclude_locked(s, id, empty_only);
-        if (!e) {
-            /* Checkpoint can drop state. Reacquire by position after growth. */
-            s->segments.entries[pos].verified_empty = true;
+        e = exclude_locked(s, id, empty_only);
+        if (!e)
             e = retire_locked(s, id, retired);
-        }
         pthread_rwlock_unlock(&s->lock);
         return e;
     }

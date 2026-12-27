@@ -17,7 +17,14 @@ bool rs_test_fail(const char *where) {
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static bool intercept, due, stopped, late_freeze;
+static _Thread_local rs_store *during_cut;
+static void write_during_cut(rs_store *s);
 void rs_test_point(const char *where) {
+    if (during_cut && !strcmp(where, "frozen")) {
+        rs_store *s = during_cut;
+        during_cut = NULL;
+        write_during_cut(s);
+    }
     if (!intercept)
         return;
     if (!strcmp(where, "maintenance-due")) {
@@ -122,6 +129,61 @@ static void reclaim(const char *path, const char *failure, bool removed) {
     OK(rs_verify(path));
     OK(rs_open_ex(path, &o, &s));
     read_value(s, live, 100, 'A');
+    read_value(s, other, 200, 'C');
+    OK(rs_close(s));
+}
+
+/* Run on the compactor thread after the cut. The real Writer and Flusher
+ * finish these commits before the builder can install its new root. */
+static void write_during_cut(rs_store *s) {
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.frozen_entries == 1 && st.sealed_segments == 1);
+    for (int i = 0; i < 10; i++)
+        put(s, 1, 200, 'a' + i);
+    OK(rs_status(s, &st));
+    assert(st.delta_entries == 1 && st.sealed_segments >= 4);
+}
+
+static void reclaim_race(const char *path, const char *failure, bool installed) {
+    rs_options o = options();
+    rs_store *s;
+    OK(rs_create_ex(path, &o, &s));
+    uint64_t live = put(s, 0, 100, 'A');
+    assert(live == 1);
+    uint64_t other = put(s, 0, 200, 'B');
+    for (int i = 0; i < 3; i++)
+        put(s, other, 200, 'C');
+    OK(rs_checkpoint(s)); /* Next cut follows relocation of RID 1. */
+    rs_stats before, after;
+    OK(rs_status(s, &before));
+    assert(before.sealed_segments == 1);
+    during_cut = s;
+    fault = failure;
+    uint32_t retired;
+    assert(rs_compact(s, &retired) == RS_IO && !retired && !fault && !during_cut);
+    assert(rs_status(s, &after) == (installed ? RS_OK : RS_IO));
+    assert(after.commit_seq == before.commit_seq + 11 && !after.reclaimed_segments);
+    assert(after.covered_seq == before.commit_seq + installed);
+    assert(!after.pinned_segments && !after.open_batches);
+    if (installed) {
+        read_value(s, live, 200, 'j');
+        uint64_t scans = after.gc_scans;
+        OK(rs_compact(s, &retired));
+        assert(retired == 1);
+        OK(rs_status(s, &after));
+        assert(after.gc_scans == scans && after.checkpoints == before.checkpoints + 1);
+    } else {
+        assert(rs_compact(s, &retired) == RS_IO && !retired);
+    }
+    assert(rs_close(s) == (installed ? RS_OK : RS_IO));
+    OK(rs_verify(path));
+    OK(rs_open_ex(path, &o, &s));
+    rs_stats recovered;
+    OK(rs_status(s, &recovered));
+    assert(recovered.commit_seq == after.commit_seq && recovered.covered_seq == after.covered_seq);
+    assert(recovered.sealed_segments == after.sealed_segments);
+    read_value(s, live, 200, 'j');
     read_value(s, other, 200, 'C');
     OK(rs_close(s));
 }
@@ -494,6 +556,9 @@ int main(int argc, char **argv) {
     terminal_error();
     reclaim("unlink", "segment-unlink", false);
     reclaim("sync", "segment-dir-sync", true);
+    reclaim_race("race-install", "rename", false);
+    reclaim_race("race-unlink", "segment-unlink", true);
+    reclaim_race("race-sync", "segment-dir-sync", true);
     close_cleanup_error();
     close_with_due_tick();
     puts("PASS lifecycle");

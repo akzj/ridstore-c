@@ -54,3 +54,5 @@ rs_result e = rs_open_ex(path, &o, &s);
 ## 验证
 
 `make lifecycle` 在临时目录中验证同库重开、真实备份分叉复用物理地址、完整后缀丢失、短尾拒绝修复、内存压力下检查点、提交同步失败、最小队列搬迁以及两种退役失败重试。该目标已纳入 `make check-backends`。模块依赖和公共函数归属由 [check_modules.py](../tools/check_modules.py) 检查。
+
+`make sanitize` 同时对基础测试与生命周期测试运行 ASan 和 UBSan。`make tsan` 运行基础、生命周期及 Channel 并发检查。可用 `make lifecycle-asan lifecycle-tsan channel-tsan` 单独复查新增场景。通过 `MAPPING=radix` 或 `MAPPING=lsm` 选择其他后端。
