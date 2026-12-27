@@ -10,12 +10,14 @@ struct space_sample;
 rs_store *rsi_batch_store(const rs_batch *b);
 rs_result rsi_batch_error(const rs_batch *b);
 void rsi_batch_fail(rs_batch *b, rs_result error);
-/* Requires exclusive state access, or state read lock plus control. */
-size_t rsi_batch_count(const rs_store *s);
+size_t rsi_batch_count(rs_store *s);
 size_t rsi_batch_size(const rs_batch *b);
+rs_result rsi_batch_init(rs_store *s);
 void rsi_batch_dispose(rs_store *s);
-bool rsi_batch_try_begin(rs_store *s, rs_batch **out);
-rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation);
+typedef enum { BEGIN_LOCAL, BEGIN_WRITER, BEGIN_GC } begin_mode;
+/* Only BEGIN_LOCAL can return RS_OK with no handle. In that case
+ * the durable ID window is exhausted and the Writer must retry. */
+rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode);
 rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first);
 rs_result rsi_batch_put(rs_batch *b, uint64_t id, record_payload p, size_t n,
                         struct space_sample *sample);

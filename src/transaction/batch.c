@@ -39,7 +39,11 @@ void rsi_batch_fail(rs_batch *b, rs_result error) {
 size_t rsi_batch_size(const rs_batch *b) {
     return b->count;
 }
+rs_result rsi_batch_init(rs_store *s) {
+    return pthread_mutex_init(&s->batches.mutex, NULL) ? RS_IO : RS_OK;
+}
 void rsi_batch_dispose(rs_store *s) {
+    pthread_mutex_destroy(&s->batches.mutex);
     while (s->batches.pool) {
         rs_batch *b = s->batches.pool;
         s->batches.pool = b->next;
@@ -63,51 +67,48 @@ static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
     s->batches.open[b->slot] = b;
 }
 
-/* Readers may overlap checkout. The shared lock excludes the Writer, and
- * control serializes producers with each other and the channel FIFO. */
-bool rsi_batch_try_begin(rs_store *s, rs_batch **out) {
-    if (pthread_rwlock_tryrdlock(&s->lock))
-        return false;
-    rs_batch *b = NULL;
-    if (!pthread_mutex_trylock(&s->control)) {
-        if (!s->writer.queued && !s->failed && s->batches.pool &&
-            s->batches.count < RIDSTORE_MAX_BATCHES && s->ids.bid < s->ids.bid_high) {
-            b = s->batches.pool;
-            s->batches.pool = b->next;
-            checkout(s, b, ++s->ids.bid, false);
-        }
-        pthread_mutex_unlock(&s->control);
-    }
-    pthread_rwlock_unlock(&s->lock);
-    if (b)
-        *out = b;
-    return b != NULL;
-}
-
-rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation) {
-    if (!s || !out)
-        return RS_INVALID;
+/* BEGIN_LOCAL never acquires state or control. A queued retry can find
+ * a window already opened by another request in the same drain. */
+rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode) {
     *out = NULL;
-    if (s->batches.count >= RIDSTORE_MAX_BATCHES)
-        return RS_BUSY;
-    rs_batch *b = s->batches.pool;
+    batch_registry *reg = &s->batches;
+    pthread_mutex_lock(&reg->mutex);
+    rs_result e = RS_OK;
+    if (s->failed) {
+        e = RS_IO;
+        goto done;
+    }
+    if (reg->count == RIDSTORE_MAX_BATCHES) {
+        e = RS_BUSY;
+        goto done;
+    }
+    if (s->ids.bid == s->ids.bid_high) {
+        if (mode == BEGIN_LOCAL)
+            goto done;
+        /* Only the Writer can refill. Until publication no caller can
+         * consume a slot, even when rotation temporarily drops state. */
+        pthread_mutex_unlock(&reg->mutex);
+        uint64_t high;
+        e = rsi_reserve_bids(s, &high);
+        pthread_mutex_lock(&reg->mutex);
+        if (e)
+            goto done;
+        s->ids.bid_high = high;
+    }
+    rs_batch *b = reg->pool;
     if (b)
-        s->batches.pool = b->next;
+        reg->pool = b->next;
     else
         b = rsi_alloc(&s->budget, 1, sizeof *b);
-    if (!b)
-        return RS_NOMEM;
-    uint64_t id;
-    rs_result e = rsi_issue(s, true, 1, &id);
-    if (e) {
-        rsi_free(b->items);
-        rsi_free(b->conditions);
-        rsi_free(b);
-        return e;
+    if (!b) {
+        e = RS_NOMEM;
+        goto done;
     }
-    checkout(s, b, id, relocation);
+    checkout(s, b, ++s->ids.bid, mode == BEGIN_GC);
     *out = b;
-    return RS_OK;
+done:
+    pthread_mutex_unlock(&reg->mutex);
+    return e;
 }
 
 /* Both arrays have an entry as their first member. Use one-based offsets,
@@ -193,7 +194,7 @@ rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first) {
     }
     rs_result e = reserve_items(b, count);
     if (!e)
-        e = rsi_issue(b->s, false, count, first);
+        e = rsi_issue_rids(b->s, count, first);
     if (e)
         return e;
     for (uint32_t i = 0; i < count; i++)
@@ -280,8 +281,11 @@ rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
     return RS_OK;
 }
 
-size_t rsi_batch_count(const rs_store *s) {
-    return s->batches.count;
+size_t rsi_batch_count(rs_store *s) {
+    pthread_mutex_lock(&s->batches.mutex);
+    size_t count = s->batches.count;
+    pthread_mutex_unlock(&s->batches.mutex);
+    return count;
 }
 static void recycle(rs_batch *b) {
     for (size_t i = 0; i < b->count; i++)
@@ -291,10 +295,6 @@ static void recycle(rs_batch *b) {
     b->writes = (batch_index){0};
     b->guards = (batch_index){0};
     rs_store *s = b->s;
-    rs_batch *last = s->batches.open[--s->batches.count];
-    s->batches.open[b->slot] = last;
-    last->slot = b->slot;
-    s->batches.open[s->batches.count] = NULL;
     if (b->capacity > 64) {
         rsi_free(b->items);
         b->items = NULL;
@@ -305,8 +305,14 @@ static void recycle(rs_batch *b) {
         b->conditions = NULL;
         b->check_capacity = 0;
     }
-    b->next = b->s->batches.pool;
-    b->s->batches.pool = b;
+    pthread_mutex_lock(&s->batches.mutex);
+    rs_batch *last = s->batches.open[--s->batches.count];
+    s->batches.open[b->slot] = last;
+    last->slot = b->slot;
+    s->batches.open[s->batches.count] = NULL;
+    b->next = s->batches.pool;
+    s->batches.pool = b;
+    pthread_mutex_unlock(&s->batches.mutex);
 }
 void rsi_batch_finish(rs_batch *b, rs_result result) {
     /* Successful submissions remain pending until publication. A sync
@@ -342,7 +348,7 @@ rs_result rs_batch_status(rs_store *s, uint64_t id, rs_batch_info *out) {
     if (!s || !id || !out)
         return RS_INVALID;
     pthread_rwlock_rdlock(&s->lock);
-    pthread_mutex_lock(&s->control);
+    pthread_mutex_lock(&s->batches.mutex);
     rs_result e = s->failed ? RS_IO : id > s->ids.bid ? RS_NOT_FOUND : RS_OK;
     bool open = false;
     for (size_t i = 0; i < s->batches.count; i++)
@@ -350,7 +356,7 @@ rs_result rs_batch_status(rs_store *s, uint64_t id, rs_batch_info *out) {
             open = true;
             break;
         }
-    pthread_mutex_unlock(&s->control);
+    pthread_mutex_unlock(&s->batches.mutex);
     if (!e) {
         if (open || rsi_commit_pending(s, id))
             *out = (rs_batch_info){.state = RS_BATCH_OPEN};

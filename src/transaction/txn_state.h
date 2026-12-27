@@ -1,10 +1,12 @@
 #ifndef RSI_TXN_STATE_H
 #define RSI_TXN_STATE_H
 #include "base/common.h"
+#include <pthread.h>
 
-/* Checkout takes the state write lock or the read lock plus control.
- * Status reads the registry under both locks. */
+/* Leaf mutex. Protects checkout, recycling, and ids.bid. Runtime writes
+ * to ids.bid_high require both the state write lock and this mutex. */
 typedef struct {
+    pthread_mutex_t mutex;
     rs_batch *pool;
     rs_batch *open[RIDSTORE_MAX_BATCHES];
     size_t count;

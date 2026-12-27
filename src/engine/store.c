@@ -56,6 +56,40 @@ static void release(rs_store *s) {
     free(s);
 }
 
+static rs_result init_locks(rs_store *s) {
+    if (pthread_rwlock_init(&s->lock, NULL))
+        return RS_IO;
+    if (pthread_mutex_init(&s->control, NULL))
+        goto state;
+    if (pthread_mutex_init(&s->maintenance.serial, NULL))
+        goto control;
+    if (rsi_batch_init(s))
+        goto serial;
+    if (pthread_rwlock_init(&s->root, NULL))
+        goto batches;
+    pthread_cond_t *conds[] = {&s->flusher.kick, &s->flusher.done,     &s->writer.ready,
+                               &s->writer.space, &s->maintenance.tick, &s->maintenance.thaw};
+    for (size_t i = 0; i < sizeof conds / sizeof *conds; i++) {
+        if (pthread_cond_init(conds[i], NULL)) {
+            while (i)
+                pthread_cond_destroy(conds[--i]);
+            pthread_rwlock_destroy(&s->root);
+            goto batches;
+        }
+    }
+    return RS_OK;
+
+batches:
+    rsi_batch_dispose(s);
+serial:
+    pthread_mutex_destroy(&s->maintenance.serial);
+control:
+    pthread_mutex_destroy(&s->control);
+state:
+    pthread_rwlock_destroy(&s->lock);
+    return RS_IO;
+}
+
 static rs_result start(const char *path, rs_store **out, bool create, bool verify,
                        const rs_options *o) {
     if (!path || !out)
@@ -72,6 +106,7 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         return RS_NOMEM;
     s->log.fd = s->dir = s->index.base.fd = -1;
     s->verify = verify;
+    atomic_init(&s->failed, false);
     atomic_init(&s->budget.bytes, 0);
     atomic_init(&s->maintenance.scans, 0);
     atomic_init(&s->maintenance.scan_bytes, 0);
@@ -91,46 +126,11 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         free(s);
         return e;
     }
-    if (pthread_rwlock_init(&s->lock, NULL)) {
+    e = init_locks(s);
+    if (e) {
         rsi_segments_destroy(&s->segments);
         free(s);
-        return RS_IO;
-    }
-    if (pthread_mutex_init(&s->control, NULL)) {
-        pthread_rwlock_destroy(&s->lock);
-        rsi_segments_destroy(&s->segments);
-        free(s);
-        return RS_IO;
-    }
-    if (pthread_mutex_init(&s->maintenance.serial, NULL)) {
-        pthread_mutex_destroy(&s->control);
-        pthread_rwlock_destroy(&s->lock);
-        rsi_segments_destroy(&s->segments);
-        free(s);
-        return RS_IO;
-    }
-    if (pthread_rwlock_init(&s->root, NULL)) {
-        pthread_mutex_destroy(&s->maintenance.serial);
-        pthread_mutex_destroy(&s->control);
-        pthread_rwlock_destroy(&s->lock);
-        rsi_segments_destroy(&s->segments);
-        free(s);
-        return RS_IO;
-    }
-    pthread_cond_t *conds[] = {&s->flusher.kick, &s->flusher.done,     &s->writer.ready,
-                               &s->writer.space, &s->maintenance.tick, &s->maintenance.thaw};
-    for (size_t i = 0; i < sizeof conds / sizeof *conds; i++) {
-        if (pthread_cond_init(conds[i], NULL)) {
-            while (i)
-                pthread_cond_destroy(conds[--i]);
-            pthread_rwlock_destroy(&s->root);
-            pthread_mutex_destroy(&s->maintenance.serial);
-            pthread_mutex_destroy(&s->control);
-            pthread_rwlock_destroy(&s->lock);
-            rsi_segments_destroy(&s->segments);
-            free(s);
-            return RS_IO;
-        }
+        return e;
     }
     if (!verify)
         e = rsi_channel_init(s);

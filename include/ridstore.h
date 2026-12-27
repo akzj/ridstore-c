@@ -78,6 +78,8 @@ rs_result rs_close(rs_store *s);
 /* RS_BUSY if all reader slots remain pinned for 100 ms.
  * *size is capacity on entry, required size on OK or SMALL. Token is optional. */
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *size, rs_token *token);
+/* Opens a handle without waiting for earlier mutations or taking a snapshot.
+ * May wait for durable BatchID reservation. RS_BUSY if all slots are in use. */
 rs_result rs_begin(rs_store *s, rs_batch **out);
 typedef enum {
     RS_BATCH_OPEN,

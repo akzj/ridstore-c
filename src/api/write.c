@@ -4,8 +4,12 @@
 rs_result rs_begin(rs_store *s, rs_batch **out) {
     if (!out)
         return RS_INVALID;
-    if (s && rsi_batch_try_begin(s, out))
-        return RS_OK;
+    *out = NULL;
+    if (!s)
+        return RS_INVALID;
+    rs_result e = rsi_batch_begin(s, out, BEGIN_LOCAL);
+    if (e || *out)
+        return e;
     return rsi_channel_call(s, (request){.op = BEGIN}, NULL, out, NULL);
 }
 rs_result rs_allocate(rs_batch *b, uint64_t *id) {

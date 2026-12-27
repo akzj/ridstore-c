@@ -119,7 +119,7 @@ typedef struct {
     pthread_t thread;
     uint64_t *ids, *versions, *latency, *commit;
     unsigned char *data, *readbuf;
-    uint64_t put_ns;
+    uint64_t begin_ns, put_ns;
 #ifdef RS_TESTING
     producer_stats stats;
 #endif
@@ -178,6 +178,7 @@ static void *run(void *arg) {
         uint64_t start = NS();
         rs_batch *b;
         OK(rs_begin(store, &b));
+        w->begin_ns += NS() - start;
         uint64_t first = 0;
         if (insert)
             OK(rs_allocate_range(b, batch, &first));
@@ -280,7 +281,7 @@ int main(int argc, char **argv) {
     OK(rs_close(store));
     OK(rs_verify(argv[1]));
     OK(rs_open_ex(argv[1], &o, &store));
-    double put_ns = 0;
+    double begin_ns = 0, put_ns = 0;
 #ifdef RS_TESTING
     producer_stats total = {0};
 #endif
@@ -288,6 +289,7 @@ int main(int argc, char **argv) {
         worker *w = &workers[i];
         for (unsigned k = 0; k < keys; k++)
             check(w, k);
+        begin_ns += w->begin_ns;
         put_ns += w->put_ns;
 #ifdef RS_TESTING
         total.lock += w->stats.lock;
@@ -317,7 +319,7 @@ int main(int argc, char **argv) {
            (unsigned long long)(after.queue_waits - before.queue_waits),
            (unsigned long long)(after.buffer_writes - before.buffer_writes),
            (unsigned long long)(after.checkpoints - before.checkpoints));
-    printf(",%.2f", 100.0 * idle / count);
+    printf(",%.2f,%.1f", 100.0 * idle / count, begin_ns / count);
 #ifdef RS_TESTING
     double n = mutations;
     assert(writer.drains && writer.syncs >= syncs);

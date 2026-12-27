@@ -152,7 +152,7 @@ make -s writer-matrix WRITER_ARGS="--bytes 64 --batch 1000 --threads 32 --commit
 
 ## 计数与解释
 
-普通构建链接发布静态库。puts_s、commits_s 和 mib_s 取整个并发窗口，cpu_cores 为进程 CPU 时间除以墙钟时间。put_loop_ns 为生产者填写 RID、版本、调用 Put 和记录预期值的循环耗时除以总 Put 数。batch 和 commit 分别从 Begin 前和 Commit 前计到提交返回。idle_publish_pct 为[刷盘线程直接发布](publication.md#空闲时由刷盘线程发布)的提交批次占比。group_sync_pct 为 Flusher 成功同步耗时占运行时间的比例。引入[异步刷盘](publication.md)前，该项还包含日志写出和重新加锁。log_amp 为逻辑日志增长除以业务载荷。
+普通构建链接发布静态库。puts_s、commits_s 和 mib_s 取整个并发窗口，cpu_cores 为进程 CPU 时间除以墙钟时间。begin_ns 是每批 rs_begin 的平均耗时，包含等待 BatchID 预留的时间。put_loop_ns 为生产者填写 RID、版本、调用 Put 和记录预期值的循环耗时除以总 Put 数。batch 和 commit 分别从 Begin 前和 Commit 前计到提交返回。idle_publish_pct 为[刷盘线程直接发布](publication.md#空闲时由刷盘线程发布)的提交批次占比。group_sync_pct 为 Flusher 成功同步耗时占运行时间的比例。引入[异步刷盘](publication.md)前，该项还包含日志写出和重新加锁。log_amp 为逻辑日志增长除以业务载荷。
 
 [探针 CSV](writer-profile.csv)单独运行。stages 测两档队列，copy 测不同值长。探针包含计时和字符串匹配开销，也会影响并发调度，只用于定位成本。各阶段按总 Put 数摊销，生产者和 Writer 可并行，不能直接相加当作墙钟时间。
 

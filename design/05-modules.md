@@ -19,7 +19,7 @@
 | [base](../src/base/) | codec 管编码和校验，io 管系统调用和时钟，budget 管堆内存 | 分配只借用预算，预算必须活到最后一次释放 |
 | [mapping](../src/mapping/) | mapping 管活动表、冻结表与持久根，delta 管扩容与排序，Snapshot、Radix、LSM 编译期三选一 | Radix 和 LSM 共用 runs 和 cache。查询按选定后端直接链接。打开和校验时可把可见地址交给宿主遍历 |
 | [storage](../src/storage/) | segment 管段目录、文件头与 pending，segment_cache 管读槽位和退役，log 负责追加与解析，flusher 合并同步请求，manifest 安装 CURRENT，admission 做空间准入 | index 连接映射和段目录，负责地址校验、存活计数与重放后核算。段目录和读缓存均不接收整个 store |
-| [transaction](../src/transaction/) | allocator 做 ID 预留与分配，batch 管开放句柄，commit 暂存与发布，history 保存终态 | 每个模块独占对应的批次、组提交或历史容器。提交不负责执行同步 |
+| [transaction](../src/transaction/) | allocator 做 ID 预留和 RID 分配，batch 管 BatchID 发放和开放句柄，commit 暂存与发布，history 保存终态 | 每个模块独占对应的批次、组提交或历史容器。提交不负责执行同步 |
 | [engine](../src/engine/) | store 管启停，recovery 负责重放和尾部修复，channel 管环形内存、字节背压和应答，writer 处理 FIFO，publication 管待发布提交与应答 | checkpoint 协调冻结与安装，maintenance 调度后台任务，gc 选段并通过内部 Channel 提交搬迁 |
 | [api](../src/api/) | read 固定读引用，write 组织请求，stats 采集统计 | 同步请求借用应答位，异步输入在返回前复制进队列 |
 
@@ -46,7 +46,7 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 - `maintenance.serial` 串行化手动和后台维护。Writer 因容量触发检查点时通过 `building`、`io_active`、`rsi_commit_count` 和 `thaw` 协调，不依赖维护线程释放串行锁。
 - [持久根锁](../docs/reads.md) `root` 保护后端文件和目录的生命周期。Get 和 GC 的持久查询先释放状态锁，再取根读锁。检查点构建成功后先取得根写锁，再取得状态写锁。严禁持状态锁等待根锁。
 - 检查点在状态写锁下检查上述三个条件。需要等待时先登记等待者并取得 `control`，再释放状态锁并在 `thaw` 上等待。唤醒方持状态写锁，只有存在等待者时才取得 `control` 并广播。等待者醒来先释放 `control`，再取得状态写锁重新检查。这样可以避免检查与睡眠之间丢失通知。
-- `lock` 保护映射发布、段信息和打开的批次。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。v0.4.4 起，[直接复用 Batch](../docs/begin.md) 时调用线程同时持状态读锁和 `control`，状态统计也在这两把锁内读取开放批次数。段目录 pending 直接统计开放批次和待发布提交的引用。
+- `lock` 保护映射发布、段信息和批次内容。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。[Begin](../docs/begin.md) 在调用线程上只取注册表锁，只有 BatchID 耗尽才请求 Writer 补充预留。需要同时持有时，注册表锁最后取得，持有它时不等待 I/O 或其他引擎锁。段目录 pending 直接统计开放批次和待发布提交的引用。
 - [runtime.h](../src/engine/runtime.h) 中两个检查点相关的 `_locked` 函数均持写锁进入和返回，中途可能释放锁。调用后必须重新检查依赖的可变状态。
 
 ## 后续扩展

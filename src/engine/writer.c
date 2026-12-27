@@ -35,7 +35,8 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
     switch (j->op) {
     case BEGIN:
     case BEGIN_RELOCATION:
-        return rsi_batch_begin(s, &j->ack->batch, j->op == BEGIN_RELOCATION);
+        return rsi_batch_begin(s, &j->ack->batch,
+                               j->op == BEGIN_RELOCATION ? BEGIN_GC : BEGIN_WRITER);
     case CANCEL:
         return rsi_batch_abort(b);
     default:

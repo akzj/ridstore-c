@@ -32,7 +32,7 @@ profile = args.binary.name == "writer-profile"
 fields = ("backend,mode,repeat,work,bytes,batch,threads,queue_bytes,commits,puts_s,commits_s,mib_s,"
           "cpu_cores,put_loop_ns,batch_p50_us,batch_p99_us,batch_p999_us,"
           "commit_p50_us,commit_p99_us,commit_p999_us,group_size,group_sync_pct,"
-          "log_amp,queue_waits,buffer_writes,checkpoints,idle_publish_pct")
+          "log_amp,queue_waits,buffer_writes,checkpoints,idle_publish_pct,begin_ns")
 if profile:
     fields += (",payload_copies,lock_ns,queue_ns,enqueue_copy_ns,encode_ns,append_copy_ns,admission_ns,"
                "pwrite_ns,fsync_ns,puts_per_drain,pread_per_million,pwrite_per_million,"

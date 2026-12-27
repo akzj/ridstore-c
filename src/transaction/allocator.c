@@ -1,28 +1,39 @@
 #include "engine/internal.h"
 #include "transaction/allocator.h"
 #include "storage/log.h"
-rs_result rsi_issue(rs_store *s, bool batch, uint32_t count, uint64_t *out) {
+
+/* Only the Writer appends RESERVE. The caller publishes the new limit
+ * under the lock protecting the corresponding issuance cursor. */
+static rs_result extend(rs_store *s, bool batch, uint64_t delta, uint64_t *limit) {
+    record r = {RESERVE, 0, s->ids.rid_high, s->ids.bid_high};
+    uint64_t *high = batch ? &r.arg : &r.batch;
+    if (*high > UINT64_MAX - delta)
+        return RS_LIMIT;
+    *high += delta;
+    rs_result e = rsi_append(s, r, (record_payload){0}, true, NULL);
+    if (!e)
+        *limit = *high;
+    return e;
+}
+
+rs_result rsi_reserve_bids(rs_store *s, uint64_t *limit) {
+    uint64_t remaining = UINT64_MAX - s->ids.bid_high;
+    if (!remaining)
+        return RS_LIMIT;
+    return extend(s, true, remaining < BID_WINDOW ? remaining : BID_WINDOW, limit);
+}
+
+rs_result rsi_issue_rids(rs_store *s, uint32_t count, uint64_t *out) {
     if (s->failed)
         return RS_IO;
-    uint64_t *v = batch ? &s->ids.bid : &s->ids.rid;
-    uint64_t *high = batch ? &s->ids.bid_high : &s->ids.rid_high;
-    uint64_t available = *high - *v;
+    uint64_t available = s->ids.rid_high - s->ids.rid;
     if (count > available) {
-        /* One durable high-water mark even when a range crosses several windows. */
-        uint64_t extend = (count - available + 1023) & ~UINT64_C(1023);
-        if (*high > UINT64_MAX - extend)
-            return RS_LIMIT;
-        record r = {RESERVE, 0, s->ids.rid_high, s->ids.bid_high};
-        if (batch)
-            r.arg += extend;
-        else
-            r.batch += extend;
-        rs_result e = rsi_append(s, r, (record_payload){0}, true, NULL);
+        uint64_t delta = (count - available + 1023) & ~UINT64_C(1023);
+        rs_result e = extend(s, false, delta, &s->ids.rid_high);
         if (e)
             return e;
-        *high += extend;
     }
-    *out = *v + 1;
-    *v += count;
+    *out = s->ids.rid + 1;
+    s->ids.rid += count;
     return RS_OK;
 }

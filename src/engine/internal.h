@@ -19,7 +19,7 @@ struct rs_store {
     struct batch_history *history;
     memory_budget budget;
     space_state space;
-    /* lock protects publication, log topology and open batches. control
+    /* lock protects publication, log topology and batch contents. control
      * protects the FIFO and worker conditions. Never take lock under control. */
     /* root protects immutable backend handles during unlocked lookups.
      * When both locks are needed, take root before lock. */
@@ -30,7 +30,8 @@ struct rs_store {
     flusher_state flusher;
     maintenance_state maintenance;
     uint64_t recovery_ns, replayed_commits;
-    bool failed, verify;
+    atomic_bool failed; /* Local Begin observes terminal failure without state. */
+    bool verify;
 };
 
 /* State protects all checkpoint predicates and the waiter count. A waiter

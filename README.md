@@ -54,7 +54,7 @@ v0.5.1 通过[随机状态机测试](docs/state.md)发现并修复了 GC 搬迁�
 
 v0.5.0 新增[崩溃回放测试](docs/crash.md)，覆盖未同步写入丢失、乱序落盘和恢复中再次崩溃。公共 API 与磁盘格式保持不变。
 
-v0.4.5 修复[快照混入旧页时静默读回旧值的问题](docs/consistency.md)。**新校验从升级后首次成功生成的快照开始生效。** 空闲时 [Begin 直接复用批次](docs/begin.md)。正常组提交在[写出和同步期间允许读取已发布版本](docs/publication.md)。v0.4.2 优化了[批量写入的磁盘空间检查](docs/space.md)。v0.4.1 新增[批量分配 RID](docs/ranges.md)，已知新增条数时，每批只需一次发号请求。v0.4.0 引入[有界写入队列与混合组提交](docs/channel.md)。**Put、Delete、Expect 成功仅表示入队，请在 Commit 或新增的 rs_batch_wait 检查执行错误。** 读取优化见[小记录读取与并发命中](docs/reads.md)。**从 v0.2 升级时请用新头文件重新编译应用**，rs_options 和 rs_stats 已扩展，v0.4.5 使用快照头的预留字节，兼容旧快照。参见[运行配置与实现边界](docs/v0.2.md)和[基础 API 用法](docs/v0.1.md)。
+v0.4.5 修复[快照混入旧页时静默读回旧值的问题](docs/consistency.md)。**新校验从升级后首次成功生成的快照开始生效。** [Begin 在调用线程上领取句柄](docs/begin.md)，仅补充 BatchID 预留时等待 Writer。正常组提交在[写出和同步期间允许读取已发布版本](docs/publication.md)。v0.4.2 优化了[批量写入的磁盘空间检查](docs/space.md)。v0.4.1 新增[批量分配 RID](docs/ranges.md)，已知新增条数时，每批只需一次发号请求。v0.4.0 引入[有界写入队列与混合组提交](docs/channel.md)。**Put、Delete、Expect 成功仅表示入队，请在 Commit 或新增的 rs_batch_wait 检查执行错误。** 读取优化见[小记录读取与并发命中](docs/reads.md)。**从 v0.2 升级时请用新头文件重新编译应用**，rs_options 和 rs_stats 已扩展，v0.4.5 使用快照头的预留字节，兼容旧快照。参见[运行配置与实现边界](docs/v0.2.md)和[基础 API 用法](docs/v0.1.md)。
 
 我们从一个简单的接口出发。应用拿着稳定的 64 位 ID 读写变长字节串，引擎可以在后台移动记录，应用无需更新引用。
 

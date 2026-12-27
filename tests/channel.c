@@ -1,6 +1,7 @@
 #include "ridstore.h"
 #include "engine/channel.h"
 #include "base/codec.h"
+#include "transaction/allocator.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -890,29 +891,26 @@ static void failure(rs_store *s, uint64_t id) {
     assert(rs_abort(guard) == RS_IO);
     assert(rs_close(s) == RS_IO);
 }
-static void *begin_queued(void *arg) {
-    rs_batch *b;
-    assert(!rs_begin(arg, &b));
-    assert(!rs_abort(b));
-    return NULL;
-}
-
 typedef struct {
     rs_store *s;
     rs_batch *batch;
+    rs_result result;
 } starter;
 static atomic_bool start_together;
+static atomic_uint started_batches;
 static void *checkout(void *arg) {
     starter *c = arg;
     while (!start_together)
         tick();
-    assert(!rs_begin(c->s, &c->batch));
+    c->result = rs_begin(c->s, &c->batch);
+    started_batches++;
     return NULL;
 }
 static void parallel_begin(rs_store *s) {
     enum { N = 8 };
     pthread_t threads[N];
     starter clients[N];
+    start_together = false;
     for (unsigned i = 0; i < N; i++) {
         clients[i].s = s;
         assert(!pthread_create(threads + i, NULL, checkout, clients + i));
@@ -922,13 +920,59 @@ static void parallel_begin(rs_store *s) {
         tick();
     for (unsigned i = 0; i < N; i++) {
         assert(!pthread_join(threads[i], NULL));
-        for (unsigned j = 0; j < i; j++)
+        assert(!clients[i].result);
+        for (unsigned j = 0; j < i; j++) {
             assert(clients[i].batch != clients[j].batch);
+            assert(rs_batch_id(clients[i].batch) != rs_batch_id(clients[j].batch));
+        }
     }
     assert(stats(s).open_batches == N && rs_close(s) == RS_BUSY);
     for (unsigned i = 0; i < N; i++)
         assert(!rs_abort(clients[i].batch));
     assert(!stats(s).open_batches);
+}
+
+/* While the Writer is in RESERVE fsync, state is locked. All other
+ * callers must still reach the FIFO, without obtaining a speculative ID. */
+enum { WINDOW_CALLERS = 8 };
+static void contend_window(rs_store *s, rs_batch **out, bool fail) {
+    starter clients[WINDOW_CALLERS];
+    pthread_t threads[WINDOW_CALLERS];
+    start_together = false;
+    started_batches = 0;
+    pause_sync = true;
+    fail_sync = fail;
+    unsigned before = syncs;
+    for (unsigned i = 0; i < WINDOW_CALLERS; i++) {
+        clients[i].s = s;
+        assert(!pthread_create(&threads[i], NULL, checkout, clients + i));
+    }
+    start_together = true;
+    while (!at_sync)
+        tick();
+    for (;;) {
+        pthread_mutex_lock(&s->control);
+        size_t queued = s->writer.queued;
+        pthread_mutex_unlock(&s->control);
+        if (queued == WINDOW_CALLERS)
+            break;
+        tick();
+    }
+    assert(!started_batches);
+    pause_sync = false;
+    for (unsigned i = 0; i < WINDOW_CALLERS; i++) {
+        assert(!pthread_join(threads[i], NULL));
+        assert(clients[i].result == (fail ? RS_IO : RS_OK));
+        out[i] = clients[i].batch;
+        if (fail)
+            assert(!out[i]);
+        else {
+            assert(out[i]);
+            for (unsigned j = 0; j < i; j++)
+                assert(rs_batch_id(out[i]) != rs_batch_id(out[j]));
+        }
+    }
+    assert(syncs == before + 1);
 }
 
 /* Reopen skips the entire old BID window. Force a reservation, exercise
@@ -938,7 +982,8 @@ static void begin_window(const char *path, rs_options *o) {
     assert(!rs_open_ex(path, o, &s));
     rs_batch *b[RIDSTORE_MAX_BATCHES];
     syncs = 0;
-    for (unsigned i = 0; i < RIDSTORE_MAX_BATCHES; i++)
+    contend_window(s, b, false);
+    for (unsigned i = WINDOW_CALLERS; i < RIDSTORE_MAX_BATCHES; i++)
         assert(!rs_begin(s, b + i));
     assert(stats(s).open_batches == RIDSTORE_MAX_BATCHES && syncs == 1);
     rs_batch *extra = b[0];
@@ -947,30 +992,68 @@ static void begin_window(const char *path, rs_options *o) {
         assert(!rs_abort(b[i]));
     assert(!stats(s).open_batches);
     drains = 0;
-    for (unsigned i = RIDSTORE_MAX_BATCHES; i < 1024; i++) {
+    for (unsigned i = RIDSTORE_MAX_BATCHES; i < BID_WINDOW; i++) {
         assert(!rs_begin(s, &extra));
         assert(!rs_abort(extra));
     }
-    /* Every Abort needs a drain. At least one Begin must have skipped it. */
-    assert(drains < 2 * (1024 - RIDSTORE_MAX_BATCHES) && syncs == 1);
-    fail_sync = true;
-    assert(rs_begin(s, &extra) == RS_IO && !extra);
+    /* Only Abort enters the FIFO while the reservation lasts. */
+    assert(drains == BID_WINDOW - RIDSTORE_MAX_BATCHES && syncs == 1);
+    contend_window(s, b, true);
     assert(syncs == 2 && !fail_sync);
     assert(rs_begin(s, &extra) == RS_IO && !extra);
     assert(rs_close(s) == RS_IO);
 }
 
-static void begin_order(rs_store *s) {
-    /* The preceding tests have populated the pool. An earlier in-flight
-     * request must prevent local checkout even with spare handles. */
-    rs_batch *guard = freeze(s);
-    pthread_t t;
-    assert(!pthread_create(&t, NULL, begin_queued, s));
-    while (stats(s).queued_requests < 2)
-        tick();
+/* Simulate an old reservation near the integer limit. This is the last
+ * use of this test store, since its durable ID space will be exhausted. */
+static void last_window(const char *path, rs_options *o) {
+    rs_store *s;
+    assert(!rs_open_ex(path, o, &s));
+    pthread_rwlock_wrlock(&s->lock);
+    pthread_mutex_lock(&s->batches.mutex);
+    s->ids.bid = s->ids.bid_high = UINT64_MAX - 2;
+    pthread_mutex_unlock(&s->batches.mutex);
+    pthread_rwlock_unlock(&s->lock);
+    rs_batch *a, *b, *extra;
+    assert(!rs_begin(s, &a) && rs_batch_id(a) == UINT64_MAX - 1);
+    /* The empty pool needs an allocation. A failed checkout must not
+     * consume the last ID or register a phantom handle. */
+    size_t limit = s->budget.limit;
+    s->budget.limit = 0;
+    assert(rs_begin(s, &b) == RS_NOMEM && !b);
+    s->budget.limit = limit;
     assert(stats(s).open_batches == 1);
+    assert(!rs_begin(s, &b) && rs_batch_id(b) == UINT64_MAX);
+    assert(rs_begin(s, &extra) == RS_LIMIT && !extra);
+    assert(!rs_abort(a) && !rs_abort(b));
+    assert(!rs_close(s));
+    assert(!rs_open_ex(path, o, &s));
+    assert(rs_begin(s, &extra) == RS_LIMIT && !extra);
+    assert(!rs_close(s));
+}
+
+static void independent_begin(rs_store *s) {
+    rs_batch *guard = freeze(s);
+    rs_batch *b;
+    /* The Writer is paused before taking state. Block both old checkout
+     * locks and keep the earlier Put in flight. */
+    assert(!pthread_rwlock_wrlock(&s->lock));
+    assert(!pthread_mutex_lock(&s->control));
+    assert(!rs_begin(s, &b));
+    assert(s->writer.queued == 1);
+    pthread_mutex_unlock(&s->control);
+    pthread_rwlock_unlock(&s->lock);
+    uint64_t id = rs_batch_id(b);
+    rs_batch_info info;
+    assert(id > rs_batch_id(guard));
+    assert(!rs_batch_status(s, id, &info) && info.state == RS_BATCH_OPEN);
+    assert(stats(s).open_batches == 2);
+    assert(!rs_put(b, UINT64_MAX, NULL, 0));
+    assert(stats(s).queued_requests == 2);
     hold = false;
-    assert(!pthread_join(t, NULL));
+    assert(rs_batch_wait(b) == RS_NOT_FOUND);
+    assert(!rs_abort(b));
+    assert(!rs_batch_status(s, id, &info) && info.state == RS_BATCH_ABORTED);
     assert(!rs_abort(guard));
     assert(stats(s).open_batches == 0);
 }
@@ -1328,7 +1411,7 @@ int main(int argc, char **argv) {
     split_group(s);
     blocks(s);
     parallel_begin(s);
-    begin_order(s);
+    independent_begin(s);
     cold_visibility(s);
     prior_address(s);
     writer_during_build(s);
@@ -1367,6 +1450,7 @@ int main(int argc, char **argv) {
     pipeline(argv[1], o, id, false);
     pipeline(argv[1], o, id, true);
     early_reuse(argv[1], o);
+    last_window(argv[1], &o);
     assert(!rs_verify(argv[1]));
     puts("PASS channel (90 puts + 10 commits, 1 write, 1 sync)");
 }
