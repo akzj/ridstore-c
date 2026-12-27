@@ -47,9 +47,11 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
         e = RS_IO;
     if (j->op == SUBMIT) {
         assert(j->ack);
+        rs_test_point("submit-start");
         if (!e)
             e = stage(s, b, j->ack);
         rsi_batch_finish(b, e);
+        rs_test_point("submit-end");
         return e;
     }
     if (e)
@@ -100,10 +102,12 @@ static void process(rs_store *s, channel_view *view) {
         /* No access to j or its payload after returning these bytes. */
         rsi_channel_consumed(s, view);
     }
+    rs_test_point("round-end-start");
     if (s->maintenance.waiters)
         rsi_publication_fence(s);
     else
         rsi_publication_submit(s);
+    rs_test_point("round-end-finish");
 }
 
 static bool expired(struct timespec end) {
@@ -126,9 +130,11 @@ void *rsi_writer_main(void *arg) {
             reply *ready = rsi_publication_collect(s, view.result);
             /* With more work, reply before it can delay the prior commits.
              * Otherwise unlock state and notify while returning to sleep. */
-            if (view.available || s->log.buffered)
+            if (view.available || s->log.buffered) {
+                rs_test_point("busy-notify-start");
                 rsi_channel_notify(ready);
-            else
+                rs_test_point("busy-notify-end");
+            } else
                 view.acks = ready;
         }
         if (s->log.buffered && expired(s->log.deadline))

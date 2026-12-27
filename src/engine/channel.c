@@ -162,7 +162,9 @@ void rsi_channel_notify(reply *acks) {
         acks = ack->next;
         pthread_mutex_lock(&ack->mutex);
         ack->done = true;
+        rs_test_point("reply-signal-start");
         pthread_cond_signal(&ack->ready);
+        rs_test_point("reply-signal-end");
         pthread_mutex_unlock(&ack->mutex);
         rs_test_point("reply-released");
     }

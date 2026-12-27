@@ -183,6 +183,45 @@ static uint64_t read_id(rs_store *s, uint64_t id, rs_token *t) {
     assert(!rs_get(s, id, &value, &n, t) && n == sizeof value);
     return value;
 }
+static void check_sorted_batch(rs_store *s, uint64_t first, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        uint64_t id = first + i;
+        if (i % 7 == 0) {
+            size_t n = 0;
+            assert(rs_get(s, id, NULL, &n, NULL) == RS_NOT_FOUND);
+        } else
+            assert(read_id(s, id, NULL) == id);
+    }
+}
+
+static uint64_t sorted_batch(rs_store *s, unsigned count, unsigned prefix) {
+    rs_batch *b;
+    uint64_t first;
+    assert(!rs_begin(s, &b));
+    /* Allocation itself inserts sorted mutation slots. Use another batch
+     * for the overwrite so its first touches determine the actual order. */
+    assert(!rs_allocate_range(b, count, &first));
+    for (unsigned i = 0; i < count; i++)
+        assert(!rs_put(b, first + i, &first, sizeof first));
+    assert(!rs_commit(b, NULL));
+    assert(!rs_begin(s, &b));
+    sorts = 0;
+    for (unsigned k = 0; k < count; k++) {
+        /* An ordered prefix of high keys, then the remaining keys in reverse. */
+        unsigned i = k < prefix ? count - prefix + k : count - k - 1;
+        uint64_t id = first + i, old = 0;
+        assert(!rs_put(b, id, &old, sizeof old));
+        if (i % 7 == 0)
+            assert(!rs_delete(b, id));
+        else
+            assert(!rs_put(b, id, &id, sizeof id));
+    }
+    assert(!rs_commit(b, NULL));
+    assert(sorts == 1);
+    check_sorted_batch(s, first, count);
+    return first;
+}
+
 static uint64_t mixed(rs_store *s) {
     job jobs[10] = {0};
     uint64_t ids[90];
@@ -1470,8 +1509,16 @@ int main(int argc, char **argv) {
     blind_writes(s);
     writer_during_build(s);
     backlog(s);
+    uint64_t reverse = sorted_batch(s, 128, 0);
+    uint64_t partial = sorted_batch(s, 127, 96);
+    uint64_t large = sorted_batch(s, 129, 0);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
+    assert(!rs_open_ex(argv[1], &o, &s));
+    check_sorted_batch(s, reverse, 128);
+    check_sorted_batch(s, partial, 127);
+    check_sorted_batch(s, large, 129);
+    assert(!rs_close(s));
     writer_lookup(argv[1], o, false);
     writer_lookup(argv[1], o, true);
     o.queue_bytes = (size_t)rsi_request_bytes(32);

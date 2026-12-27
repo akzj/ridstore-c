@@ -39,7 +39,8 @@ fields = ("backend,mode,repeat,work,bytes,batch,threads,queue_bytes,commits,puts
 if profile:
     fields += (",payload_copies,lock_ns,queue_ns,enqueue_copy_ns,encode_ns,append_copy_ns,admission_ns,"
                "pwrite_ns,fsync_ns,puts_per_drain,pread_per_million,pwrite_per_million,"
-               "fsync_per_million,write_amp,enqueue_crc_ns")
+               "fsync_per_million,write_amp,enqueue_crc_ns,submit_pct,round_end_pct,"
+               "busy_notify_pct,busy_signal_coverage_pct,busy_signal_ns")
 fields += ",mapping_cache_bytes,mapping_hits,mapping_misses"
 print(fields, flush=True)
 for iteration in range(1, args.repeat + 1):

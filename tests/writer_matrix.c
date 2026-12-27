@@ -35,11 +35,15 @@ static _Thread_local producer_stats *local;
 static _Thread_local uint64_t started;
 static struct {
     uint64_t drains, encode, append, copies, admission, write_ns, reads, writes, bytes;
+    uint64_t submit, finish, notify, signals, signal_ns;
     _Atomic uint64_t sync_ns, syncs;
 } writer;
 static _Atomic bool measuring;
 void rs_test_point(const char *p) {
     static bool copying_put;
+    /* Only the busy Writer owns these counters. The Flusher also signals
+     * replies, so scope signal timing to this thread's notification loop. */
+    static _Thread_local uint64_t submit, finish, notify, signal_start;
     if (!measuring)
         return;
     if (local) {
@@ -71,6 +75,26 @@ void rs_test_point(const char *p) {
             writer.copies++;
         } else if (!strcmp(p, "space-end"))
             writer.admission += NS() - started;
+        else if (!strcmp(p, "submit-start"))
+            submit = NS();
+        else if (!strcmp(p, "submit-end"))
+            writer.submit += NS() - submit;
+        else if (!strcmp(p, "round-end-start"))
+            finish = NS();
+        else if (!strcmp(p, "round-end-finish") && finish) {
+            writer.finish += NS() - finish;
+            finish = 0;
+        } else if (!strcmp(p, "busy-notify-start"))
+            notify = NS();
+        else if (!strcmp(p, "busy-notify-end") && notify) {
+            writer.notify += NS() - notify;
+            notify = 0;
+        } else if (notify && !strcmp(p, "reply-signal-start"))
+            signal_start = NS();
+        else if (notify && !strcmp(p, "reply-signal-end")) {
+            writer.signal_ns += NS() - signal_start;
+            writer.signals++;
+        }
     }
 }
 bool rs_test_fail(const char *p) {
@@ -345,6 +369,11 @@ int main(int argc, char **argv) {
            1000000. * (writer.reads + total.reads) / n, 1000000. * writer.writes / n,
            1000000. * writer.syncs / n, writer.bytes / (n * bytes));
     printf(",%.1f", total.crc / n);
+    double pct = 100. / (seconds * 1e9);
+    assert(writer.signals <= count);
+    printf(",%.2f,%.2f,%.2f,%.2f,%.1f", writer.submit * pct, writer.finish * pct,
+           writer.notify * pct, 100. * writer.signals / count,
+           writer.signals ? (double)writer.signal_ns / writer.signals : 0.);
 #endif
     printf(",%zu,%llu,%llu", o.mapping_cache_bytes,
            (unsigned long long)(after.mapping_hits - before.mapping_hits),

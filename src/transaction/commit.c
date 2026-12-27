@@ -54,6 +54,31 @@ static int compare(const void *a, const void *b) {
     uint64_t x = ((const entry *)a)->id, y = ((const entry *)b)->id;
     return (x > y) - (x < y);
 }
+
+static void sort_mutations(mutation *items, size_t count) {
+    /* Allocated ranges already arrive in RID order. Reuse the sorted prefix
+     * for small batches and bound quadratic work on reverse-ordered input. */
+    size_t i = 1;
+    while (i < count && items[i - 1].change.id <= items[i].change.id)
+        i++;
+    if (i >= count)
+        return;
+    rs_test_point("commit-sort");
+    if (count > 128) {
+        qsort(items, count, sizeof *items, compare);
+        return;
+    }
+    for (; i < count; i++) {
+        mutation value = items[i];
+        size_t j = i;
+        while (j && items[j - 1].change.id > value.change.id) {
+            items[j] = items[j - 1];
+            j--;
+        }
+        items[j] = value;
+    }
+}
+
 rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
     if (s->failed)
         return RS_IO;
@@ -76,14 +101,7 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
                 return RS_CONFLICT;
         }
     }
-    /* Allocation ranges arrive in RID order, even with interleaved batches. */
-    for (size_t i = 1; i < b->count; i++) {
-        if (b->items[i - 1].change.id > b->items[i].change.id) {
-            rs_test_point("commit-sort");
-            qsort(b->items, b->count, sizeof *b->items, compare);
-            break;
-        }
-    }
+    sort_mutations(b->items, b->count);
     uint32_t offset = s->commits.ends[s->commits.staged];
     /* Only ends[staged] exposes encoded bytes. A rejected prefix is scratch
      * and never transfers any Put references out of the batch. */

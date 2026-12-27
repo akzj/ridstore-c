@@ -16,7 +16,7 @@ make -s writer-profile WRITER_ARGS="--bytes 16 64 256 1024 4096 65536 --threads 
 
 [驱动](../tools/writer_matrix.py)对参数列表取笛卡尔积，每个组合和每轮都建新库，结束后自动清理。queue-bytes 为 0 时取引擎默认值。每组总提交数向上取齐到线程数的倍数，测量载荷受 --mib 限制，默认 64 MiB。单轮都放不下时会报错。预装数据、记录头、映射和额外文件不计入该限制。大值或大批次应先看实际 commits 列，少于 1000 个样本时 P999 就是最大值。
 
-[测试程序](../tests/writer_matrix.c)禁用定时维护，保留真实日志、同步、按需检查点和换段。线程就绪后统一起跑，计时结束后核对提交数、存活数和在途请求，关闭、离线校验、重开并逐条比对最终值。采用三种负载。
+[测试程序](../tests/writer_matrix.c)禁用定时维护，保留真实日志、同步、按需检查点和换段。线程就绪后统一起跑，计时结束后核对提交数、存活数和在途请求，关闭、离线校验、重开并逐条比对最终值。采用四种负载。
 
 - insert 每批同步申请一段连续 RID，再写入并提交。
 - overwrite 预先写入并生成检查点。各线程拥有独立的 RID 集合，按固定伪随机排列循环覆盖。每线程使用至多 1024 个键，按完整批次取整，至少一批。测量轮数更少时只预装实际用到的键。
@@ -216,3 +216,16 @@ Apple M5 Pro，macOS，默认 16 MiB 队列，开启 fsync，关闭周期维护�
 ```sh
 make -s writer-matrix WRITER_ARGS="--bytes 64 --batch 100 --threads 32 --commits 4096 --repeat 6 --mapping-cache-bytes 1048576"
 ```
+
+## Writer 提交与通知计时
+
+```sh
+make -s writer-profile WRITER_ARGS="--bytes 64 --threads 1 8 32 --batch 1 10 100 --commits 8192 --mapping-cache-bytes 1048576 --repeat 5"
+```
+
+以下列仅出现在 profile 中。百分比以基准计时窗口为分母，包含调度等待。探针本身会扰动小请求，版本间的吞吐与延迟对比请用 writer-matrix。参见[应答与批内排序实测](writer-notify.md)。
+
+- submit_pct 统计 Writer 处理 SUBMIT 时从准备提交到释放 Batch 的时间，包含可能发生的同步屏障和检查点。
+- round_end_pct 统计每轮消费完毕后的提交刷盘请求或维护屏障，包含写出尾部数据。Flusher 独立执行的同步可以与这段时间重叠。
+- busy_notify_pct 统计 Writer 收到持久化结果、还有请求或缓冲数据时直接通知上一组提交者的时间。排除空闲发布、返回休眠前的应答和屏障内的通知。
+- busy_signal_coverage_pct 是该路径调用 pthread_cond_signal 的次数占全部成功提交的百分比。busy_signal_ns 是这些调用的平均耗时，包含探针成本，已经计入 busy_notify_pct。覆盖率为零时均值列填零，不能推断其他路径没有通知成本。
