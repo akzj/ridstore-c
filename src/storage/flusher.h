@@ -7,7 +7,9 @@ typedef struct {
     uint64_t durable, groups, ns, max_ns;
     bool failed;
 } flush_result;
-void *rsi_flusher_main(void *arg);
+/* Sync worker only. Enter and return with control held. False on shutdown
+ * or after reporting an error. Newer requests coalesce during I/O. */
+bool rsi_flusher_step_locked(rs_store *s);
 void rsi_flusher_stop(rs_store *s);
 void rsi_flusher_request(rs_store *s, int fd, uint64_t target);
 rs_result rsi_flusher_wait(rs_store *s);

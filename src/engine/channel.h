@@ -61,6 +61,8 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload);
 /* Start with a zeroed view. Each advance returns the previous range and
  * replies before waiting for and taking the next snapshot under one lock. */
 bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec *deadline);
+/* The locked variant requires control. Both consume the entire chain. */
+void rsi_channel_notify_locked(reply *acks);
 void rsi_channel_notify(rs_store *s, reply *acks);
 void rsi_channel_release(rs_store *s, channel_view *view);
 #endif

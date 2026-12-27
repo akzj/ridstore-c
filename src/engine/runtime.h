@@ -6,6 +6,7 @@
 /* An offline verified handle holds the directory lock and has no workers. */
 rs_result rsi_audit_open(const char *path, rs_store **out);
 void rsi_audit_close(rs_store *s);
+void *rsi_sync_main(void *arg);
 void *rsi_writer_main(void *arg);
 void *rsi_maintenance_main(void *arg);
 /* Hold maintenance.serial, never the state lock. Foreground compaction

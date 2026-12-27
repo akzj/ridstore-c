@@ -9,10 +9,10 @@
 #include "engine/publication.h"
 #include <assert.h>
 
-static rs_result stage(rs_store *s, publication *g, rs_batch *b, reply *ack) {
+static rs_result stage(rs_store *s, rs_batch *b, reply *ack) {
     size_t n = rsi_batch_size(b);
     if (!rsi_commit_fits(s, n)) {
-        rsi_publication_fence(s, g);
+        rsi_publication_fence(s);
         rs_test_point("group-replied");
         if (s->failed)
             return RS_IO;
@@ -30,8 +30,7 @@ static rs_result stage(rs_store *s, publication *g, rs_batch *b, reply *ack) {
     return rsi_batch_stage(b, &ack->value);
 }
 
-static rs_result execute(rs_store *s, publication *g, space_sample *sample, const request *j,
-                         const void *data) {
+static rs_result execute(rs_store *s, space_sample *sample, const request *j, const void *data) {
     rs_batch *b = j->batch;
     switch (j->op) {
     case BEGIN:
@@ -48,7 +47,7 @@ static rs_result execute(rs_store *s, publication *g, space_sample *sample, cons
     if (j->op == SUBMIT) {
         assert(j->ack);
         if (!e)
-            e = stage(s, g, b, j->ack);
+            e = stage(s, b, j->ack);
         rsi_batch_finish(b, e);
         return e;
     }
@@ -77,17 +76,17 @@ static rs_result execute(rs_store *s, publication *g, space_sample *sample, cons
     }
 }
 
-static void process(rs_store *s, channel_view *view, publication *group) {
+static void process(rs_store *s, channel_view *view) {
     space_sample sample = {0};
     const request *j;
     while ((j = rsi_channel_next(view))) {
-        rs_result e = execute(s, group, &sample, j, j + 1);
+        rs_result e = execute(s, &sample, j, j + 1);
         /* execute may publish the preceding group before staging this
          * request. Only completed requests may enter the reply list. */
         if (j->ack) {
             j->ack->rc = e;
             if (j->op == SUBMIT && rsi_commit_count(s)) {
-                rsi_publication_add(s, group, j->ack);
+                rsi_publication_add(s, j->ack);
                 continue;
             }
             j->ack->next = view->acks;
@@ -96,9 +95,9 @@ static void process(rs_store *s, channel_view *view, publication *group) {
             rsi_batch_fail(j->batch, e);
     }
     if (s->maintenance.waiters)
-        rsi_publication_fence(s, group);
+        rsi_publication_fence(s);
     else
-        rsi_publication_submit(s, group);
+        rsi_publication_submit(s);
 }
 
 static bool expired(struct timespec end) {
@@ -111,7 +110,6 @@ void *rsi_writer_main(void *arg) {
     bool armed = false;
     struct timespec deadline = {0};
     channel_view view = {0};
-    publication group = {0};
     while (rsi_channel_advance(s, &view, armed ? &deadline : NULL)) {
         if (view.available)
             rs_test_point("writer-drained");
@@ -119,7 +117,7 @@ void *rsi_writer_main(void *arg) {
         pthread_rwlock_wrlock(&s->lock);
         rs_test_point("writer-lock-start");
         if (view.completion) {
-            reply *ready = rsi_publication_collect(s, &group, view.result);
+            reply *ready = rsi_publication_collect(s, view.result);
             /* With more work, reply before it can delay the prior commits.
              * Otherwise unlock state and notify while returning to sleep. */
             if (view.available || s->log.buffered)
@@ -130,14 +128,14 @@ void *rsi_writer_main(void *arg) {
         if (s->log.buffered && expired(s->log.deadline))
             rsi_write_tail(s);
         if (view.available)
-            process(s, &view, &group);
+            process(s, &view);
         armed = s->log.buffered && !s->failed;
         deadline = s->log.deadline;
         rs_test_point("writer-lock-end");
         pthread_rwlock_unlock(&s->lock);
     }
     pthread_rwlock_wrlock(&s->lock);
-    rsi_publication_fence(s, &group);
+    rsi_publication_fence(s);
     pthread_rwlock_unlock(&s->lock);
     return NULL;
 }

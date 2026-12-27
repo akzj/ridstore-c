@@ -300,6 +300,8 @@ int main(int argc, char **argv) {
         free(w->readbuf);
     }
     OK(rs_close(store));
+    uint64_t idle = after.idle_published_batches - before.idle_published_batches;
+    assert(idle <= count);
     double syncs = after.sync_groups - before.sync_groups;
     printf("%s,%u,%u,%u,%zu,%zu,%.0f,%.0f,%.2f,%.2f,%.1f", argv[2], bytes, batch, threads,
            o.queue_bytes, count, mutations / seconds, count / seconds,
@@ -312,6 +314,7 @@ int main(int argc, char **argv) {
            (unsigned long long)(after.queue_waits - before.queue_waits),
            (unsigned long long)(after.buffer_writes - before.buffer_writes),
            (unsigned long long)(after.checkpoints - before.checkpoints));
+    printf(",%.2f", 100.0 * idle / count);
 #ifdef RS_TESTING
     double n = mutations;
     assert(writer.drains && writer.syncs >= syncs);

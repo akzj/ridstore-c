@@ -40,12 +40,12 @@ allowed = {
     "recovery": "history segment budget codec io log manifest mapping index snapshot",
     "gc": "segment batch budget checkpoint io log index channel",
     "maintenance": "checkpoint io gc",
-    "store": "flusher log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping",
+    "store": "publication flusher log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping",
 }
 
 # nm cannot detect direct access through the shared store definition.
 # Keep embedded transaction state local even in private inline helpers.
-fields = {"batches": "batch", "commits": "commit", "history": "history"}
+fields = {"publication": "publication", "batches": "batch", "commits": "commit", "history": "history"}
 # Only the shared composition root may cross back into engine from below.
 headers = {
     "base": {"base"},

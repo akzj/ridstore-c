@@ -16,7 +16,7 @@ static atomic_bool release_pages, installing, pause_before_root, before_root;
 static atomic_bool pause_write, at_write, fail_write;
 static atomic_bool hold, paused, fail_sync, stop_after_group, group_replied;
 static atomic_uint lookups, sorts, pages;
-static atomic_bool gate;
+static atomic_bool gate, candidate, missed, hold_candidate;
 static atomic_uint permit;
 static atomic_uint writes, syncs, checks, drains;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
@@ -24,6 +24,13 @@ static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "idle-candidate")) {
+        candidate = true;
+        while (hold_candidate)
+            tick();
+    }
+    if (!strcmp(where, "idle-lock-missed"))
+        missed = true;
     if (!strcmp(where, "writer-drained"))
         writer_thread = true;
     if (stop_after_group && !strcmp(where, "group-replied")) {
@@ -786,6 +793,58 @@ static void pipeline(const char *path, rs_options o, uint64_t id, bool fail) {
     assert(!rs_close(s));
 }
 
+/* Force the race between the two eligibility checks. The sync thread
+ * drops control first, so the Writer can take the completion itself. */
+enum handoff { DIRECT, NEW_REQUEST, READER };
+static void handoff_test(rs_store *s, uint64_t id, enum handoff mode) {
+    job j = {0};
+    rs_batch *other;
+    assert(!rs_begin(s, &other));
+    assert(!rs_begin(s, &j.b));
+    uint64_t value = read_id(s, id, NULL) + 1;
+    assert(!rs_put(j.b, id, &value, sizeof value));
+    assert(!rs_batch_wait(j.b));
+    rs_stats before = stats(s);
+    pause_sync = true;
+    assert(!pthread_create(&j.thread, NULL, commit, &j));
+    while (!at_sync)
+        tick();
+    for (;;) {
+        pthread_mutex_lock(&s->control);
+        bool parked = s->writer.parked && !s->writer.queued;
+        pthread_mutex_unlock(&s->control);
+        if (parked)
+            break;
+        tick();
+    }
+    candidate = missed = false;
+    hold_candidate = mode == NEW_REQUEST;
+    if (mode == READER)
+        pthread_rwlock_rdlock(&s->lock);
+    pause_sync = false;
+    while (!candidate)
+        tick();
+    if (mode == NEW_REQUEST) {
+        assert(!rs_batch_wait(other));
+        /* Writer must publish and reply even with the sync thread stalled. */
+        done(&j, RS_OK);
+        hold_candidate = false;
+    } else {
+        if (mode == READER) {
+            while (!missed)
+                tick();
+            pthread_rwlock_unlock(&s->lock);
+        }
+        done(&j, RS_OK);
+    }
+    assert(!rs_abort(other));
+    rs_stats after = stats(s);
+    assert(j.seq == before.commit_seq + 1 && after.commit_seq == j.seq);
+    assert(after.synced_batches == before.synced_batches + 1);
+    assert(after.idle_published_batches == before.idle_published_batches + (mode == DIRECT));
+    assert(read_id(s, id, NULL) == value);
+}
+
 static void failure(rs_store *s, uint64_t id) {
     job jobs[2] = {0};
     for (int i = 0; i < 2; i++)
@@ -916,13 +975,13 @@ static void ring_test(void) {
      * a queued request must survive retirement of the first view. */
     channel_view v = {0};
     s.flusher.durable = 10;
-    s.writer.completion = true;
+    s.flusher.completion = true;
     assert(rsi_channel_advance(&s, &v, NULL));
-    assert(!v.available && v.completion && v.result.durable == 10 && !s.writer.completion);
+    assert(!v.available && v.completion && v.result.durable == 10 && !s.flusher.completion);
     reply ack = {.ready = PTHREAD_COND_INITIALIZER};
     v.acks = &ack;
     s.flusher.durable = 20;
-    s.writer.completion = true;
+    s.flusher.completion = true;
     for (unsigned i = 1; i <= 3; i++)
         assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 1}, "x"));
     assert(rsi_channel_advance(&s, &v, NULL));
@@ -1071,6 +1130,11 @@ int main(int argc, char **argv) {
     early_write(argv[1], o, id, true, false);
     early_write(argv[1], o, id, true, true);
     assert(!rs_verify(argv[1]));
+    assert(!rs_open_ex(argv[1], &o, &s));
+    handoff_test(s, id, DIRECT);
+    handoff_test(s, id, NEW_REQUEST);
+    handoff_test(s, id, READER);
+    assert(!rs_close(s));
     pipeline(argv[1], o, id, false);
     pipeline(argv[1], o, id, true);
     assert(!rs_verify(argv[1]));

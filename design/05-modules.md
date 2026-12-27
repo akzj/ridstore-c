@@ -1,13 +1,13 @@
 # 05 · 模块边界与状态发布
 
-[公共 API](../include/ridstore.h) 和[磁盘格式](../docs/rc.md)沿用 v1.0.0-rc.1。写入端有三个不同的生命周期。应用操作开放的 Batch，Writer 处理一轮请求并决定同步时机，Commit 持有跨越同步的编码结果和段引用。History 只记录已确定的批次结果。
+[公共 API](../include/ridstore.h) 新增了 rs_stats 统计字段，应用需重新编译。[磁盘格式](../docs/rc.md)与本轮调整前相同。写入端有三个不同的生命周期。应用操作开放的 Batch，Writer 处理一轮请求并决定同步时机，Commit 持有跨越同步的编码结果和段引用。History 只记录已确定的批次结果。
 
 ## 一次提交如何交接
 
 1. [Batch](../src/transaction/batch.c) 持有句柄、写集合、条件集合及临时索引。Put 追加后通过 Segment 取得未提交引用，覆盖或删除时归还前一个引用。
-2. [Writer](../src/engine/writer.c) 通过 `rsi_commit_fits` 检查整组容量，必要时先同步或推进检查点。[Publication](../src/engine/publication.c) 跨轮持有提交位置和应答，向 [Flusher](../src/storage/flusher.c) 请求同步。
+2. [Writer](../src/engine/writer.c) 通过 `rsi_commit_fits` 检查整组容量，必要时先同步或推进检查点。[Publication](../src/engine/publication.c) 跨轮持有提交位置和应答，向 [Flusher](../src/storage/flusher.c) 请求同步。Publication 还负责调度刷盘线程。Writer 空闲时，刷盘线程可[认领完成通知并发布](../docs/publication.md#空闲时由刷盘线程发布)。
 3. Batch 把可变数组借给 [Commit](../src/transaction/commit.c)。Commit 在本次调用内排序、按提交顺序校验、预留容量并编码。成功追加后，编码缓冲接管入组的 Put 引用。Batch 回池时只释放仍归它所有的引用，包括搬迁中跳过的副本。Commit 不保留 Batch 指针。
-4. 同步期间，状态查询通过 Commit 中的批次号识别仍待发布的提交。同步成功后按序更新 Mapping 和 History，只释放已发布前缀的引用。同步失败时只释放引用，调用方收到 RS_UNKNOWN，不能登记为已取消。
+4. 同步期间，状态查询通过 Commit 中的批次号识别仍待发布的提交。同步成功后，Publication 在状态写锁下按序更新 Mapping 和 History，只释放已发布前缀的引用。同步失败时只释放引用，调用方收到 RS_UNKNOWN，不能登记为已取消。
 5. [History](../src/transaction/history.c) 管理有界终态记录。明确取消和提交前失败由 Batch 记录，发布由 Commit 记录，启动时由 Recovery 根据有效日志重建。离线校验不分配历史表。
 
 ## 六个目录与状态所有权

@@ -2,6 +2,17 @@
 #define RSI_ENGINE_STATE_H
 #include "base/common.h"
 #include <pthread.h>
+
+/* Never retain a ring address or recycled batch. */
+typedef struct {
+    uint64_t end;
+    struct reply *acks;
+} pending_commit;
+typedef struct {
+    pending_commit entries[COMMIT_GROUP_LIMIT];
+    uint64_t requested;
+} publication_state;
+
 typedef struct {
     uint8_t *ring;
     size_t head, tail, wrap; /* Under control, includes the Writer-owned prefix. */
@@ -9,7 +20,8 @@ typedef struct {
     pthread_cond_t ready, space;
     size_t queued, queued_bytes, blocked;
     uint64_t waits, sync_groups, synced_batches, sync_ns, sync_max_ns;
-    bool stop, io_active, completion;
+    uint64_t idle_published_batches;
+    bool stop, io_active, parked;
 } writer_state;
 typedef struct {
     pthread_t thread;

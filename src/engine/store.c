@@ -189,7 +189,7 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         if (!e)
             rsi_cache_init(&s->index, options.mapping_cache_bytes);
 #endif
-        bool started = !e && !pthread_create(&s->flusher.thread, NULL, rsi_flusher_main, s);
+        bool started = !e && !pthread_create(&s->flusher.thread, NULL, rsi_sync_main, s);
         if (!e && !started)
             e = RS_IO;
         if (!e && pthread_create(&s->writer.thread, NULL, rsi_writer_main, s))

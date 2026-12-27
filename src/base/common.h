@@ -8,6 +8,8 @@
 #include <sys/types.h>
 #include <string.h>
 
+enum { COMMIT_GROUP_LIMIT = 128 };
+
 #ifdef RS_TESTING
 void rs_test_point(const char *where);
 bool rs_test_fail(const char *where);

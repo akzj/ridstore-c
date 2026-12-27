@@ -1,7 +1,6 @@
 #ifndef RSI_TXN_STATE_H
 #define RSI_TXN_STATE_H
 #include "base/common.h"
-enum { COMMIT_GROUP_LIMIT = 128 };
 
 /* Checkout takes the state write lock or the read lock plus control.
  * Status reads the registry under both locks. */

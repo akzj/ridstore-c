@@ -120,6 +120,7 @@ typedef struct {
     rs_result maintenance_error;
     uint64_t space_available, space_rejections; /* last filesystem sample, denied admissions */
     uint64_t synced_batches, group_sync_ns, group_sync_max_ns;
+    uint64_t idle_published_batches; /* subset published on the sync thread */
     uint64_t checkpoint_build_ns, checkpoint_install_ns, recovery_ns, replayed_commits;
     uint64_t mapping_hits, mapping_misses;
     uint64_t gc_scans, gc_scan_bytes, gc_copy_bytes, gc_yields;

@@ -84,7 +84,7 @@ const request *rsi_channel_next(channel_view *v) {
 
 /* Each reply lives on a caller's stack. Forget the list before any
  * caller can regain control and destroy its condition variable. */
-static void notify_locked(reply *acks) {
+void rsi_channel_notify_locked(reply *acks) {
     for (reply *ack = acks; ack; ack = ack->next) {
         ack->done = true;
         pthread_cond_signal(&ack->ready);
@@ -93,12 +93,12 @@ static void notify_locked(reply *acks) {
 
 void rsi_channel_notify(rs_store *s, reply *acks) {
     pthread_mutex_lock(&s->control);
-    notify_locked(acks);
+    rsi_channel_notify_locked(acks);
     pthread_mutex_unlock(&s->control);
 }
 
 static void release_locked(writer_state *w, channel_view *view) {
-    notify_locked(view->acks);
+    rsi_channel_notify_locked(view->acks);
     view->acks = NULL;
     if (!view->available)
         return;
@@ -123,17 +123,19 @@ bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec 
     writer_state *w = &s->writer;
     pthread_mutex_lock(&s->control);
     release_locked(w, view);
-    while (!w->queued && !w->stop && !w->completion) {
+    while (!w->queued && !w->stop && !s->flusher.completion) {
+        w->parked = true;
         if (!deadline)
             pthread_cond_wait(&w->ready, &s->control);
         else if (pthread_cond_timedwait(&w->ready, &s->control, deadline) == ETIMEDOUT)
             break;
     }
+    w->parked = false;
     *view = (channel_view){.ring = w->ring,
                            .cursor = w->head,
                            .wrap = w->wrap,
                            .available = w->queued_bytes,
-                           .completion = w->completion};
+                           .completion = s->flusher.completion};
     if (view->completion)
         view->result = rsi_flusher_collect_locked(s);
     bool run = w->queued || !w->stop;

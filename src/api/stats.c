@@ -28,6 +28,7 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.memory_bytes = atomic_load(&s->budget.bytes);
     st.buffer_writes = s->log.writes;
     st.synced_batches = s->writer.synced_batches;
+    st.idle_published_batches = s->writer.idle_published_batches;
     st.group_sync_ns = s->writer.sync_ns;
     st.group_sync_max_ns = s->writer.sync_max_ns;
     st.recovery_ns = s->recovery_ns;
