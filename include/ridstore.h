@@ -107,6 +107,16 @@ rs_result rs_allocate_range(rs_batch *b, uint32_t count, uint64_t *first);
  * Put, delete and expect enqueue in FIFO order. Inputs may be reused on return.
  * RS_OK means accepted. Deferred errors fail the batch at wait or commit. */
 rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t len);
+typedef struct {
+    uint64_t id;
+    const void *data;
+    size_t len;
+} rs_put_item;
+/* Enqueue a nonempty array of Puts in order, with no intervening requests.
+ * Admission is all or none. RS_LIMIT if the entire array cannot fit in
+ * queue_bytes. Both the array and payloads may be reused on return.
+ * As with rs_put, execution errors surface at batch_wait or commit. */
+rs_result rs_putv(rs_batch *b, const rs_put_item *items, size_t count);
 rs_result rs_delete(rs_batch *b, uint64_t id);
 /* Check any RID at commit, independently of write order or membership.
  * NULL expects absence. Equal repeats are idempotent. A commit requires a write. */

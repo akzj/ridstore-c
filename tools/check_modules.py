@@ -113,7 +113,7 @@ public = set(re.findall(r"\b(rs_\w+)\s*\(", Path("include/ridstore.h").read_text
 api = {
     "store": "defaults create create_ex open open_ex close verify",
     "read": "get",
-    "write": "begin allocate allocate_range put delete expect batch_wait commit abort",
+    "write": "begin allocate allocate_range put putv delete expect batch_wait commit abort",
     "async": "commit_group_create commit_async put_commit_async commit_wait commit_group_destroy",
     "stats": "status count_live",
     "maintenance": "set_background_gc",

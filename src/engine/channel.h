@@ -75,6 +75,7 @@ rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch 
                            uint64_t *value);
 /* Admission only. A supplied reply must live through rsi_channel_wait. */
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload);
+rs_result rsi_channel_putv(rs_store *s, rs_batch *b, const rs_put_item *items, size_t count);
 /* Start with a zeroed view. Each advance returns the previous range and
  * replies before waiting for and taking the next snapshot under one lock. */
 bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec *deadline);

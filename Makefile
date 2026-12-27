@@ -306,6 +306,7 @@ writer-matrix writer-profile:
 
 .PHONY: writer-smoke
 writer-smoke: $(OUT)/writer-matrix $(OUT)/writer-profile
+	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work insert overwrite striped mixed --bytes 64 --threads 4 --batch 10 --vector 3 --commits 32 --queue-bytes 312 0 >/dev/null || exit 1; done
 	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work overwrite insert --bytes 64 --threads 4 --batch 1 10 --commits 76 --depth 8 --combined --queue-bytes 104 >/dev/null || exit 1; done
 	@python3 tools/writer_matrix.py ./$(OUT)/writer-matrix $(MAPPING) --work overwrite insert --bytes 64 --threads 4 --batch 1 --commits 76 --depth 1 8 --queue-bytes 512 >/dev/null
 	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work insert overwrite striped mixed --bytes 64 --threads 4 --batch 10 --commits 32 --queue-bytes 512 0 >/dev/null || exit 1; done

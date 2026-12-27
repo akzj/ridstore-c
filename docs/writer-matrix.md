@@ -247,3 +247,7 @@ profile 的 begin_lock_ns 是调用线程执行本地 Begin 时首次获取注�
 ## 合并最后一次 Put 和异步提交
 
 正数深度配合 `--combined` 使用 [rs_put_commit_async](put-commit.md)，输出 combined 为 1。最后一次写入的入队时间计入 commit 延迟，put_loop_ns 只含前面的写入以及生成最后一条载荷的时间。两种模式请比较整批延迟和总吞吐。profile 的 lock_ns 包含写入请求取锁时间，按记录数平均。submit_lock_ns 只统计独立提交请求入队的取锁时间，按提交数平均，合并模式为零。
+
+## 同一 Batch 内的批量入队
+
+`--vector N` 每收集 N 条写入就调用一次 [rs_putv](putv.md)，末尾不足 N 条也立即发送。取 0 时使用 rs_put。N 不超过 batch，且整组需要能放入 queue_bytes。这个基准将 --vector 和 --combined 作为两种独立测试方式。--depth 仍表示每个生产者在等待前提交的事务数。vector 输入数组和载荷内存在线程起跑前分配，填入 RID、版本和描述符的时间计入 put_loop_ns。profile 的 lock_ns 按记录数摊分整组取锁时间。

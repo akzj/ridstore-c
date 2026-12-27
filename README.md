@@ -1,5 +1,7 @@
 # ridstore-c
 
+[批量写入](docs/putv.md)支持同一 Batch 的多个 Put 一次入队，调用方可以在事务过程中多次使用 rs_putv。
+
 [单条写入与异步提交](docs/put-commit.md)可用 rs_put_commit_async 一次入队，按原有等待组收取结果。
 
 [Batch 句柄回收](docs/batch-return.md)由 Writer 单向归还，Begin 按需批量领取。

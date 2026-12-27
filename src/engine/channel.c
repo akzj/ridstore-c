@@ -56,16 +56,20 @@ static void copy_payload(request *slot, const void *payload, size_t len) {
     rs_test_point("enqueue-copy-end");
 }
 
-static void copy_unlocked(rs_store *s, request *slot, const void *payload, size_t len) {
+/* One marker covers the entire reserved span, even when it contains
+ * multiple ordinary WRITE records. No bytes are readable until finish. */
+static void begin_copy(rs_store *s, pending_copy *copy, request *slot) {
     writer_state *w = &s->writer;
-    pending_copy copy = {.prev = w->last_copy, .offset = (size_t)((uint8_t *)slot - w->ring)};
-    if (copy.prev)
-        copy.prev->next = &copy;
+    *copy = (pending_copy){.prev = w->last_copy, .offset = (size_t)((uint8_t *)slot - w->ring)};
+    if (copy->prev)
+        copy->prev->next = copy;
     else
-        w->first_copy = &copy;
-    w->last_copy = &copy;
+        w->first_copy = copy;
+    w->last_copy = copy;
     pthread_mutex_unlock(&s->control);
+}
 
+static void copy_large(request *slot, const void *payload, size_t len) {
     copy_payload(slot, payload, len);
     /* Both Put forms have a free argument. MOVE still needs the old address.
      * Publish the checksum and bytes together when unlinking the marker. */
@@ -75,21 +79,45 @@ static void copy_unlocked(rs_store *s, request *slot, const void *payload, size_
         rs_test_point("enqueue-crc-end");
         slot->op = slot->op == WRITE ? WRITE_CRC : WRITE_SUBMIT_CRC;
     }
+}
 
+static void finish_copy(rs_store *s, pending_copy *copy) {
+    writer_state *w = &s->writer;
     rs_test_point("put-lock-start");
     pthread_mutex_lock(&s->control);
     rs_test_point("put-lock-end");
-    if (copy.next)
-        copy.next->prev = copy.prev;
+    if (copy->next)
+        copy->next->prev = copy->prev;
     else
-        w->last_copy = copy.prev;
-    if (copy.prev)
-        copy.prev->next = copy.next;
+        w->last_copy = copy->prev;
+    if (copy->prev)
+        copy->prev->next = copy->next;
     else {
-        w->first_copy = copy.next;
+        w->first_copy = copy->next;
         if (w->parked)
             pthread_cond_signal(&w->ready);
     }
+}
+
+/* Called with control held. A wrap is always before the whole span. */
+static request *reserve_wait(rs_store *s, size_t cost, size_t count) {
+    writer_state *w = &s->writer;
+    request *slot;
+    while (!(slot = reserve(s, cost))) {
+        w->waits++;
+        size_t blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
+        if (!blocked || cost > w->largest_wait)
+            w->largest_wait = cost;
+        atomic_store_explicit(&w->blocked, blocked + 1, memory_order_relaxed);
+        rs_test_point("queue-wait");
+        pthread_cond_wait(&w->space, &s->control);
+        blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
+        atomic_store_explicit(&w->blocked, blocked - 1, memory_order_relaxed);
+        rs_test_point("queue-resume");
+    }
+    w->queued_bytes += cost;
+    w->queued += count;
+    return slot;
 }
 
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
@@ -108,30 +136,61 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
         rs_test_point("submit-lock-end");
     else if (req.len)
         rs_test_point("put-lock-end");
-    request *slot;
-    while (!(slot = reserve(s, (size_t)cost))) {
-        w->waits++;
-        size_t blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
-        if (!blocked || cost > w->largest_wait)
-            w->largest_wait = (size_t)cost;
-        atomic_store_explicit(&w->blocked, blocked + 1, memory_order_relaxed);
-        rs_test_point("queue-wait");
-        pthread_cond_wait(&w->space, &s->control);
-        blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
-        atomic_store_explicit(&w->blocked, blocked - 1, memory_order_relaxed);
-        rs_test_point("queue-resume");
-    }
+    request *slot = reserve_wait(s, (size_t)cost, 1);
     *slot = req;
-    w->queued_bytes += (size_t)cost;
-    w->queued++;
-    if (req.len >= PARALLEL_COPY_BYTES)
-        copy_unlocked(s, slot, payload, req.len);
-    else {
+    if (req.len >= PARALLEL_COPY_BYTES) {
+        pending_copy copy;
+        begin_copy(s, &copy, slot);
+        copy_large(slot, payload, req.len);
+        finish_copy(s, &copy);
+    } else {
         if (req.len)
             copy_payload(slot, payload, req.len);
         if (w->queued == 1)
             pthread_cond_signal(&w->ready);
     }
+    pthread_mutex_unlock(&s->control);
+    return RS_OK;
+}
+
+rs_result rsi_channel_putv(rs_store *s, rs_batch *b, const rs_put_item *items, size_t count) {
+    /* Validate before reserving. Once the tail advances there is no rollback. */
+    size_t cost = 0;
+    if (count > s->options.queue_bytes / sizeof(request))
+        return RS_LIMIT;
+    for (size_t i = 0; i < count; i++) {
+        const rs_put_item *item = items + i;
+        if (!item->id || (item->len && !item->data))
+            return RS_INVALID;
+        if (item->len > s->format.max_value)
+            return RS_LIMIT;
+        uint64_t span = rsi_request_bytes((uint32_t)item->len);
+        if (span > s->options.queue_bytes - cost)
+            return RS_LIMIT;
+        cost += (size_t)span;
+    }
+
+    rs_test_point("put-lock-start");
+    pthread_mutex_lock(&s->control);
+    rs_test_point("put-lock-end");
+    request *slot = reserve_wait(s, cost, count);
+    pending_copy copy;
+    if (cost >= PARALLEL_COPY_BYTES)
+        begin_copy(s, &copy, slot);
+    for (size_t i = 0; i < count; i++) {
+        const rs_put_item *item = items + i;
+        uint32_t len = (uint32_t)item->len;
+        *slot = (request){.op = WRITE, .batch = b, .id = item->id, .len = len};
+        if (len >= PARALLEL_COPY_BYTES)
+            copy_large(slot, item->data, len);
+        else if (len)
+            copy_payload(slot, item->data, len);
+        slot = (request *)((uint8_t *)slot + rsi_request_bytes(len));
+    }
+    if (cost >= PARALLEL_COPY_BYTES)
+        finish_copy(s, &copy);
+    else if (s->writer.queued == count)
+        pthread_cond_signal(&s->writer.ready);
     pthread_mutex_unlock(&s->control);
     return RS_OK;
 }

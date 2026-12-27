@@ -1440,6 +1440,135 @@ static void grouped_replies(void) {
     assert(!pthread_mutex_destroy(&latch.mutex));
 }
 
+static void *vector_producer(void *arg) {
+    uint8_t bytes[LARGE];
+    memset(bytes, 9, sizeof bytes);
+    rs_put_item items[] = {{8, NULL, 0}, {9, bytes, sizeof bytes}};
+    copy_id = 9;
+    assert(!rsi_channel_putv(arg, NULL, items, 2));
+    memset(bytes, 0, sizeof bytes);
+    return NULL;
+}
+
+static void *full_vector(void *arg) {
+    rs_put_item items[] = {{2, "b", 1}, {3, "c", 1}, {4, "d", 1}, {5, "e", 1}};
+    assert(!rsi_channel_putv(arg, NULL, items, 4));
+    return NULL;
+}
+
+static void vector_ring(rs_store *s) {
+    size_t slot = (size_t)rsi_request_bytes(1);
+    s->options.queue_bytes = 4 * slot + 3;
+    assert(!rsi_channel_init(s));
+    rs_put_item items[] = {{1, "a", 1}, {2, "b", 1}, {3, "c", 1}, {4, "d", 1}, {5, "e", 1}};
+    assert(rsi_channel_putv(s, NULL, items, 5) == RS_LIMIT);
+    assert(!s->writer.queued && !s->writer.queued_bytes);
+    channel_view v = {0};
+    assert(!rsi_channel_putv(s, NULL, items, 2));
+    assert(rsi_channel_advance(s, &v, NULL));
+    assert(!rsi_channel_send(s, (request){.op = WRITE, .id = 3, .len = 1}, "c"));
+    assert(rsi_channel_next(&v)->id == 1 && rsi_channel_next(&v)->id == 2);
+    rsi_channel_release(s, &v);
+    /* Only one slot fits in the tail. Wrap the entire pair. */
+    assert(!rsi_channel_putv(s, NULL, items + 3, 2));
+    assert(s->writer.wrap == 3 * slot && s->writer.tail == 2 * slot);
+    assert(rsi_channel_advance(s, &v, NULL));
+    for (unsigned i = 3; i <= 5; i++) {
+        const request *q = rsi_channel_next(&v);
+        assert(q && q->id == i && *(const char *)(q + 1) == (char)('a' + i - 1));
+    }
+    assert(!rsi_channel_next(&v));
+    rsi_channel_release(s, &v);
+    rsi_channel_destroy(s);
+
+    /* A blocked reservation cannot consume the three free slots. */
+    s->options.queue_bytes = 4 * slot;
+    assert(!rsi_channel_init(s));
+    assert(!rsi_channel_send(s, (request){.op = WRITE, .id = 1, .len = 1}, "a"));
+    assert(rsi_channel_advance(s, &v, NULL));
+    assert(rsi_channel_next(&v)->id == 1);
+    pthread_t blocked;
+    waiting = false;
+    assert(!pthread_create(&blocked, NULL, full_vector, s));
+    while (!waiting)
+        tick();
+    pthread_mutex_lock(&s->control);
+    assert(s->writer.queued == 1 && s->writer.queued_bytes == slot);
+    pthread_mutex_unlock(&s->control);
+    rsi_channel_release(s, &v);
+    assert(!pthread_join(blocked, NULL));
+    assert(s->writer.queued == 4 && s->writer.queued_bytes == 4 * slot);
+    assert(rsi_channel_advance(s, &v, NULL));
+    for (unsigned i = 2; i <= 5; i++)
+        assert(rsi_channel_next(&v)->id == i);
+    rsi_channel_release(s, &v);
+    rsi_channel_destroy(s);
+
+    /* The first item is ready, the second is copying, a later producer
+     * has finished. None of the three may pass the reservation marker. */
+    s->options.queue_bytes = sizeof(request) + (size_t)rsi_request_bytes(LARGE) + slot;
+    assert(!rsi_channel_init(s));
+    copying[9] = false;
+    hold_copy[9] = true;
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, vector_producer, s));
+    while (!copying[9])
+        tick();
+    assert(!rsi_channel_send(s, (request){.op = WRITE, .id = 10, .len = 1}, "z"));
+    assert(s->writer.queued == 3 && s->writer.queued_bytes == s->options.queue_bytes);
+    s->flusher.completion = true;
+    assert(rsi_channel_advance(s, &v, NULL) && v.completion && !v.available);
+    hold_copy[9] = false;
+    assert(!pthread_join(t, NULL));
+    assert(rsi_channel_advance(s, &v, NULL));
+    const request *q = rsi_channel_next(&v);
+    assert(q && q->id == 8 && !q->len);
+    check_large(&v, 9);
+    assert(rsi_channel_next(&v)->id == 10 && !rsi_channel_next(&v));
+    rsi_channel_release(s, &v);
+    rsi_channel_destroy(s);
+}
+
+static uint64_t vector_batch(rs_store *s) {
+    rs_batch *b;
+    uint64_t id, first = 7, last = 9;
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate_range(b, 2, &id));
+    rs_batch *guard = freeze(s);
+    rs_stats before = stats(s);
+    rs_put_item items[] = {{id, &first, sizeof first}, {id + 1, NULL, 0}, {id, &last, sizeof last}};
+    assert(rs_putv(b, NULL, 1) == RS_INVALID && rs_putv(b, items, 0) == RS_INVALID);
+    assert(rs_putv(b, items, SIZE_MAX) == RS_LIMIT);
+    items[2].id = 0;
+    assert(rs_putv(b, items, 3) == RS_INVALID);
+    items[2].id = id;
+    items[2].len = SIZE_MAX;
+    assert(rs_putv(b, items, 3) == RS_LIMIT);
+    items[2].len = sizeof last;
+    items[1].len = 1;
+    assert(rs_putv(b, items, 3) == RS_INVALID);
+    assert(stats(s).queued_requests == before.queued_requests);
+    items[1].len = 0;
+    assert(!rs_putv(b, items, 3));
+    first = last = 0;
+    memset(items, 0, sizeof items);
+    rs_stats after = stats(s);
+    assert(after.queued_requests == before.queued_requests + 3);
+    assert(after.queued_bytes == before.queued_bytes + 2 * rsi_request_bytes(8) + sizeof(request));
+    hold = false;
+    assert(!rs_abort(guard));
+    assert(!rs_commit(b, NULL));
+    size_t n = 0;
+    assert(!rs_get(s, id + 1, NULL, &n, NULL) && n == 0);
+    assert(read_id(s, id, NULL) == 9);
+    assert(!rs_begin(s, &b));
+    rs_put_item bad[] = {{id, &first, sizeof first}, {UINT64_MAX, NULL, 0}};
+    assert(!rs_putv(b, bad, 2));
+    assert(rs_batch_wait(b) == RS_NOT_FOUND && rs_commit(b, NULL) == RS_NOT_FOUND);
+    assert(read_id(s, id, NULL) == 9);
+    return id;
+}
+
 static void ring_test(void) {
     rs_store s = {0};
     s.budget.limit = 32u << 20;
@@ -1451,6 +1580,7 @@ static void ring_test(void) {
     retire_wrapped(&s, true);
     parallel_copy(&s, 7);
     parallel_copy(&s, 8);
+    vector_ring(&s);
     const size_t slot = (size_t)rsi_request_bytes(1);
     s.options.queue_bytes = slot * 4 + 3;
     assert(!rsi_channel_init(&s));
@@ -1774,12 +1904,14 @@ int main(int argc, char **argv) {
     backlog(s);
     async_results(s, id);
     combined_commits(s);
+    uint64_t vector_id = vector_batch(s);
     uint64_t reverse = sorted_batch(s, 128, 0);
     uint64_t partial = sorted_batch(s, 127, 96);
     uint64_t large = sorted_batch(s, 129, 0);
     assert(!rs_close(s));
     assert(!rs_verify(argv[1]));
     assert(!rs_open_ex(argv[1], &o, &s));
+    assert(read_id(s, vector_id, NULL) == 9);
     check_sorted_batch(s, reverse, 128);
     check_sorted_batch(s, partial, 127);
     check_sorted_batch(s, large, 129);

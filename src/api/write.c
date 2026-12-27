@@ -29,6 +29,13 @@ rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t n) {
     return rsi_channel_send(rsi_batch_store(b),
                             (request){.op = WRITE, .batch = b, .id = id, .len = (uint32_t)n}, data);
 }
+rs_result rs_putv(rs_batch *b, const rs_put_item *items, size_t count) {
+    if (!b || !items || !count)
+        return RS_INVALID;
+    if (count == 1)
+        return rs_put(b, items->id, items->data, items->len);
+    return rsi_channel_putv(rsi_batch_store(b), b, items, count);
+}
 rs_result rs_delete(rs_batch *b, uint64_t id) {
     if (!id)
         return RS_INVALID;

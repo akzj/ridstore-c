@@ -2,6 +2,7 @@
 #undef pread
 #undef fsync
 #include "ridstore.h"
+#include "engine/channel.h"
 #include "live_count.h"
 #include <assert.h>
 #include <pthread.h>
@@ -155,7 +156,7 @@ int probe_sync(int fd) {
 #endif
 
 static rs_store *store;
-static unsigned bytes, batch, rounds, threads, keys, depth;
+static unsigned bytes, batch, rounds, threads, keys, depth, width;
 static bool insert, mixed, combined;
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
@@ -166,29 +167,33 @@ typedef struct {
     pthread_t thread;
     uint64_t *ids, *versions, *latency, *commit;
     unsigned char *data, *readbuf;
+    rs_put_item *items;
     uint64_t begin_ns, put_ns;
 #ifdef RS_TESTING
     producer_stats stats;
 #endif
 } worker;
 
-static void fill(worker *w, uint64_t id, uint64_t version) {
-    memcpy(w->data, &id, 8);
-    memcpy(w->data + 8, &version, 8);
+static void fill(unsigned char *data, uint64_t id, uint64_t version) {
+    memcpy(data, &id, 8);
+    memcpy(data + 8, &version, 8);
 }
 static void check(worker *w, unsigned k) {
     size_t len = bytes;
     OK(rs_get(store, w->ids[k], w->readbuf, &len, NULL));
-    fill(w, w->ids[k], w->versions[k]);
+    fill(w->data, w->ids[k], w->versions[k]);
     assert(len == bytes && !memcmp(w->readbuf, w->data, len));
 }
 static void prepare(worker *w, unsigned seed) {
     w->ids = calloc(keys, sizeof(uint64_t));
     w->versions = calloc(keys, sizeof(uint64_t));
-    w->data = malloc(bytes);
+    size_t slots = width ? width : 1;
+    w->items = calloc(slots, sizeof *w->items);
+    w->data = calloc(slots, bytes);
+    assert(w->items);
     w->readbuf = malloc(bytes);
     assert(w->ids && w->versions && w->data && w->readbuf);
-    memset(w->data, (int)seed, bytes);
+    memset(w->data, (int)seed, bytes * slots);
     if (insert)
         return;
     rs_batch *b;
@@ -197,7 +202,7 @@ static void prepare(worker *w, unsigned seed) {
     OK(rs_allocate_range(b, keys, &first));
     for (unsigned i = 0; i < keys; i++) {
         w->ids[i] = first + i;
-        fill(w, first + i, 0);
+        fill(w->data, first + i, 0);
         OK(rs_put(b, first + i, w->data, bytes));
     }
     OK(rs_commit(b, NULL));
@@ -240,13 +245,21 @@ static void *run(void *arg) {
             OK(rs_allocate_range(b, batch, &first));
         unsigned base = r * batch % keys;
         uint64_t t = NS();
+        unsigned used = 0;
         for (unsigned i = 0; i < batch; i++) {
             unsigned k = base + i;
             if (insert)
                 w->ids[k] = first + i;
-            fill(w, w->ids[k], r + 1);
-            if (!combined || i + 1 < batch)
-                OK(rs_put(b, w->ids[k], w->data, bytes));
+            unsigned char *data = w->data + (size_t)used * bytes;
+            fill(data, w->ids[k], r + 1);
+            if (width) {
+                w->items[used++] = (rs_put_item){w->ids[k], data, bytes};
+                if (used == width || i + 1 == batch) {
+                    OK(rs_putv(b, w->items, used));
+                    used = 0;
+                }
+            } else if (!combined || i + 1 < batch)
+                OK(rs_put(b, w->ids[k], data, bytes));
             w->versions[k] = r + 1;
         }
         uint64_t end = NS();
@@ -300,7 +313,7 @@ static void percentiles(uint64_t *v, size_t n) {
         printf(",%.2f", v[(n * pct[i] + 999) / 1000 - 1] / 1000.);
 }
 int main(int argc, char **argv) {
-    assert(argc >= 8 && argc <= 11);
+    assert(argc >= 8 && argc <= 12);
     insert = !strcmp(argv[2], "insert");
     mixed = !strcmp(argv[2], "mixed");
     bool striped = !strcmp(argv[2], "striped");
@@ -323,7 +336,9 @@ int main(int argc, char **argv) {
     keys = groups * batch;
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
-    combined = argc == 11 && atoi(argv[10]);
+    combined = argc >= 11 && atoi(argv[10]);
+    width = argc == 12 ? (unsigned)atoi(argv[11]) : 0;
+    assert(width <= batch && (!combined || !width));
     depth = argc >= 10 ? (unsigned)atoi(argv[9]) : 0;
     assert(!combined || depth);
     assert(depth <= RIDSTORE_MAX_BATCHES / threads && (!mixed || depth <= 1));
@@ -331,6 +346,12 @@ int main(int argc, char **argv) {
         o.mapping_cache_bytes = strtoull(argv[8], NULL, 10);
     if (atoi(argv[7]))
         o.queue_bytes = (size_t)atoi(argv[7]);
+    uint64_t required = (width ? width : 1) * rsi_request_bytes(bytes);
+    if (required > o.queue_bytes) {
+        fprintf(stderr, "enqueue needs %llu bytes, queue has %zu bytes\n",
+                (unsigned long long)required, o.queue_bytes);
+        return 2;
+    }
     OK(rs_create_ex(argv[1], &o, &store));
     worker *workers = calloc(threads, sizeof(worker));
     uint64_t *latency = calloc(count, sizeof *latency), *commit = calloc(count, sizeof *commit);
@@ -405,6 +426,7 @@ int main(int argc, char **argv) {
 #endif
         free(w->ids);
         free(w->versions);
+        free(w->items);
         free(w->data);
         free(w->readbuf);
     }
@@ -448,7 +470,7 @@ int main(int argc, char **argv) {
     printf(",%zu,%llu,%llu", o.mapping_cache_bytes,
            (unsigned long long)(after.mapping_hits - before.mapping_hits),
            (unsigned long long)(after.mapping_misses - before.mapping_misses));
-    printf(",%u,%u\n", combined ? 1u : 0u, depth);
+    printf(",%u,%u,%u\n", combined ? 1u : 0u, depth, width);
     free(workers);
     free(commit);
     free(latency);
