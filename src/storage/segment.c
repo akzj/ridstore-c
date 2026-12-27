@@ -28,9 +28,10 @@ rs_result rsi_segments_reserve(segment_directory *d, memory_budget *budget, uint
         if (i < d->count) {
             p[i].id = d->entries[i].id;
             p[i].end = d->entries[i].end;
-            p[i].measured = d->entries[i].measured;
+            p[i].dense_seq = d->entries[i].dense_seq;
+            p[i].dense = d->entries[i].dense;
+            p[i].verified_empty = d->entries[i].verified_empty;
             p[i].pending = d->entries[i].pending;
-            p[i].live = d->entries[i].live;
             handle = atomic_load_explicit(&d->entries[i].handle, memory_order_relaxed);
         }
         atomic_init(&p[i].handle, handle);
@@ -58,9 +59,9 @@ void rsi_segment_append(segment_directory *d, uint32_t id, uint32_t end) {
     segment_entry *entry = &d->entries[d->count++];
     entry->id = id;
     entry->end = end;
-    entry->measured = 0;
+    entry->dense_seq = 0;
+    entry->dense = entry->verified_empty = false;
     entry->pending = 0;
-    entry->live = 0;
     atomic_store(&entry->handle, 0);
 }
 
@@ -90,9 +91,10 @@ void rsi_segment_remove(segment_directory *d, segment_entry *entry) {
     for (segment_entry *next = entry + 1; next < d->entries + d->count; ++next, ++entry) {
         entry->id = next->id;
         entry->end = next->end;
-        entry->measured = next->measured;
+        entry->dense_seq = next->dense_seq;
+        entry->dense = next->dense;
+        entry->verified_empty = next->verified_empty;
         entry->pending = next->pending;
-        entry->live = next->live;
         atomic_store_explicit(&entry->handle,
                               atomic_load_explicit(&next->handle, memory_order_relaxed),
                               memory_order_relaxed);

@@ -1,6 +1,7 @@
 /* Check a history of overlapping calls against the order returned by Commit.
  * The two shared records always change together to a unique new value. */
 #include "ridstore.h"
+#include "live_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -229,7 +230,7 @@ static void audit(uint64_t value, const uint64_t *markers, uint64_t seq, unsigne
     for (unsigned i = 0; i < WRITERS; i++)
         assert(get(FIRST_MARK + i, NULL) == markers[i]);
     rs_stats st = stats();
-    assert(st.commit_seq == seq && st.live_records == COLD && st.open_batches == batches &&
+    assert(st.commit_seq == seq && count_live(s) == COLD && st.open_batches == batches &&
            (batches || !st.pinned_segments));
 }
 static void run_round(unsigned round, uint64_t *value, uint64_t *markers, uint64_t *seq) {

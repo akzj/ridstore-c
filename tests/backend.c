@@ -1,4 +1,5 @@
 #include "ridstore.h"
+#include "live_count.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +22,7 @@ static void audit(rs_store *s) {
     }
     rs_stats st;
     OK(rs_status(s, &st));
-    assert(st.live_records == live);
+    assert(count_live(s) == live);
     assert(st.mapping_hits && st.mapping_misses);
     printf("%llu %llu\n", (unsigned long long)st.commit_seq, (unsigned long long)live);
 }

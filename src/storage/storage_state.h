@@ -25,9 +25,9 @@ typedef struct {
 } flusher_state;
 typedef struct {
     uint32_t id, end;
-    uint32_t measured;       /* Live Put bytes, zero when unknown or empty. */
+    uint64_t dense_seq;      /* Skip an unprofitable scan only at this sequence. */
+    bool dense, verified_empty;
     uint32_t pending;        /* Final Put addresses held by open and staged batches. */
-    uint32_t live;           /* Published RID references, protected by the state lock. */
     _Atomic uint32_t handle; /* 1-based slot index, zero when not cached */
 } segment_entry;
 typedef struct {

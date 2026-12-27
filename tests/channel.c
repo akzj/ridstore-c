@@ -2,6 +2,7 @@
 #include "engine/channel.h"
 #include "base/codec.h"
 #include "transaction/allocator.h"
+#include "live_count.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -235,7 +236,7 @@ static uint64_t allocated_conditions(rs_store *s, uint64_t existing) {
     assert(!rs_allocate(jobs[3].b, &last));
     rs_batch *guard = freeze(s);
     lookups = sorts = 0;
-    /* Earlier tombstone, fresh create, then conflict after encoding one item. */
+    /* Earlier tombstone, fresh create, then a failed guard. */
     assert(!rs_delete(jobs[0].b, first));
     submit(s, jobs, 3);
     assert(!rs_expect(jobs[1].b, first, NULL));
@@ -246,7 +247,7 @@ static uint64_t allocated_conditions(rs_store *s, uint64_t existing) {
     assert(!rs_put(jobs[2].b, rejected + 1, &first, sizeof first));
     assert(!rs_expect(jobs[2].b, rejected + 1, &token));
     submit(s, jobs + 2, 11);
-    /* Reuse the rejected scratch prefix in the same drain. */
+    /* The next batch in the same drain can still commit. */
     assert(!rs_put(jobs[3].b, last, &last, sizeof last));
     submit(s, jobs + 3, 13);
     hold = false;
@@ -256,14 +257,14 @@ static uint64_t allocated_conditions(rs_store *s, uint64_t existing) {
     done(jobs + 3, RS_OK);
     assert(jobs[3].seq == jobs[1].seq + 1);
     assert(read_id(s, last, NULL) == last);
-    assert(lookups == 1 && !sorts);
+    assert(lookups == 2 && !sorts);
     assert(read_id(s, first, NULL) == first);
     assert(read_id(s, first + 2, NULL) == first);
     size_t n = 0;
     assert(rs_get(s, rejected, NULL, &n, NULL) == RS_NOT_FOUND);
     assert(!rs_abort(guard));
 
-    /* An old key following a range must still be sorted and validated. */
+    /* An old key following a range requires sorting but no new lookup. */
     rs_batch *b;
     uint64_t fresh;
     assert(!rs_begin(s, &b));
@@ -347,7 +348,7 @@ static void byte_limit(rs_store *s, uint64_t id) {
     assert(read_id(s, id, NULL) == id + 1);
     assert(!rs_abort(j.b));
 }
-static void prior_address(rs_store *s) {
+static void blind_writes(rs_store *s) {
     rs_batch *b, *other;
     uint64_t id, v = 1;
     assert(!rs_begin(s, &b));
@@ -359,23 +360,22 @@ static void prior_address(rs_store *s) {
     rs_token token;
     assert(read_id(s, id, &token) == 1);
 
-    /* A repeated Put preserves the original observation, even across a
-     * checkpoint. The condition is allowed to arrive after both writes. */
+    /* Repeated blind Puts do no reads. Only the explicit guard reads the root. */
     lookups = pages = 0;
     assert(!rs_begin(s, &b));
     assert(!rs_put(b, id, &v, sizeof v));
     v = 2;
     assert(!rs_put(b, id, &v, sizeof v));
     assert(!rs_batch_wait(b));
-    assert(lookups == 1 && pages > 0);
+    assert(!lookups && !pages);
     assert(!rs_checkpoint(s));
     pages = 0;
     assert(!rs_expect(b, id, &token));
     assert(!rs_commit(b, NULL));
-    assert(lookups == 1 && !pages);
+    assert(lookups == 1 && pages > 0);
     assert(read_id(s, id, &token) == 2);
 
-    /* A newer Put on another key cannot refresh an older observation. */
+    /* An intervening overwrite invalidates the explicit token. */
     assert(!rs_begin(s, &b));
     assert(!rs_put(b, id, &v, sizeof v));
     assert(!rs_batch_wait(b));
@@ -389,24 +389,24 @@ static void prior_address(rs_store *s) {
     assert(rs_commit(b, NULL) == RS_CONFLICT);
     assert(read_id(s, id, NULL) == 3 && read_id(s, id + 1, NULL) == 1);
 
-    /* Unchanged sequence permits reuse, not bypassing the stale guard. */
+    /* The stale guard still fails on the next attempt. */
     lookups = 0;
     assert(!rs_begin(s, &b));
     assert(!rs_expect(b, id, &token));
     assert(!rs_put(b, id, &v, sizeof v));
     assert(rs_commit(b, NULL) == RS_CONFLICT && lookups == 1);
 
-    /* A delete-first mutation never looked up its prior address. */
+    /* Neither delete nor replacement performs a lookup. */
     lookups = 0;
     assert(!rs_begin(s, &b));
     assert(!rs_put(b, id, &v, sizeof v));
     assert(!rs_delete(b, id + 1));
     assert(!rs_put(b, id + 1, &v, sizeof v));
-    assert(!rs_commit(b, NULL) && lookups == 2);
+    assert(!rs_commit(b, NULL) && !lookups);
     assert(read_id(s, id + 1, NULL) == v);
 
-    /* Delete is staged after the observation but before this batch's
-     * Commit in the same group. Published CommitSeq alone would miss it. */
+    /* The guard must see the preceding unpublished tombstone. */
+    read_id(s, id, &token);
     job jobs[2] = {0};
     assert(!rs_begin(s, &jobs[0].b));
     assert(!rs_begin(s, &jobs[1].b));
@@ -415,7 +415,8 @@ static void prior_address(rs_store *s) {
     assert(!rs_put(jobs[1].b, id, &v, sizeof v));
     assert(!rs_delete(jobs[0].b, id));
     submit(s, jobs, 4);
-    submit(s, jobs + 1, 5);
+    assert(!rs_expect(jobs[1].b, id, &token));
+    submit(s, jobs + 1, 6);
     hold = false;
     done(jobs, RS_OK);
     done(jobs + 1, RS_CONFLICT);
@@ -439,12 +440,11 @@ static void staged_delete(rs_store *s, uint64_t id) {
     hold = false;
     done(jobs, RS_OK);
     done(jobs + 1, RS_OK);
-    done(jobs + 2, RS_NOT_FOUND);
+    done(jobs + 2, RS_OK);
     rs_stats after = stats(s);
     assert(after.sync_groups == before.sync_groups + 1 &&
-           after.live_records + 1 == before.live_records);
-    size_t n = 0;
-    assert(rs_get(s, id, NULL, &n, NULL) == RS_NOT_FOUND);
+           after.commit_seq == before.commit_seq + 3);
+    assert(read_id(s, id, NULL) == id);
     assert(!rs_abort(guard));
 }
 
@@ -610,11 +610,14 @@ static void writer_lookup(const char *path, rs_options o, bool fail) {
     rs_batch *guard = freeze(s);
     rs_stats before = stats(s);
     checkpoint_waiting = false;
+    rs_token token;
+    read_id(s, id, &token);
     pause_lookup = true;
     assert(!rs_put(jobs[0].b, added, &fresh, sizeof fresh));
     submit(s, jobs, 3);
     assert(!rs_put(jobs[1].b, id, &fresh, sizeof fresh));
-    submit(s, jobs + 1, 5);
+    assert(!rs_expect(jobs[1].b, id, &token));
+    submit(s, jobs + 1, 6);
     hold = false;
     while (!in_lookup)
         tick();
@@ -729,6 +732,7 @@ static void early_write(const char *path, rs_options o, uint64_t id, bool fail, 
 static void visibility(rs_store *s, uint64_t id) {
     job j = {0};
     rs_stats before = stats(s);
+    uint64_t live = count_live(s);
     uint64_t old = read_id(s, id, NULL), fresh = old + 1, added;
     assert(!rs_begin(s, &j.b));
     assert(!rs_allocate(j.b, &added));
@@ -744,7 +748,7 @@ static void visibility(rs_store *s, uint64_t id) {
     size_t n = 0;
     assert(rs_get(s, added, NULL, &n, NULL) == RS_NOT_FOUND);
     rs_stats during = stats(s);
-    assert(during.commit_seq == before.commit_seq && during.live_records == before.live_records);
+    assert(during.commit_seq == before.commit_seq && count_live(s) == live);
     pthread_t t;
     assert(!pthread_create(&t, NULL, checkpoint, s));
     while (!checkpoint_waiting)
@@ -1463,7 +1467,7 @@ int main(int argc, char **argv) {
     parallel_begin(s);
     independent_begin(s);
     cold_visibility(s);
-    prior_address(s);
+    blind_writes(s);
     writer_during_build(s);
     backlog(s);
     assert(!rs_close(s));

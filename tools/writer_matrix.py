@@ -8,7 +8,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("binary", type=Path)
 parser.add_argument("backend", choices=["snapshot", "radix", "lsm"])
-parser.add_argument("--work", nargs="+", choices=["insert", "overwrite", "mixed"],
+parser.add_argument("--work", nargs="+", choices=["insert", "overwrite", "striped", "mixed"],
                     default=["overwrite"])
 parser.add_argument("--bytes", nargs="+", type=int, default=[64, 4096])
 parser.add_argument("--batch", nargs="+", type=int, default=[1, 100])

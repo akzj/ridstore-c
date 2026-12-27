@@ -1,14 +1,13 @@
 #include "storage/segment_cache.h"
 #include "engine/internal.h"
 #include "transaction/batch.h"
-#include "storage/segment.h"
+#include "mapping/mapping.h"
 rs_result rs_status(rs_store *s, rs_stats *out) {
     if (!s || !out)
         return RS_INVALID;
     pthread_rwlock_rdlock(&s->lock);
     rs_stats st = {.commit_seq = s->index.seq,
                    .covered_seq = s->index.base.covered,
-                   .live_records = s->segments.entries[s->segments.count - 1].live,
                    .active_segment = s->log.seg,
                    .delta_entries = s->index.active.used,
                    .log_bytes = s->log.end,
@@ -17,7 +16,6 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.sealed_segments = s->segments.count - 1;
     for (uint32_t i = 0; i < st.sealed_segments; i++) {
         segment_entry *entry = &s->segments.entries[i];
-        st.live_records += entry->live;
         st.log_bytes += entry->end;
         if (entry->pending)
             st.pinned_segments++;
@@ -54,6 +52,15 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     pthread_mutex_unlock(&s->control);
     if (!e)
         *out = st;
+    pthread_rwlock_unlock(&s->lock);
+    return e;
+}
+
+rs_result rs_count_live(rs_store *s, uint64_t *out) {
+    if (!s || !out)
+        return RS_INVALID;
+    pthread_rwlock_rdlock(&s->lock);
+    rs_result e = s->failed ? RS_IO : rsi_mapping_count(&s->index, out);
     pthread_rwlock_unlock(&s->lock);
     return e;
 }

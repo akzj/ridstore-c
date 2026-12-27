@@ -1,3 +1,4 @@
+#include "../live_count.h"
 #include "ridstore.h"
 #include "inject.h"
 #if defined(RSI_RADIX) || defined(RSI_LSM)
@@ -30,7 +31,7 @@ static void audit(char v, bool deleted, uint64_t seq) {
     rs_stats st;
     OK(rs_status(s, &st));
     assert(!st.open_batches && !st.pinned_segments && st.commit_seq == seq);
-    assert(st.live_records == (deleted ? 1u : 2u));
+    assert(count_live(s) == (deleted ? 1u : 2u));
     char c;
     size_t n = 1;
     OK(rs_get(s, 1, &c, &n, NULL));
@@ -294,14 +295,15 @@ int main(int argc, char **argv) {
         if (phase == EMPTY) {
             /* Reusing the cut must not allocate or publish a manifest. */
             assert(!compact(ALLOC, 1, true));
-            assert(!compact(DESCRIPTOR, 1, true));
+            /* Even an empty source must pass a complete scan. */
+            sweep(phase, DESCRIPTOR);
             assert(!compact(WRITE, 1, true));
             assert(!compact(FULL, 1, true));
         } else {
             sweep(phase, ALLOC);
             sweep(phase, DESCRIPTOR);
         }
-        if (phase != ROTATE && phase != EMPTY)
+        if (phase != ROTATE)
             sweep(phase, READ);
         if (phase != VERIFY_STORE)
             sweep(phase, SYNC);

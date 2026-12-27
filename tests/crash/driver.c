@@ -1,3 +1,4 @@
+#include "../live_count.h"
 #include "ridstore.h"
 #include <assert.h>
 #include <inttypes.h>
@@ -139,7 +140,7 @@ static void report(uint64_t extra) {
         printf(" %" PRIu64 ":%c:%zu", id, data[0], n);
         live++;
     }
-    assert(st.live_records == live && !st.open_batches && !st.pinned_segments);
+    assert(count_live(s) == live && !st.open_batches && !st.pinned_segments);
     putchar('\n');
 }
 static void probe(uint64_t issued) {

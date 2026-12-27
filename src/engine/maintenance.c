@@ -74,7 +74,7 @@ void *rsi_maintenance_main(void *arg) {
             e = rsi_checkpoint_locked(s, 0);
         uint32_t sealed = s->segments.count - 1;
         pthread_rwlock_unlock(&s->lock);
-        if (!e && sealed)
+        if (!e && sealed && !s->options.disable_segment_gc)
             e = reclaim_tick(s, sealed);
         pthread_rwlock_wrlock(&s->lock);
         s->maintenance.error = e == RS_NOT_FOUND ? RS_OK : e;
@@ -84,4 +84,13 @@ void *rsi_maintenance_main(void *arg) {
     }
     pthread_mutex_unlock(&s->control);
     return NULL;
+}
+
+rs_result rs_set_background_gc(rs_store *s, int enabled) {
+    if (!s || (enabled && !s->options.maintenance_ms))
+        return RS_INVALID;
+    pthread_mutex_lock(&s->maintenance.serial);
+    s->options.disable_segment_gc = !enabled;
+    pthread_mutex_unlock(&s->maintenance.serial);
+    return RS_OK;
 }

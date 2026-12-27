@@ -5,6 +5,7 @@
 #include "base/codec.h"
 #include "base/io.h"
 #include "engine/channel.h"
+#include "live_count.h"
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -102,8 +103,17 @@ static void transactions(void) {
     check(s, z, NULL);
     OK(rs_begin(s, &a));
     OK(rs_put(a, z, "x", 1));
-    assert(rs_batch_wait(a) == RS_NOT_FOUND);
-    assert(rs_commit(a, NULL) == RS_NOT_FOUND);
+    OK(rs_batch_wait(a));
+    OK(rs_commit(a, NULL));
+    OK(rs_close(s));
+    OK(rs_open("db", &s));
+    check(s, z, "x");
+    for (int i = 0; i < 2; i++) {
+        OK(rs_begin(s, &a));
+        OK(rs_delete(a, z));
+        OK(rs_commit(a, NULL));
+    }
+    check(s, z, NULL);
     OK(rs_close(s));
 }
 
@@ -134,15 +144,29 @@ static void ranges(void) {
     OK(rs_commit(a, NULL));
     OK(rs_begin(s, &a));
     OK(rs_delete(a, 8));
-    assert(rs_allocate_range(a, 2, &next) == RS_CONFLICT && next == 6);
+    assert(rs_allocate_range(a, 2, &next) == RS_NOT_FOUND && next == 6);
+    OK(rs_abort(a));
+    OK(rs_begin(s, &a));
     OK(rs_allocate(a, &next));
     assert(next == 7);
     OK(rs_put(a, next, "ok", 2));
     OK(rs_commit(a, NULL));
     OK(rs_begin(s, &a));
     OK(rs_put(a, 2, "unused", 6));
+    OK(rs_batch_wait(a));
+    OK(rs_put(a, 8, "future", 6));
     assert(rs_allocate_range(a, 2, &next) == RS_NOT_FOUND && next == 7);
     OK(rs_abort(a));
+    /* Allocation only chooses an ID. Even its allocator must honor a
+     * guard if another batch commits a value for the ID first. */
+    OK(rs_begin(s, &a));
+    OK(rs_allocate(a, &next));
+    OK(rs_expect(a, next, NULL));
+    OK(rs_put(a, next, "stale", 5));
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, next, "other", 5));
+    OK(rs_commit(b, NULL));
+    assert(rs_commit(a, NULL) == RS_CONFLICT);
     OK(rs_close(s));
     OK(rs_verify("ranges"));
     OK(rs_open("ranges", &s));
@@ -152,6 +176,7 @@ static void ranges(void) {
     check(s, 4, NULL);
     check(s, 6, "mixed");
     check(s, 7, "ok");
+    check(s, next, "other");
     OK(rs_close(s));
 }
 
@@ -329,7 +354,7 @@ static void snapshot(void) {
     check(s, id, NULL);
     rs_stats st;
     OK(rs_status(s, &st));
-    assert(st.live_records == (uint64_t)total);
+    assert(count_live(s) == (uint64_t)total);
     OK(rs_close(s));
     OK(rs_verify("snap"));
 }
@@ -416,7 +441,7 @@ static void threads(void) {
     for (int i = 0; i < N; i++)
         for (int j = 0; j < i; j++)
             assert(w[i].id + 2 < w[j].id || w[j].id + 2 < w[i].id);
-    assert(st.live_records == N && st.commit_seq == N * 12 && st.sync_groups <= N * 12);
+    assert(count_live(s) == N && st.commit_seq == N * 12 && st.sync_groups <= N * 12);
     printf("threads: %llu commits, %llu sync groups\n", (unsigned long long)st.commit_seq,
            (unsigned long long)st.sync_groups);
     OK(rs_close(s));
@@ -605,7 +630,7 @@ static void races(void) {
             write_value(s, "new", false);
             rs_stats st;
             OK(rs_status(s, &st));
-            assert(st.frozen_entries == 1 && st.delta_entries == 1 && st.live_records == 1);
+            assert(st.frozen_entries == 1 && st.delta_entries == 1 && count_live(s) == 1);
         } else if (i == 1 || i == 3) {
             if (i == 1) {
                 pause_on("reader-pinned");
@@ -856,13 +881,13 @@ static void staged_outcome(void) {
     assert(info.state == RS_BATCH_OPEN && !info.commit_seq);
     rs_stats st;
     OK(rs_status(s, &st));
-    assert(st.pinned_segments == 1 && !st.live_records);
+    assert(st.pinned_segments == 1 && !count_live(s));
     resume();
     assert(!pthread_join(t, NULL));
     OK(rs_batch_status(s, bid, &info));
     assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == 1);
     OK(rs_status(s, &st));
-    assert(!st.pinned_segments && st.live_records == 1);
+    assert(!st.pinned_segments && count_live(s) == 1);
     OK(rs_close(s));
     cleanup("staged");
 }
@@ -897,7 +922,7 @@ static void backpressure(void) {
         assert(!pthread_join(t[i], NULL));
     rs_stats st;
     OK(rs_status(s, &st));
-    assert(st.queue_waits && st.live_records == 3 && !st.queued_requests);
+    assert(st.queue_waits && count_live(s) == 3 && !st.queued_requests);
     OK(rs_close(s));
     OK(rs_verify("pressure"));
     cleanup("pressure");
@@ -998,7 +1023,7 @@ static void model(void) {
                 }
             rs_stats stats;
             OK(rs_status(s, &stats));
-            assert(stats.live_records == live);
+            assert(count_live(s) == live);
         }
     }
     OK(rs_close(s));
@@ -1039,13 +1064,13 @@ static void snapshot_cache(void) {
     OK(rs_status(s, &st));
     assert(st.mapping_misses == 2 && st.mapping_hits == 1);
 
-    /* The Writer reuses this page. A newer generation with the same
+    /* Blind writes leave the page untouched. A newer generation with the same
      * page number must miss, even with only one available slot. */
     OK(rs_begin(s, &b));
     OK(rs_put(b, id, "b", 1));
     OK(rs_commit(b, NULL));
     OK(rs_status(s, &st));
-    assert(st.mapping_hits == 2);
+    assert(st.mapping_hits == 1 && st.mapping_misses == 2);
     OK(rs_checkpoint(s));
     check(s, id, "b");
     OK(rs_status(s, &st));
@@ -1100,11 +1125,11 @@ static void conflict(void) {
     OK(rs_begin(s, &b));
     OK(rs_delete(b, id));
     OK(rs_commit(b, NULL));
-    assert(rs_commit(a, NULL) == RS_CONFLICT);
+    OK(rs_commit(a, NULL));
     OK(rs_checkpoint(s));
     OK(rs_close(s));
     OK(rs_open("conflict", &s));
-    check(s, id, NULL);
+    check(s, id, "y");
     OK(rs_close(s));
     cleanup("conflict");
 }

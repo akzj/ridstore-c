@@ -1,6 +1,7 @@
 /* Only the reference model survives a worker exit. The parent never opens
  * the store or starts a thread, so each fork gets fresh engine state. */
 #include "engine/internal.h"
+#include "live_count.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -75,8 +76,6 @@ static void audit(unsigned batches) {
     unsigned live = 0;
     /* The driver is single-threaded with background maintenance disabled. */
     uint32_t count = store->segments.count;
-    uint32_t *refs = calloc(count, sizeof *refs);
-    assert(refs);
     for (unsigned i = 0; i < m->count; i++) {
         value v = m->rows[i];
         unsigned char expected[256], got[256];
@@ -94,14 +93,11 @@ static void audit(unsigned batches) {
         while (pos < count && store->segments.entries[pos].id != token.addr >> 32)
             pos++;
         assert(pos < count);
-        refs[pos]++;
+        assert(!store->segments.entries[pos].verified_empty);
     }
-    for (uint32_t i = 0; i < count; i++)
-        assert(store->segments.entries[i].live == refs[i]);
-    free(refs);
     rs_stats st;
     OK(rs_status(store, &st));
-    assert(st.commit_seq == m->seq && st.live_records == live && st.open_batches == batches);
+    assert(st.commit_seq == m->seq && count_live(store) == live && st.open_batches == batches);
     assert(!st.maintenance_error && (batches || !st.pinned_segments));
 }
 static value *row(uint64_t id) {
@@ -179,9 +175,6 @@ static void finish(txn *t) {
         return;
     }
     bool conflict = t->absent && row(t->edits[0].id)->live;
-    for (unsigned i = t->allocated; i < t->count; i++)
-        if (t->edits[i].live && !row(t->edits[i].id)->live)
-            conflict = true;
     uint64_t seq;
     rs_result rc = rs_commit(t->batch, &seq);
     if (conflict) {

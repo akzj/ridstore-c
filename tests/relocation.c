@@ -100,9 +100,41 @@ static void verify(void) {
     OK(rs_close(store));
 }
 
+/* Disabling periodic reclamation must leave automatic checkpoints running. */
+static void checkpoint_only(void) {
+    rs_options o = options();
+    o.maintenance_ms = 5;
+    o.disable_segment_gc = 1;
+    OK(rs_create_ex("checkpoint-only", &o, &store));
+    rs_batch *b;
+    uint64_t id;
+    char value[4096] = {0};
+    OK(rs_begin(store, &b));
+    OK(rs_allocate(b, &id));
+    for (unsigned i = 0; i < 33; i++)
+        OK(rs_put(b, id, value, sizeof value));
+    OK(rs_commit(b, NULL));
+    rs_stats st;
+    for (int i = 0; i < 200; i++) {
+        OK(rs_status(store, &st));
+        if (st.covered_seq == 1)
+            break;
+        nanosleep(&(struct timespec){0, 5000000}, NULL);
+    }
+    OK(rs_set_background_gc(store, 0));
+    OK(rs_status(store, &st));
+    assert(st.covered_seq == 1 && st.sealed_segments == 1 && !st.gc_scans);
+    uint32_t retired;
+    OK(rs_compact(store, &retired));
+    assert(retired == 1);
+    OK(rs_close(store));
+    OK(rs_verify("checkpoint-only"));
+}
+
 static void measure_once(void) {
     rs_options o = options();
     OK(rs_create_ex("measure", &o, &store));
+    assert(rs_set_background_gc(store, 1) == RS_INVALID);
     rs_batch *b;
     uint64_t first;
     char payload[4096] = {0};
@@ -121,7 +153,7 @@ static void measure_once(void) {
     OK(rs_commit(b, NULL));
     uint32_t retired;
     OK(rs_compact(store, &retired));
-    assert(retired == 1 && scans == 3);
+    assert(retired == 1 && scans == 4);
     OK(rs_close(store));
     OK(rs_verify("measure"));
 }
@@ -131,16 +163,27 @@ static void throttle(void) {
     prepare();
     rs_options o = options();
     o.maintenance_ms = 10;
+    o.disable_segment_gc = 1;
     o.gc_bytes_per_second = 80;
     o.gc_batch_bytes = 40;
     OK(rs_open_ex("db", &o, &store));
     rs_stats st;
+    nanosleep(&(struct timespec){0, 50000000}, NULL);
+    OK(rs_status(store, &st));
+    assert(!st.gc_scans && !st.reclaimed_segments);
+    OK(rs_set_background_gc(store, 1));
     for (int i = 0; i < 200; i++) {
         OK(rs_status(store, &st));
         if (st.gc_yields)
             break;
         nanosleep(&(struct timespec){0, 5000000}, NULL);
     }
+    OK(rs_set_background_gc(store, 0));
+    OK(rs_status(store, &st));
+    uint64_t scans_before = st.gc_scans;
+    nanosleep(&(struct timespec){0, 50000000}, NULL);
+    OK(rs_status(store, &st));
+    assert(st.gc_scans == scans_before);
     assert(st.gc_yields && st.gc_copy_bytes >= 80 && !st.reclaimed_segments);
     assert(!st.maintenance_error && st.gc_scans >= 2 && st.gc_scan_bytes > st.gc_copy_bytes);
     OK(rs_close(store));
@@ -154,8 +197,10 @@ static void throttle(void) {
 int main(int argc, char **argv) {
     bool bench = argc == 3 && !strcmp(argv[2], "--bench");
     assert((argc == 2 || bench) && !chdir(argv[1]));
-    if (!bench)
+    if (!bench) {
+        checkpoint_only();
         measure_once();
+    }
     if (!bench)
         throttle();
     for (scenario = NORMAL; scenario <= FAIL; scenario++) {

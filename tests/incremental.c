@@ -1,4 +1,5 @@
 #include "ridstore.h"
+#include "live_count.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -111,7 +112,7 @@ int main(int argc, char **argv) {
     rs_stats before, after;
     lookups = 0;
     OK(rs_status(s, &before));
-    assert(!lookups && before.live_records == 8192);
+    assert(!lookups && count_live(s) == 8192);
     checkpoint(s);
     bool supported = cloned;
     assert(pages == (supported ? 1u : 33u));
@@ -145,8 +146,8 @@ int main(int argc, char **argv) {
     OK(rs_status(s, &before));
     OK(rs_compact(s, &retired));
     OK(rs_status(s, &after));
-    assert(retired == 1 && !scans && !cloned && !pages);
-    assert(after.checkpoints == before.checkpoints && after.live_records == 8493);
+    assert(retired == 1 && scans == 1 && !cloned && !pages);
+    assert(after.checkpoints == before.checkpoints && count_live(s) == 8493);
     check(s, 1, 1);
     disable_clone = true;
     update(s, 128, 12345);

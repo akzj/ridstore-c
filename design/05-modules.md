@@ -1,6 +1,6 @@
 # 05 · 模块边界与状态发布
 
-[公共 API](../include/ridstore.h) 新增了 rs_stats 统计字段，应用需重新编译。[磁盘格式](../docs/rc.md)与本轮调整前相同。写入端有三个不同的生命周期。应用操作开放的 Batch，Writer 处理一轮请求并决定同步时机，Commit 持有跨越同步的编码结果和段引用。History 只记录已确定的批次结果。
+[公共 API](../include/ridstore.h) 调整了 [rs_stats 统计字段](../docs/blind-writes.md)，应用需重新编译。[磁盘格式](../docs/rc.md)与本轮调整前相同。写入端有三个不同的生命周期。应用操作开放的 Batch，Writer 处理一轮请求并决定同步时机，Commit 持有跨越同步的编码结果和段引用。History 只记录已确定的批次结果。
 
 ## 一次提交如何交接
 
@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | [base](../src/base/) | codec 管编码和校验，io 管系统调用和时钟，budget 管堆内存 | 分配只借用预算，预算必须活到最后一次释放 |
 | [mapping](../src/mapping/) | mapping 管活动表、冻结表与持久根，delta 管扩容与排序，Snapshot、Radix、LSM 编译期三选一 | Radix 和 LSM 共用 runs 和 cache。查询按选定后端直接链接。打开和校验时可把可见地址交给宿主遍历 |
-| [storage](../src/storage/) | segment 管段目录、文件头与 pending，segment_cache 管读槽位和退役，log 负责追加与解析，flusher 合并同步请求，manifest 安装 CURRENT，admission 做空间准入 | index 连接映射和段目录，负责地址校验、存活计数与重放后核算。段目录和读缓存均不接收整个 store |
+| [storage](../src/storage/) | segment 管段目录、文件头与 pending，segment_cache 管读槽位和退役，log 负责追加与解析，flusher 合并同步请求，manifest 安装 CURRENT，admission 做空间准入 | index 连接映射和段目录，负责地址校验和跨层查询时的锁交接。段目录和读缓存均不接收整个 store |
 | [transaction](../src/transaction/) | allocator 做 ID 预留和 RID 分配，batch 管 BatchID 发放和开放句柄，commit 暂存与发布，history 保存终态 | 每个模块独占对应的批次、组提交或历史容器。提交不负责执行同步 |
 | [engine](../src/engine/) | store 管启停，recovery 负责重放和尾部修复，channel 管环形内存、字节背压和应答，writer 处理 FIFO，publication 管待发布提交与应答 | checkpoint 协调冻结与安装，maintenance 调度后台任务，gc 选段并通过内部 Channel 提交搬迁 |
 | [api](../src/api/) | read 固定读引用，write 组织请求，stats 采集统计 | 同步请求借用应答位，异步输入在返回前复制进队列 |
@@ -28,8 +28,8 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 ## 提交、读取与重放
 
 1. Put 可以提前追加。即使字节已经落盘，没有 Commit 的 Put 也不会成为可见版本。BatchID 关联同一批的记录，CommitSeq 表示提交次序。
-2. Writer 按整组检查增量表和 Commit 编码缓冲余量。Commit 模块逐个验证条件、预留 Mapping 容量并追加 Commit。Writer 可见序号未变化时，允许[复用首次 Put 查到的地址](../docs/transactions.md)，仍需验证条件。同组后续条件写能查到前面暂存的有序 Commit，外部读者只查询已发布的 Mapping。
-3. v0.4.3 起，正常组提交在[写出尾部和同步期间释放状态锁](../docs/publication.md)。重新持有写锁后按顺序调用 [rsi_index_publish](../src/storage/index.c)，先应用映射，再遍历同一份编码更新段计数，发布成功再应答。若同步失败，已暂存的提交返回 `RS_UNKNOWN`，实例停止正常读写。调用方需重开并核对业务结果，不能把未知当成回滚。
+2. Writer 按整组检查增量表和 Commit 编码缓冲余量。Commit 模块逐个验证条件、预留 Mapping 容量并追加 Commit。[普通写入](../docs/blind-writes.md)不查询旧地址。同组后续条件写能查到前面暂存的有序 Commit，外部读者只查询已发布的 Mapping。
+3. v0.4.3 起，正常组提交在[写出尾部和同步期间释放状态锁](../docs/publication.md)。重新持有写锁后按顺序调用 [rsi_mapping_apply](../src/mapping/mapping.c) 应用映射，发布成功再应答。若同步失败，已暂存的提交返回 `RS_UNKNOWN`，实例停止正常读写。调用方需重开并核对业务结果，不能把未知当成回滚。
 4. Get 按活动表、冻结表、快照的次序查询。命中地址零表示删除，不能继续向旧层查找。查询错误原样返回。读者固定地址、段末及[共享读描述符](../docs/segments.md)后解锁，读取后归还引用。槽位不足时先释放状态锁，等待后重新解析 RID。即使这时旧段已被移除，先前固定的文件仍可读。
 5. 恢复从快照切点开始，验证序号、ID 顺序、地址范围及所引用 Put 的 ID 和 BatchID，再复用同一套预留和应用函数。Get、恢复和回收共用 `rsi_log_frame`。成功且 `span == 0` 表示物理短尾，只有正常打开时的活动段允许截短。封段和离线检查遇到短尾都报告损坏。
 
@@ -37,7 +37,7 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 
 检查点在锁内固定切点、提交序号和 ID 预留上界，同步日志后将活动表转为冻结表。构建期间释放状态锁，新提交进入新的活动表。公共层排序冻结表。[backend_input](../src/mapping/backend.h) 提供旧版本、冻结表、退役段号、可选工作区和预算分配入口。[持久化后端](../docs/backends.md)负责生成候选版本并同步文件和目录。重新加锁后，将候选版本和最新已发布活动段下界写入 CURRENT。安装失败时保留旧版本的依赖，停止服务，重开时以有效清单为准。安装成功后用一次结构体赋值发布内存状态，再释放旧版本。
 
-回收先跳过开放 Batch 和暂存 Commit 仍然引用的封段。其余段按 Mapping 当前地址判活，搬迁时再次用旧地址做条件提交。从 v0.2.2 起，维护线程按批搬迁。只有内部搬迁批次可以剔除地址已变化的副本，业务批次任一条件冲突仍整批失败。必要时先做检查点让重放切点越过源段。在冻结和安装时复核零引用与批次占用，增量文件内被遮蔽的历史地址不计入存活引用，持久切点和零引用共同证明无依赖后才能删除文件。
+回收先跳过开放 Batch 和暂存 Commit 仍然引用的封段。其余段按 Mapping 当前地址判活，搬迁时再次用旧地址做条件提交。从 v0.2.2 起，维护线程按批搬迁。只有内部搬迁批次可以剔除地址已变化的副本，业务批次任一条件冲突仍整批失败。必要时先做检查点让重放切点越过源段。搬迁结束后扫描源段确认没有可见引用，在冻结和安装时复核扫描结论与批次占用，增量文件内被遮蔽的历史地址不计入存活引用，持久切点和零引用共同证明无依赖后才能删除文件。
 
 ## 并发约定
 

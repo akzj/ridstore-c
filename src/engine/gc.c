@@ -49,8 +49,6 @@ static rs_result relocate(rs_store *s, rs_batch **pending, uint32_t limit, uint6
             return e;
     }
     rs_result e = rsi_relocation_put(*pending, rid, addr, data, len);
-    if (e == RS_NOT_FOUND)
-        return RS_OK;
     if (!e)
         rs_test_point("relocation-staged");
     if (!e && rsi_batch_size(*pending) == limit)
@@ -61,7 +59,7 @@ static rs_result relocate(rs_store *s, rs_batch **pending, uint32_t limit, uint6
 /* The maintenance mutex serializes retirement; the file stays open while
  * the foreground writer continues to publish newer versions. */
 static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy, bool background,
-                             uint64_t *live) {
+                             uint64_t *live, uint32_t *refs) {
     rs_test_point("gc-source-scan");
     char path[32];
     rsi_segment_name(path, seg);
@@ -69,6 +67,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
     if (fd < 0)
         return RS_IO;
     *live = 0;
+    *refs = 0;
     rs_result e = RS_OK;
     uint32_t limit =
         s->format.max_changes < RELOCATION_LIMIT ? s->format.max_changes : RELOCATION_LIMIT;
@@ -100,6 +99,7 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
                 break;
             if (now == addr) {
                 *live += n;
+                (*refs)++;
 
                 if (copy) {
                     if (pending && s->options.gc_batch_bytes &&
@@ -158,22 +158,6 @@ static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy,
     return e;
 }
 
-/* No new references can enter an unpinned sealed segment. If the count
- * stays constant across the scan, the measured set is exact. */
-static rs_result measure(rs_store *s, uint32_t pos, uint32_t id, uint32_t end, uint32_t refs,
-                         uint64_t *live) {
-    if (*live)
-        return RS_OK;
-    rs_result e = walk_source(s, id, end, false, false, live);
-    if (e)
-        return e;
-    pthread_rwlock_wrlock(&s->lock);
-    segment_entry *seg = &s->segments.entries[pos];
-    if (seg->live == refs)
-        seg->measured = (uint32_t)*live;
-    pthread_rwlock_unlock(&s->lock);
-    return RS_OK;
-}
 static bool worthwhile(rs_store *s, uint32_t end, uint64_t live, uint32_t count) {
     uint32_t limit =
         s->format.max_changes < RELOCATION_LIMIT ? s->format.max_changes : RELOCATION_LIMIT;
@@ -192,59 +176,66 @@ rs_result rsi_compact_locked(rs_store *s, uint32_t *retired, bool background) {
     pthread_rwlock_rdlock(&s->lock);
     uint32_t limit = s->segments.count - 1;
     bool failed = s->failed;
-    /* Empty segments need no copy budget. Always select one first in the worker. */
-    uint32_t first = 0;
-    if (background)
-        for (uint32_t j = 0; j < limit; j++) {
-            segment_entry *seg = &s->segments.entries[j];
-            if (!seg->live && !seg->pending) {
-                first = j;
-                break;
-            }
-        }
     pthread_rwlock_unlock(&s->lock);
     if (failed)
         return RS_IO;
-    /* Maintenance is serialized. The writer can only append entries. */
-    for (uint32_t pos = first; pos < limit; pos++) {
+    if (!limit)
+        return RS_NOT_FOUND;
+
+    /* Only maintenance can remove a segment. An unpinned sealed source
+     * cannot acquire new references: Put always appends to the active log.
+     * The directory may grow during a scan, so retain only positions. */
+    uint32_t start = background ? s->maintenance.gc_cursor % limit : 0;
+    for (uint32_t j = 0; j < limit; j++) {
+        uint32_t pos = ((uint64_t)start + j) % limit;
         pthread_rwlock_rdlock(&s->lock);
-        uint32_t i = s->segments.entries[pos].id;
-        uint32_t end = s->segments.entries[pos].end;
-        uint32_t refs = s->segments.entries[pos].live;
-        uint64_t live = s->segments.entries[pos].measured;
-        /* Even empty values need a Put header. A concurrent overwrite
-         * can only make a skipped candidate cheaper on the next pass. */
-        bool skip = !end || refs * rsi_span(PUT, 0) * 2 > end - SEG_HEADER ||
-                    s->segments.entries[pos].pending;
+        segment_entry *seg = &s->segments.entries[pos];
+        uint32_t id = seg->id, end = seg->end;
+        uint64_t seq = s->index.seq;
+        bool skip = !end || seg->pending || (seg->dense && seg->dense_seq == seq);
         pthread_rwlock_unlock(&s->lock);
         if (skip)
             continue;
-        rs_result e = RS_OK;
-        if (refs) {
-            bool stable = live != 0;
-            e = measure(s, pos, i, end, refs, &live);
-            if (e)
-                return e;
-            /* Defer the first measurement to a later tick and bound scan work. */
-            if (background && !stable)
-                return RS_NOT_FOUND;
-            if (!worthwhile(s, end, live, refs))
-                continue;
+        if (background)
+            s->maintenance.gc_cursor = pos + 1;
+
+        uint64_t live;
+        uint32_t refs;
+        rs_result e = walk_source(s, id, end, false, false, &live, &refs);
+        if (e)
+            return e;
+        if (refs && !worthwhile(s, end, live, refs)) {
             pthread_rwlock_wrlock(&s->lock);
-            if (i >= s->index.base.cut >> 32)
+            seg = &s->segments.entries[pos];
+            seg->dense = true;
+            seg->dense_seq = seq;
+            pthread_rwlock_unlock(&s->lock);
+            if (background)
+                return RS_NOT_FOUND;
+            continue;
+        }
+        if (refs) {
+            pthread_rwlock_wrlock(&s->lock);
+            if (id >= s->index.base.cut >> 32)
                 e = rsi_checkpoint_locked(s, 0);
             pthread_rwlock_unlock(&s->lock);
             if (e)
                 return e;
-            e = walk_source(s, i, end, true, background, &live);
+            e = walk_source(s, id, end, true, background, &live, &refs);
             if (e)
                 return e;
+            /* Recheck after conditional moves. Neither an estimate nor a
+             * partially completed copy may authorize retirement. */
+            e = walk_source(s, id, end, false, false, &live, &refs);
+            if (e || refs)
+                return e ? e : RS_BUSY;
         }
         pthread_rwlock_wrlock(&s->lock);
-        e = rsi_checkpoint_locked(s, i);
+        s->segments.entries[pos].verified_empty = true;
+        e = rsi_checkpoint_locked(s, id);
         pthread_rwlock_unlock(&s->lock);
         if (!e && retired)
-            *retired = i;
+            *retired = id;
         return e;
     }
     return RS_NOT_FOUND;

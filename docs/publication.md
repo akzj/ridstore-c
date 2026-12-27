@@ -4,7 +4,7 @@
 
 ## 线程如何交接
 
-1. [Writer](../src/engine/writer.c) 按 FIFO 处理请求。[Commit](../src/transaction/commit.c) 校验条件、预留增量表容量、追加 Commit 并接管 Put 的段引用。Writer 从新到旧查暂存区，删除遮蔽更早的值。对 Writer 而言，最新序号等于已发布序号加暂存批数。
+1. [Writer](../src/engine/writer.c) 按 FIFO 处理请求。[Commit](../src/transaction/commit.c) 校验条件、预留增量表容量、追加 Commit 并接管 Put 的段引用。Writer 在验证条件时从新到旧查暂存区，删除遮蔽更早的值。对 Writer 而言，最新序号等于已发布序号加暂存批数。
 2. [Publication](../src/engine/publication.c) 按相同顺序保存 Commit 末尾位置和调用者的应答指针。调用者持有应答直到收到通知。Batch 可回池，已消费的 Channel 字节可在[轮内归还](channel.md#生产者等待空间时)。依赖暂存结果的提交冲突也等前序提交得到处理。
 3. [Log](../src/storage/log.c) 写出尾部。只有 pwrite 完成后才能提高 requested，它是最后一条新 Commit 结束处的段号和偏移。普通路径上 Writer 立即继续下一轮。
 4. [Flusher](../src/storage/flusher.c) 在 control 锁内取得描述符和 requested，解锁执行 fsync。成功只把 durable 推进到调用前取到的位置。同步期间的请求只更新同一个最高位置。存储层 Flusher 只返回同步结果。引擎层根据 Writer 的状态选择发布线程。
@@ -183,7 +183,7 @@ RS_MIXED_4K=1 make mixedbench
 
 ## Writer 查询持久映射页
 
-[Commit](../src/transaction/commit.c) 在 Writer 线程内为 Put、条件校验和搬迁查询旧地址。先查同组暂存的提交，再查活动表和冻结表。命中删除也结束查询。只有需要进入持久后端时，[存储层](../src/storage/index.c)才释放状态写锁。Radix 和 LSM 的可选页缓存位于后端内部，缓存命中也经过这次锁切换。
+[Commit](../src/transaction/commit.c) 在 Writer 线程内仅为条件校验和搬迁查询旧地址。先查同组暂存的提交，再查活动表和冻结表。命中删除也结束查询。只有需要进入持久后端时，[存储层](../src/storage/index.c)才释放状态写锁。Radix 和 LSM 的可选页缓存位于后端内部，缓存命中也经过这次锁切换。
 
 - 放锁前标记 `writer.io_active`，与日志尾部传输共用同一套等待和唤醒逻辑。新检查点不能在暂存 Commit 与正式发布之间选择切点。无检查点正在构建时，当前根保持不变。
 - 已在构建的检查点切点早于当前组。此时 Writer 释放状态锁后再获取根读锁，保护文件与页目录。若换根先完成，该 RID 在冻结表中未命中，新根仍表示相同地址。页读取结束后先释放根锁，再取回状态写锁并检查实例是否失败。
@@ -192,9 +192,9 @@ RS_MIXED_4K=1 make mixedbench
 
 ### 测试与成本
 
-`make channel-test` 在暂存第一批提交后暂停第二批 Put 的映射页读取，验证同时读取旧值、查询批次状态、检查点等待、注入失败和重开。另一个用例在检查点构建中暂停独立条件的查询，确保安装不会提前释放旧根。
+`make channel-test` 在暂存第一批提交后暂停第二批显式条件的映射页读取，验证同时读取旧值、查询批次状态、检查点等待、注入失败和重开。另一个用例在检查点构建中暂停独立条件的查询，确保安装不会提前释放旧根。
 
-`make MAPPING=snapshot writer-lookup` 运行[两组基准](../tests/writer_lookup.c)，可替换为 radix 或 lsm。下表为 macOS arm64 与 4520af2 的对照。关闭后台维护。
+`make MAPPING=snapshot writer-lookup` 运行[两组基准](../tests/writer_lookup.c)，可替换为 radix 或 lsm。下表为历史版本在 macOS arm64 与 4520af2 的对照。当前基准仅在显式条件校验时模拟读延迟。关闭后台维护。
 
 | 后端 | Writer 人为停顿期间 Get 中位数 µs，旧 → 新 | 热缓存更新 ns/条，旧 → 新 |
 | --- | ---: | ---: |

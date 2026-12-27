@@ -90,3 +90,36 @@ void rsi_mapping_publish(mapping *m, map_candidate *c) {
     rsi_free(m->frozen.items);
     m->frozen = (delta_table){0};
 }
+
+typedef struct {
+    const mapping *map;
+    uint64_t count;
+} live_count;
+static rs_result count_base(void *ctx, uint64_t id, uint64_t addr) {
+    (void)addr;
+    live_count *c = ctx;
+    uint64_t shadow;
+    if (!rsi_mapping_overlay(c->map, id, &shadow))
+        c->count++;
+    return RS_OK;
+}
+
+/* Count each published RID in its newest layer only. No allocations or
+ * point reads on behalf of normal commits or status polling. */
+rs_result rsi_mapping_count(const mapping *m, uint64_t *out) {
+    live_count c = {.map = m};
+    rs_result e = rsi_backend_walk(m, count_base, &c);
+    if (e)
+        return e;
+    for (size_t i = 0; i < m->frozen.slots; i++) {
+        entry v = m->frozen.items[i];
+        if (v.addr && (!m->active.slots ||
+                       !rsi_delta_slot(m->active.items, m->active.slots, v.id)->id))
+            c.count++;
+    }
+    for (size_t i = 0; i < m->active.slots; i++)
+        if (m->active.items[i].addr)
+            c.count++;
+    *out = c.count;
+    return RS_OK;
+}

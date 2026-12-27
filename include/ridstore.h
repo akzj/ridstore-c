@@ -57,6 +57,7 @@ typedef struct {
     uint64_t reserve_bytes;       /* keep free when accepting new puts */
     uint32_t flush_ms;            /* maximum buffering delay before write, not sync */
     uint32_t maintenance_ms;      /* zero disables periodic maintenance */
+    uint32_t disable_segment_gc; /* nonzero disables automatic GC, not checkpoints */
     uint32_t max_open_segments;   /* reader descriptors per store, zero selects 256 */
     uint32_t gc_bytes_per_second; /* periodic copying, zero disables throttling */
     uint32_t gc_batch_bytes;      /* soft limit, a single larger record is allowed */
@@ -98,9 +99,12 @@ uint64_t rs_batch_id(const rs_batch *b);
 rs_result rs_batch_status(rs_store *s, uint64_t id, rs_batch_info *out);
 rs_result rs_allocate(rs_batch *b, uint64_t *id);
 /* Allocate count consecutive IDs to this batch in one synchronous request.
- * Each ID consumes a mutation slot. Unused IDs are lost. On error *first is unchanged. */
+ * Each ID consumes a mutation slot. Unused IDs are never reissued. On error *first is unchanged. */
 rs_result rs_allocate_range(rs_batch *b, uint32_t count, uint64_t *first);
-/* Put, delete and expect enqueue in FIFO order. Inputs may be reused on return.
+/* Put replaces any prior value, including a deletion. Delete is idempotent.
+ * Both require a nonzero RID within the allocator cursor. After recovery the
+ * cursor includes gaps in previously reserved ranges. Use expect for CAS.
+ * Put, delete and expect enqueue in FIFO order. Inputs may be reused on return.
  * RS_OK means accepted. Deferred errors fail the batch at wait or commit. */
 rs_result rs_put(rs_batch *b, uint64_t id, const void *data, size_t len);
 rs_result rs_delete(rs_batch *b, uint64_t id);
@@ -114,7 +118,7 @@ rs_result rs_commit(rs_batch *b, uint64_t *seq);
 rs_result rs_abort(rs_batch *b);
 
 typedef struct {
-    uint64_t commit_seq, covered_seq, live_records, log_bytes, sync_groups;
+    uint64_t commit_seq, covered_seq, log_bytes, sync_groups;
     uint32_t active_segment, sealed_segments, pinned_segments;
     size_t open_batches, delta_entries, frozen_entries, buffered_bytes, memory_bytes;
     size_t queued_bytes, queued_requests; /* Includes processing requests and their headers */
@@ -130,6 +134,11 @@ typedef struct {
     uint64_t segment_hits, segment_misses, segment_evictions, segment_waits;
 } rs_stats;
 rs_result rs_status(rs_store *s, rs_stats *stats);
+/* Exact published count. May scan the full Mapping under the state read lock. */
+rs_result rs_count_live(rs_store *s, uint64_t *out);
+/* Wait for any maintenance pass to finish. Manual compaction remains available.
+ * Enabling requires a nonzero maintenance_ms. The setting is not persisted. */
+rs_result rs_set_background_gc(rs_store *s, int enabled);
 rs_result rs_checkpoint(rs_store *s);
 /* Reclaim one sealed segment. NOT_FOUND means no eligible candidate. */
 rs_result rs_compact(rs_store *s, uint32_t *retired);

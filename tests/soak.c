@@ -1,4 +1,5 @@
 #include "ridstore.h"
+#include "live_count.h"
 #include <assert.h>
 #include <dirent.h>
 #include <inttypes.h>
@@ -105,7 +106,7 @@ int main(int argc, char **argv) {
         rs_stats st;
         ok(rs_status(s, &st));
         ok(st.maintenance_error);
-        assert(st.live_records == CLIENTS * KEYS);
+        assert(count_live(s) == CLIENTS * KEYS);
         waits += st.queue_waits;
         gc += st.reclaimed_segments;
         checkpoints += st.checkpoints;

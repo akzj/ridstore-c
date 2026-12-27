@@ -25,21 +25,22 @@ ENGINE_SRC = src/engine/publication.c src/engine/channel.c src/engine/writer.c s
              src/engine/checkpoint.c src/engine/gc.c src/engine/maintenance.c
 SRC = $(MAP_SRC) $(STORAGE_SRC) $(TXN_SRC) $(ENGINE_SRC) src/api/read.c src/api/write.c src/api/stats.c
 OBJ = $(SRC:src/%.c=$(OUT)/obj/%.o)
-HEADERS = include/ridstore.h $(wildcard src/*/*.h) Makefile
+ENGINE_HEADERS = include/ridstore.h $(wildcard src/*/*.h) Makefile
+HEADERS = $(ENGINE_HEADERS) tests/live_count.h
 SMALL = -DRS_TESTING -DRIDSTORE_MAX_RECORD_SIZE=256 -DRIDSTORE_SEGMENT_SIZE=352 -DRIDSTORE_MAX_BATCH_MUTATIONS=8 -DRIDSTORE_DELTA_LIMIT=16
 .PHONY: all test sanitize tsan
 all: $(OUT)/libridstore.a $(OUT)/basic
 $(OUT):
 	mkdir -p $(OUT)
-$(OUT)/obj/%.o: src/%.c $(HEADERS) | $(OUT)
+$(OUT)/obj/%.o: src/%.c $(ENGINE_HEADERS) | $(OUT)
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 $(OUT)/libridstore.a: $(OBJ) Makefile
 	@rm -f $@.tmp
 	$(AR) rcs $@.tmp $(OBJ)
 	@mv $@.tmp $@
-$(OUT)/test: tests/test.c $(OUT)/libridstore.a
-	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+$(OUT)/test: tests/test.c $(OUT)/libridstore.a tests/live_count.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OUT)/libridstore.a -o $@
 $(OUT)/small: tests/test.c $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SMALL) $(SRC) tests/test.c -o $@
 test: $(OUT)/test $(OUT)/small
@@ -243,8 +244,8 @@ reuse reusebench: $(OUT)/reuse
 	@python3 -c 'import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/reuse",d.name,sys.argv[1]],check=True)' "$(REUSE_PAGES)"
 
 .PHONY: backend-test
-$(OUT)/backend-test: tests/backend.c $(OUT)/libridstore.a
-	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+$(OUT)/backend-test: tests/backend.c $(OUT)/libridstore.a tests/live_count.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OUT)/libridstore.a -o $@
 backend-test: $(OUT)/backend-test
 	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/backend-test","run",d.name+"/db"],check=True,stdout=subprocess.DEVNULL); print("backend PASS $(MAPPING)")'
 check: backend-test space-test consistency sparse
@@ -294,8 +295,8 @@ mapping-test mapping-only: $(OUT)/mapping-only
 check: mapping-test
 
 .PHONY: writer-matrix writer-profile
-$(OUT)/writer-matrix: tests/writer_matrix.c $(OUT)/libridstore.a
-	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -o $@
+$(OUT)/writer-matrix: tests/writer_matrix.c $(OUT)/libridstore.a tests/live_count.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(OUT)/libridstore.a -o $@
 $(OUT)/writer-profile: tests/writer_matrix.c tests/writer_probe.h $(SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING -include tests/writer_probe.h $(SRC) $< -o $@
 writer-matrix: $(OUT)/writer-matrix
@@ -305,7 +306,7 @@ writer-matrix writer-profile:
 
 .PHONY: writer-smoke
 writer-smoke: $(OUT)/writer-matrix $(OUT)/writer-profile
-	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work insert overwrite mixed --bytes 64 --threads 4 --batch 10 --commits 32 --queue-bytes 512 0 >/dev/null || exit 1; done
+	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work insert overwrite striped mixed --bytes 64 --threads 4 --batch 10 --commits 32 --queue-bytes 512 0 >/dev/null || exit 1; done
 	@echo "PASS Writer matrix and profile"
 check: writer-smoke
 

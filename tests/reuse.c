@@ -2,6 +2,7 @@
 #include "mapping/snapshot.h"
 #include "base/budget.h"
 #include "base/codec.h"
+#include "live_count.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -91,7 +92,7 @@ static void check(uint64_t id) {
 static void audit(void) {
     rs_stats st;
     OK(rs_status(s, &st));
-    assert(st.live_records == keep);
+    assert(count_live(s) == keep);
     check(1);
     check(2);
     check(keep);
@@ -296,10 +297,10 @@ static void replay_dependency(bool checkpoint) {
     OK(rs_commit(other, NULL));
     OK(rs_close(s));
     OK(rs_open_ex(path, &options, &s));
-    assert(!s->segments.entries[0].live && s->segments.entries[1].live == 1);
+    assert(count_live(s) == 1 && !s->segments.entries[0].verified_empty);
     uint64_t generation = s->index.base.generation;
     OK(rs_compact(s, &retired));
-    assert(retired == 1 && !scans && s->index.base.generation == generation + 1);
+    assert(retired == 1 && scans == 1 && s->index.base.generation == generation + 1);
     assert(s->index.base.covered == 2);
     OK(rs_close(s));
     OK(rs_verify(path));
@@ -308,7 +309,7 @@ static void replay_dependency(bool checkpoint) {
     OK(rs_close(s));
 }
 /* 22,528 empty Put frames plus their Commits occupy over 1 MiB.
- * Their headers alone rule out reclamation after rotation. */
+ * Scan their headers and check that the source is too dense to reclaim. */
 static void dense_segment(void) {
     OK(rs_create_ex("dense", &options, &s));
     rs_batch *b;
@@ -324,10 +325,10 @@ static void dense_segment(void) {
     OK(rs_allocate(b, &first));
     OK(rs_put(b, first, pad, sizeof pad));
     OK(rs_abort(b));
-    assert(s->segments.count == 2 && s->segments.entries[0].live == 22528);
+    assert(s->segments.count == 2 && count_live(s) == 22528);
     scans = 0;
     uint32_t retired;
-    assert(rs_compact(s, &retired) == RS_NOT_FOUND && !retired && !scans);
+    assert(rs_compact(s, &retired) == RS_NOT_FOUND && !retired && scans == 1);
     OK(rs_close(s));
 }
 
@@ -361,7 +362,7 @@ static void run(bool full, bool bench) {
     cloned = false;
     start = now();
     OK(rs_compact(s, &retired));
-    assert(retired == 2 && !scans && !pages && !cloned && generation == s->index.base.generation);
+    assert(retired == 2 && scans == 1 && !pages && !cloned && generation == s->index.base.generation);
     printf("empty scans=%u pages=%u ms=%.3f\n", scans, pages, (now() - start) / 1e6);
     check(1);
     if (supported && !bench)

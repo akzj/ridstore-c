@@ -1,5 +1,6 @@
 #undef pwrite
 #include "engine/internal.h"
+#include "live_count.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -87,7 +88,7 @@ static uint64_t mutate(unsigned step) {
 static rs_stats status(void) {
     rs_stats st;
     OK(rs_status(s, &st));
-    assert(st.live_records == KEYS && st.maintenance_error == RS_OK);
+    assert(count_live(s) == KEYS && st.maintenance_error == RS_OK);
     return st;
 }
 static void audit(void) {

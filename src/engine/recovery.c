@@ -248,9 +248,6 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
         return e;
     if (s->verify)
         return rsi_index_verify(s);
-    e = rsi_index_recount(s);
-    if (e)
-        return e;
     /* The previous process may have stopped just after renaming CURRENT.
      * Persist that directory entry before unlinking any older dependencies. */
     if (rsi_flush(s->log.fd) || rsi_flush(s->dir))

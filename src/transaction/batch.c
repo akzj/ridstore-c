@@ -16,13 +16,13 @@ typedef struct {
 struct rs_batch {
     batch_index writes, guards;
     rs_store *s;
-    uint64_t id, observed_seq;
+    uint64_t id;
     size_t count, capacity, slot;
     mutation *items;
     entry *conditions;
     size_t checks, check_capacity;
     rs_batch *next;
-    bool relocation, future_delete;
+    bool relocation;
     rs_result error;
 };
 
@@ -55,12 +55,10 @@ void rsi_batch_dispose(rs_store *s) {
 static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
     b->s = s;
     b->id = id;
-    b->observed_seq = UINT64_MAX;
     b->count = 0;
     b->checks = 0;
     b->error = RS_OK;
     b->relocation = relocation;
-    b->future_delete = false;
 
     b->next = NULL;
     b->slot = s->batches.count++;
@@ -182,23 +180,13 @@ static rs_result reserve_items(rs_batch *b, uint32_t count) {
     return RS_OK;
 }
 rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first) {
-    /* Delete may name a reserved but unissued ID. Never encode two mutations
-     * for the same RID in a commit. */
-    if (b->future_delete) {
-        uint64_t last = b->s->ids.rid;
-        for (size_t i = 0; i < b->count; i++) {
-            uint64_t id = b->items[i].change.id;
-            if (id > last && id - last <= count)
-                return RS_CONFLICT;
-        }
-    }
     rs_result e = reserve_items(b, count);
     if (!e)
         e = rsi_issue_rids(b->s, count, first);
     if (e)
         return e;
     for (uint32_t i = 0; i < count; i++)
-        b->items[b->count++] = (mutation){.allocated = true, .change.id = *first + i};
+        b->items[b->count++] = (mutation){.change.id = *first + i};
     return RS_OK;
 }
 static rs_result change(rs_batch *b, uint64_t id, record_payload data, size_t len, bool del,
@@ -212,19 +200,11 @@ static rs_result change(rs_batch *b, uint64_t id, record_payload data, size_t le
         return RS_LIMIT;
     size_t k = lookup(s, &b->writes, b->items, sizeof(mutation), b->count, id);
     mutation *m = k == b->count ? NULL : b->items + k;
-    uint64_t prior = 0;
     if (!m) {
-        if (id > s->ids.rid_high)
+        /* Reservations are durable ahead of issuance. Do not let a blind
+         * write claim a future allocation in the current process. */
+        if (id > s->ids.rid)
             return RS_NOT_FOUND;
-        if (!del) {
-            rs_result status = rsi_commit_lookup(s, id, &prior);
-            if (status || !prior)
-                return status ? status : RS_NOT_FOUND;
-            /* Never refresh this lower bound on a later Put. Earlier
-             * observations must also be valid when the batch commits. */
-            if (b->observed_seq == UINT64_MAX)
-                b->observed_seq = rsi_commit_visible_seq(s);
-        }
         rs_result e = reserve_items(b, 1);
         if (e)
             return e;
@@ -241,10 +221,8 @@ static rs_result change(rs_batch *b, uint64_t id, record_payload data, size_t le
     }
     if (!m) {
         m = b->items + b->count++;
-        *m = (mutation){.change.id = id, .prior = prior};
+        *m = (mutation){.change.id = id};
     }
-    if (del && id > s->ids.rid)
-        b->future_delete = true;
     rsi_pending_release(&s->segments, m->change.addr);
     m->changed = true;
     m->change.addr = a;
@@ -332,7 +310,6 @@ rs_result rsi_batch_abort(rs_batch *b) {
 rs_result rsi_batch_stage(rs_batch *b, uint64_t *seq) {
     rs_store *s = b->s;
     commit_input in = {.id = b->id,
-                       .observed_seq = b->observed_seq,
                        .items = b->items,
                        .count = b->count,
                        .conditions = b->conditions,

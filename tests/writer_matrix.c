@@ -2,6 +2,7 @@
 #undef pread
 #undef fsync
 #include "ridstore.h"
+#include "live_count.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -219,7 +220,8 @@ int main(int argc, char **argv) {
     assert(argc == 8 || argc == 9);
     insert = !strcmp(argv[2], "insert");
     mixed = !strcmp(argv[2], "mixed");
-    assert(insert || mixed || !strcmp(argv[2], "overwrite"));
+    bool striped = !strcmp(argv[2], "striped");
+    assert(insert || mixed || striped || !strcmp(argv[2], "overwrite"));
     bytes = atoi(argv[3]);
     batch = atoi(argv[4]);
     threads = atoi(argv[5]);
@@ -252,6 +254,17 @@ int main(int argc, char **argv) {
         w->latency = latency + (size_t)i * rounds;
         w->commit = commit + (size_t)i * rounds;
     }
+    /* Rotate ownership at each column of the shuffled RID arrays. Each
+     * worker spans all ranges without concurrent writes to the same RID. */
+    if (striped) {
+        uint64_t column[32];
+        for (unsigned k = 0; k < keys; k++) {
+            for (unsigned i = 0; i < threads; i++)
+                column[i] = workers[i].ids[k];
+            for (unsigned i = 0; i < threads; i++)
+                workers[i].ids[k] = column[(i + k) % threads];
+        }
+    }
     if (!insert)
         OK(rs_checkpoint(store));
     rs_stats before, after;
@@ -278,7 +291,7 @@ int main(int argc, char **argv) {
     OK(rs_status(store, &after));
     assert(after.commit_seq - before.commit_seq == count &&
            after.synced_batches - before.synced_batches == count);
-    assert(after.live_records == (uint64_t)threads * keys && !after.open_batches &&
+    assert(count_live(store) == (uint64_t)threads * keys && !after.open_batches &&
            !after.queued_requests);
     OK(rs_close(store));
     OK(rs_verify(argv[1]));

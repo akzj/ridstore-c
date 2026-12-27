@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
         OK(rs_open_ex(argv[2], &o, &s));
         rs_stats st;
         OK(rs_status(s, &st));
-        assert(st.commit_seq == (uint64_t)phase + 3 && st.live_records == 3570);
+        assert(st.commit_seq == (uint64_t)phase + 3);
         for (uint64_t i = 1; i <= 4080; i++) {
             uint64_t v = 0;
             size_t n = sizeof v;

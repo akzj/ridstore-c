@@ -12,8 +12,12 @@ static uint64_t now(void) {
     return t.tv_sec * 1000000000ULL + t.tv_nsec;
 }
 #ifdef RS_TESTING
-/* Only the first lookup after arming is delayed. The reader starts after
- * the Writer enters that lookup, and before a Commit has been requested. */
+#include <pthread.h>
+static void *commit(void *arg) {
+    assert(!rs_commit(arg, NULL));
+    return NULL;
+}
+/* Only an explicit guard reads the root during Commit. */
 static atomic_bool armed, waiting;
 void rs_test_point(const char *name) {
     if (!strcmp(name, "snapshot-lookup-page") && atomic_exchange(&armed, false)) {
@@ -44,10 +48,17 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 20; i++) {
         assert(!rs_checkpoint(s));
         assert(!rs_begin(s, &b));
+        rs_token token;
+        uint64_t old;
+        size_t len = sizeof old;
+        assert(!rs_get(s, id, &old, &len, &token));
+        assert(!rs_expect(b, id, &token));
         waiting = false;
         armed = true;
         v++;
         assert(!rs_put(b, id, &v, 8));
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, commit, b));
         while (!waiting) {
         }
         uint64_t got, start = now();
@@ -55,11 +66,10 @@ int main(int argc, char **argv) {
         assert(!rs_get(s, id, &got, &n, NULL));
         printf("%.2f\n", (now() - start) / 1e3);
         assert(n == 8 && got == v - 1);
-        assert(!rs_commit(b, NULL));
+        assert(!pthread_join(thread, NULL));
     }
 #else
-    /* A separate normal build avoids hook overhead. Each key misses the
-     * active table once. Exclude creation, checkpoint and verification. */
+    /* Time blind updates only, excluding setup and verification. */
     for (int j = 0; j < 32; j++) {
         uint64_t id;
         assert(!rs_begin(s, &b));

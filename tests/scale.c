@@ -1,3 +1,4 @@
+#include "live_count.h"
 #include "ridstore.h"
 #include "engine/internal.h"
 #include "mapping/mapping.h"
@@ -91,7 +92,7 @@ static void load(uint64_t count, bool range) {
     OK(rs_checkpoint(s));
     rs_stats st;
     OK(rs_status(s, &st));
-    CHECK(st.live_records == count && !st.delta_entries);
+    CHECK(count_live(s) == count && !st.delta_entries);
     printf("checkpoints=%" PRIu64 " log_bytes=%" PRIu64 "\n", st.checkpoints, st.log_bytes);
     OK(rs_close(s));
 }
@@ -192,7 +193,7 @@ static void measure(uint64_t count) {
         double clean = ms(start);
         rs_stats st;
         OK(rs_status(s, &st));
-        CHECK(st.live_records == count && !st.delta_entries);
+        CHECK(count_live(s) == count && !st.delta_entries);
         uint64_t version = read_value(s, 1) - 1;
         check_changes(s, stride, version);
         printf("records=%" PRIu64 " round=%u clean_ms=%.3f heap=%zu", count, round, clean,
@@ -213,7 +214,7 @@ static void measure(uint64_t count) {
         OK(rs_open_ex("db", &o, &s));
         double replay = ms(start);
         OK(rs_status(s, &st));
-        CHECK(st.delta_entries == CHANGES && st.live_records == count);
+        CHECK(st.delta_entries == CHANGES && count_live(s) == count);
         check_changes(s, stride, version);
         written_pages = 0;
         cloned = false;
@@ -253,7 +254,7 @@ int main(int argc, char **argv) {
         OK(rs_open_ex("db", &o, &s));
         rs_stats st;
         OK(rs_status(s, &st));
-        CHECK(st.live_records == count && !st.delta_entries);
+        CHECK(count_live(s) == count && !st.delta_entries);
         printf("records=%" PRIu64, count);
         mapping_reads(s, count);
         putchar('\n');

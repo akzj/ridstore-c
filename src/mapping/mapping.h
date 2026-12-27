@@ -8,6 +8,7 @@ void rsi_mapping_init(mapping *m, int dir, const uint8_t uuid[16], memory_budget
 void rsi_mapping_destroy(mapping *m);
 /* True includes a tombstone. Never reads persistent pages. */
 bool rsi_mapping_overlay(const mapping *m, uint64_t id, uint64_t *addr);
+rs_result rsi_mapping_count(const mapping *m, uint64_t *out);
 rs_result rsi_mapping_get(const mapping *m, uint64_t id, uint64_t *addr);
 /* Reserve before Commit. Apply consumes validated LE (RID,address) pairs.
  * Address zero shadows all older values. Apply cannot allocate or perform IO. */

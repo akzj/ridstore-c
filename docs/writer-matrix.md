@@ -20,6 +20,7 @@ make -s writer-profile WRITER_ARGS="--bytes 16 64 256 1024 4096 65536 --threads 
 
 - insert 每批同步申请一段连续 RID，再写入并提交。
 - overwrite 预先写入并生成检查点。各线程拥有独立的 RID 集合，按固定伪随机排列循环覆盖。每线程使用至多 1024 个键，按完整批次取整，至少一批。测量轮数更少时只预装实际用到的键。
+- striped 在 overwrite 的预填后按数组下标轮换各线程的 RID，区间交错且没有共享键。参见[普通写入对照](blind-writes.md)。
 - mixed 在 overwrite 的每批提交后，再读回并核对本批全部记录。读回计入整体吞吐时间，单批延迟截至提交返回。
 
 ## 轮内归还空间

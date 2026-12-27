@@ -31,6 +31,7 @@ typedef struct {
     pthread_cond_t tick, thaw;
     bool stop, building;
     unsigned waiters;
+    uint32_t gc_cursor; /* Next background candidate, under serial. */
     uint64_t checkpoints, reclaimed, build_ns, install_ns;
     uint64_t credit, last_ns; /* background worker only */
     _Atomic uint64_t scans, scan_bytes, copy_bytes, yields;
