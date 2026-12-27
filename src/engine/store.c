@@ -148,9 +148,11 @@ static rs_result start_workers(rs_store *s) {
 
 static rs_result start(const char *path, rs_store **out, bool create, bool verify,
                        const rs_options *o) {
-    if (!path || !out)
+    if (!out)
         return RS_INVALID;
     *out = NULL;
+    if (!path)
+        return RS_INVALID;
     rs_options options = o ? *o : rs_defaults();
     if (!options.max_open_segments)
         options.max_open_segments = 256;
@@ -278,7 +280,8 @@ rs_result rs_close(rs_store *s) {
     if (!e)
         e = rsi_mapping_retry_cleanup(&s->index);
     release(s);
-    return e;
+    /* Reserve BUSY for the retryable check before teardown. */
+    return e == RS_BUSY ? RS_IO : e;
 }
 rs_result rs_create_ex(const char *p, const rs_options *o, rs_store **out) {
     return start(p, out, true, false, o);

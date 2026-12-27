@@ -22,6 +22,8 @@ rs_result rs_commit_group_create(rs_store *s, size_t capacity, rs_commit_group *
         return RS_INVALID;
     if (capacity > (SIZE_MAX - sizeof(rs_commit_group)) / sizeof(commit_slot))
         return RS_LIMIT;
+    if (rsi_failed(s))
+        return RS_IO;
     rs_commit_group *g = rsi_alloc_class(&s->budget, MEMORY_CLIENT, 1,
                                          sizeof *g + capacity * sizeof(commit_slot));
     if (!g)
@@ -100,7 +102,8 @@ rs_result rs_commit_group_destroy(rs_commit_group *g) {
         return RS_BUSY;
     pthread_cond_destroy(&g->gate.ready);
     pthread_mutex_destroy(&g->gate.mutex);
-    atomic_fetch_sub(&g->store->writer.commit_groups, 1);
+    rs_store *s = g->store;
     rsi_free(g);
+    atomic_fetch_sub(&s->writer.commit_groups, 1);
     return RS_OK;
 }

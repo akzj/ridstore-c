@@ -1876,14 +1876,20 @@ static void async_failure(const char *path, rs_options o, uint64_t id, bool comb
     rs_commit_result results[3];
     assert(!rs_commit_group_create(s, 3, &g));
     rs_batch *a, *b;
-    assert(!rs_begin(s, &a) && !rs_begin(s, &b));
+    assert(!rs_begin(s, &a));
+    uintptr_t address = (uintptr_t)a;
+    uint64_t first_id = rs_batch_id(a);
     uint64_t old = read_id(s, id, NULL), v = old + 1, seq = stats(s).commit_seq;
     syncs = writes = permit = 0;
     gate = true;
     assert(!rs_put(a, id, &v, sizeof v));
     assert(!rs_commit_async(a, g));
-    while (!syncs)
+    /* Reuse the only handle while the first reply is still behind fsync. */
+    while (!syncs || stats(s).open_batches)
         tick();
+    assert(!rs_begin(s, &b) && (uintptr_t)b == address);
+    uint64_t second_id = rs_batch_id(b);
+    assert(second_id != first_id);
     v++;
     if (combined) {
         assert(!rs_put_commit_async(b, id, &v, sizeof v, g));
@@ -1926,6 +1932,7 @@ static void async_failure(const char *path, rs_options o, uint64_t id, bool comb
     }
     size_t n;
     assert(!rs_commit_wait(g, results, 3, &n) && n == (delayed ? 3u : 2u));
+    assert(results[0].batch_id == first_id && results[1].batch_id == second_id);
     assert(!results[0].result && results[0].commit_seq == seq + 1);
     assert(results[1].result == RS_UNKNOWN && !results[1].commit_seq);
     if (delayed)

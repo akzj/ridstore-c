@@ -67,12 +67,15 @@ typedef struct {
 } rs_options;
 
 rs_options rs_defaults(void);
+/* Create, open (including _ex), begin and commit_group_create clear
+ * a supplied output handle on failure. */
 rs_result rs_create_ex(const char *path, const rs_options *options, rs_store **out);
 rs_result rs_open_ex(const char *path, const rs_options *options, rs_store **out);
 
 /* Store calls may overlap. A batch belongs to one caller at a time.
  * Quiesce all callers before close. Do not share handles across fork.
- * Create requires a new directory. Close rejects outstanding batches or commit groups. */
+ * Create requires a new directory. Close returns RS_BUSY for outstanding
+ * batches or groups. Only RS_BUSY leaves a valid store available for retry. */
 rs_result rs_create(const char *path, rs_store **out);
 rs_result rs_open(const char *path, rs_store **out);
 rs_result rs_close(rs_store *s);
@@ -132,7 +135,8 @@ rs_result rs_batch_wait(rs_batch *b);
 rs_result rs_commit(rs_batch *b, uint64_t *seq);
 rs_result rs_abort(rs_batch *b);
 
-/* Single-owner, reusable wait group. Each commit is independent. */
+/* Single-owner, reusable wait group. Each commit is independent.
+ * A failed store rejects new groups with RS_IO. Collect and destroy existing groups. */
 typedef struct rs_commit_group rs_commit_group;
 typedef struct {
     uint64_t batch_id;
@@ -174,6 +178,7 @@ typedef struct {
     uint32_t open_segments;
     uint64_t segment_hits, segment_misses, segment_evictions, segment_waits;
     rs_result mapping_cleanup_error; /* Retryable cleanup after successful root installation. */
+    size_t open_commit_groups; /* Includes empty groups until destroy. */
 } rs_stats;
 /* Also fills stats on RS_IO so callers can diagnose a failed instance. */
 rs_result rs_status(rs_store *s, rs_stats *stats);

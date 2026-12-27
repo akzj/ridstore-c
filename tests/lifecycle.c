@@ -69,6 +69,10 @@ static void reopen(void) {
     rs_store *s;
     rs_options o = options();
     OK(rs_create_ex("tokens", &o, &s));
+    rs_store *other = s;
+    assert(rs_open(NULL, &other) == RS_INVALID && !other);
+    other = s;
+    assert(rs_create_ex(NULL, &o, &other) == RS_INVALID && !other);
     uint64_t id = put(s, 0, 1, 'A');
     rs_token old = read_value(s, id, 1, 'A');
     OK(rs_close(s));
@@ -405,6 +409,8 @@ static void terminal_error(void) {
     rs_options o = options();
     rs_store *s;
     OK(rs_create_ex("failure", &o, &s));
+    rs_commit_group *existing;
+    OK(rs_commit_group_create(s, 1, &existing));
     uint64_t id = put(s, 0, 1, 'A');
     rs_batch *b;
     OK(rs_begin(s, &b));
@@ -415,10 +421,30 @@ static void terminal_error(void) {
     rs_stats st;
     assert(rs_status(s, &st) == RS_IO && st.failure == RS_IO && !st.open_batches);
     assert(rs_begin(s, &b) == RS_IO && !b);
+    rs_commit_group *other = existing;
+    assert(rs_commit_group_create(s, 1, &other) == RS_IO && !other);
+    assert(rs_status(s, &st) == RS_IO && st.open_commit_groups == 1);
+    assert(rs_close(s) == RS_BUSY);
+    OK(rs_commit_group_destroy(existing));
+    assert(rs_status(s, &st) == RS_IO && !st.open_commit_groups);
     assert(rs_close(s) == RS_IO);
     OK(rs_open_ex("failure", &o, &s));
     OK(rs_status(s, &st));
     assert(!st.failure);
+    OK(rs_close(s));
+}
+
+/* Simulate a lost retirement proof. Internal BUSY during final cleanup
+ * must never invite a second Close on an already released store. */
+static void close_cleanup_error(void) {
+    rs_options o = options();
+    rs_store *s;
+    OK(rs_create_ex("close-cleanup", &o, &s));
+    pthread_rwlock_wrlock(&s->lock);
+    s->segments.unlinked = UINT32_MAX;
+    pthread_rwlock_unlock(&s->lock);
+    assert(rs_close(s) == RS_IO);
+    OK(rs_open_ex("close-cleanup", &o, &s));
     OK(rs_close(s));
 }
 
@@ -468,6 +494,7 @@ int main(int argc, char **argv) {
     terminal_error();
     reclaim("unlink", "segment-unlink", false);
     reclaim("sync", "segment-dir-sync", true);
+    close_cleanup_error();
     close_with_due_tick();
     puts("PASS lifecycle");
 }
