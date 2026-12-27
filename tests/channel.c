@@ -28,6 +28,7 @@ static atomic_bool gate, candidate, missed, hold_candidate;
 static atomic_uint permit;
 static atomic_uint writes, syncs, checks, drains;
 static atomic_bool pause_reclaim, reclaimed;
+static atomic_bool pause_return, return_loaded, return_done;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
@@ -45,6 +46,13 @@ void rs_test_point(const char *where) {
         while (returned < turn)
             tick();
     }
+    if (pause_return && !strcmp(where, "batch-return-loaded")) {
+        return_loaded = true;
+        while (pause_return)
+            tick();
+    }
+    if (return_loaded && !strcmp(where, "batch-returned"))
+        return_done = true;
     if (pause_reclaim && !strcmp(where, "channel-reclaimed")) {
         reclaimed = true;
         while (pause_reclaim)
@@ -1091,6 +1099,48 @@ static void last_window(const char *path, rs_options *o) {
     assert(!rs_close(s));
 }
 
+/* Steal the observed return list before the Writer publishes a new head.
+ * The Writer must retry without linking a handle already checked out. */
+static void return_race(const char *path, rs_options o) {
+    rs_store *s;
+    assert(!rs_open_ex(path, &o, &s));
+    s->batches.checkouts = s->batches.returns = SIZE_MAX - 1;
+    rs_batch *a, *b, *first, *second, *third;
+    assert(!rs_begin(s, &a) && !rs_begin(s, &b));
+    assert(stats(s).open_batches == 2);
+    uint64_t aid = rs_batch_id(a), bid = rs_batch_id(b);
+    assert(!rs_abort(a));
+    rs_commit_group *g;
+    assert(!rs_commit_group_create(s, 1, &g));
+    pause_return = true;
+    assert(!rs_commit_async(b, g));
+    while (!return_loaded)
+        tick();
+    assert(!rs_begin(s, &first) && first == a);
+    uint64_t first_id = rs_batch_id(first);
+    assert(!pthread_mutex_lock(&s->batches.mutex));
+    pause_return = false;
+    while (!return_done)
+        tick();
+    assert(!pthread_mutex_unlock(&s->batches.mutex));
+    return_loaded = false;
+    assert(!rs_begin(s, &second) && second == b);
+    assert(!rs_begin(s, &third) && third != first && third != second);
+    assert(rs_batch_id(first) == first_id && first_id > bid);
+    rs_commit_result result;
+    size_t n;
+    assert(!rs_commit_wait(g, &result, 1, &n) && n == 1);
+    assert(result.batch_id == bid && result.result == RS_INVALID);
+    assert(!rs_commit_group_destroy(g));
+    rs_batch_info info;
+    assert(!rs_batch_status(s, aid, &info) && info.state == RS_BATCH_ABORTED);
+    assert(!rs_batch_status(s, bid, &info) && info.state == RS_BATCH_ABORTED);
+    assert(!rs_batch_status(s, first_id, &info) && info.state == RS_BATCH_OPEN);
+    assert(stats(s).open_batches == 3 && rs_close(s) == RS_BUSY);
+    assert(!rs_abort(third) && !rs_abort(first) && !rs_abort(second));
+    assert(!stats(s).open_batches && !rs_close(s));
+}
+
 static void independent_begin(rs_store *s) {
     rs_batch *guard = freeze(s);
     rs_batch *b;
@@ -1689,6 +1739,7 @@ int main(int argc, char **argv) {
     assert(read_id(s, id, NULL) == id + 2);
     failure(s, id);
     assert(!rs_verify(argv[1]));
+    return_race(argv[1], o);
     begin_window(argv[1], &o);
     early_write(argv[1], o, id, false, false);
     early_write(argv[1], o, id, false, true);

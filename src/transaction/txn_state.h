@@ -3,13 +3,16 @@
 #include "base/common.h"
 #include <pthread.h>
 
-/* Leaf mutex. Protects checkout, recycling, and ids.bid. Runtime writes
+/* Leaf mutex. Protects checkout, the local pool, all[] and ids.bid. Runtime writes
  * to ids.bid_high require both the state write lock and this mutex. */
 typedef struct {
     pthread_mutex_t mutex;
     rs_batch *pool;
-    rs_batch *open[RIDSTORE_MAX_BATCHES];
-    size_t count;
+    rs_batch *all[RIDSTORE_MAX_BATCHES];
+    size_t allocated, checkouts;
+    /* Writer publishes cleaned handles. Checkout takes the whole list. */
+    _Atomic(rs_batch *) returned;
+    size_t returns; /* Writer only, under the state lock. */
 } batch_registry;
 
 /* Only commit.c interprets the encoded runs. The Writer owns the sync barrier. */

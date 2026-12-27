@@ -46,7 +46,7 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 - `maintenance.serial` 串行化手动和后台维护。Writer 因容量触发检查点时通过 `building`、`io_active`、`rsi_commit_count` 和 `thaw` 协调，不依赖维护线程释放串行锁。
 - [持久根锁](../docs/reads.md) `root` 保护后端文件和目录的生命周期。Get 和 GC 的持久查询先释放状态锁，再取根读锁。检查点构建成功后先取得根写锁，再取得状态写锁。严禁持状态锁等待根锁。
 - 检查点在状态写锁下检查上述三个条件。需要等待时先登记等待者并取得 `control`，再释放状态锁并在 `thaw` 上等待。唤醒方持状态写锁，只有存在等待者时才取得 `control` 并广播。等待者醒来先释放 `control`，再取得状态写锁重新检查。这样可以避免检查与睡眠之间丢失通知。
-- `lock` 保护映射发布、段信息和批次内容。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。[Begin](../docs/begin.md) 在调用线程上只取注册表锁，只有 BatchID 耗尽才请求 Writer 补充预留。需要同时持有时，注册表锁最后取得，持有它时不等待 I/O 或其他引擎锁。段目录 pending 直接统计开放批次和待发布提交的引用。
+- `lock` 保护映射发布、段信息和批次内容。`control` 保护队列与条件变量。需要同时持有时先取 `lock` 再取 `control`。Writer 出队后先释放 `control`，再取状态锁。[Begin](../docs/begin.md) 在调用线程上只取注册表锁，只有 BatchID 耗尽才请求 Writer 补充预留。需要同时持有时，注册表锁最后取得，持有它时不等待 I/O 或其他引擎锁。Writer 在状态锁内[归还清理好的句柄](../docs/batch-return.md)，不获取注册表锁。段目录 pending 直接统计开放批次和待发布提交的引用。
 - [runtime.h](../src/engine/runtime.h) 中两个检查点相关的 `_locked` 函数均持写锁进入和返回，中途可能释放锁。调用后必须重新检查依赖的可变状态。
 
 ## 后续扩展

@@ -17,7 +17,7 @@ struct rs_batch {
     batch_index writes, guards;
     rs_store *s;
     uint64_t id;
-    size_t count, capacity, slot;
+    size_t count, capacity;
     mutation *items;
     entry *conditions;
     size_t checks, check_capacity;
@@ -40,13 +40,13 @@ size_t rsi_batch_size(const rs_batch *b) {
     return b->count;
 }
 rs_result rsi_batch_init(rs_store *s) {
+    atomic_init(&s->batches.returned, NULL);
     return pthread_mutex_init(&s->batches.mutex, NULL) ? RS_IO : RS_OK;
 }
 void rsi_batch_dispose(rs_store *s) {
     pthread_mutex_destroy(&s->batches.mutex);
-    while (s->batches.pool) {
-        rs_batch *b = s->batches.pool;
-        s->batches.pool = b->next;
+    for (size_t i = 0; i < s->batches.allocated; i++) {
+        rs_batch *b = s->batches.all[i];
         rsi_free(b->items);
         rsi_free(b->conditions);
         rsi_free(b);
@@ -59,10 +59,8 @@ static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
     b->checks = 0;
     b->error = RS_OK;
     b->relocation = relocation;
-
     b->next = NULL;
-    b->slot = s->batches.count++;
-    s->batches.open[b->slot] = b;
+    s->batches.checkouts++;
 }
 
 /* BEGIN_LOCAL never acquires state or control. A queued retry can find
@@ -70,13 +68,19 @@ static void checkout(rs_store *s, rs_batch *b, uint64_t id, bool relocation) {
 rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode) {
     *out = NULL;
     batch_registry *reg = &s->batches;
+    rs_test_point("batch-lock-start");
     pthread_mutex_lock(&reg->mutex);
+    rs_test_point("batch-lock-end");
     rs_result e = RS_OK;
     if (s->failed) {
         e = RS_IO;
         goto done;
     }
-    if (reg->count == RIDSTORE_MAX_BATCHES) {
+    /* The mutex serializes consumers. Detach only when the local pool
+     * runs dry, before checking the handle limit or allocating. */
+    if (!reg->pool)
+        reg->pool = atomic_exchange_explicit(&reg->returned, NULL, memory_order_acquire);
+    if (!reg->pool && reg->allocated == RIDSTORE_MAX_BATCHES) {
         e = RS_BUSY;
         goto done;
     }
@@ -94,13 +98,15 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode) {
         s->ids.bid_high = high;
     }
     rs_batch *b = reg->pool;
-    if (b)
+    if (b) {
         reg->pool = b->next;
-    else
+    } else {
         b = rsi_alloc(&s->budget, 1, sizeof *b);
-    if (!b) {
-        e = RS_NOMEM;
-        goto done;
+        if (!b) {
+            e = RS_NOMEM;
+            goto done;
+        }
+        reg->all[reg->allocated++] = b;
     }
     checkout(s, b, ++s->ids.bid, mode == BEGIN_GC);
     *out = b;
@@ -261,7 +267,9 @@ rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
 
 size_t rsi_batch_count(rs_store *s) {
     pthread_mutex_lock(&s->batches.mutex);
-    size_t count = s->batches.count;
+    /* Each counter has a single lock domain. Unsigned subtraction stays
+     * exact across wrap because the number outstanding is bounded. */
+    size_t count = s->batches.checkouts - s->batches.returns;
     pthread_mutex_unlock(&s->batches.mutex);
     return count;
 }
@@ -283,14 +291,20 @@ static void recycle(rs_batch *b) {
         b->conditions = NULL;
         b->check_capacity = 0;
     }
-    pthread_mutex_lock(&s->batches.mutex);
-    rs_batch *last = s->batches.open[--s->batches.count];
-    s->batches.open[b->slot] = last;
-    last->slot = b->slot;
-    s->batches.open[s->batches.count] = NULL;
-    b->next = s->batches.pool;
-    s->batches.pool = b;
-    pthread_mutex_unlock(&s->batches.mutex);
+    /* Only the Writer pushes. A checkout may detach the entire list
+     * between load and CAS, but cannot push an old head back. Never
+     * dereference the observed head or touch b after publishing it. */
+    batch_registry *reg = &s->batches;
+    rs_test_point("batch-return-start");
+    b->id = 0;
+    reg->returns++;
+    rs_batch *head = atomic_load_explicit(&reg->returned, memory_order_relaxed);
+    rs_test_point("batch-return-loaded");
+    do {
+        b->next = head;
+    } while (!atomic_compare_exchange_weak_explicit(&reg->returned, &head, b,
+                                                    memory_order_release, memory_order_relaxed));
+    rs_test_point("batch-returned");
 }
 void rsi_batch_finish(rs_batch *b, rs_result result) {
     /* Successful submissions remain pending until publication. A sync
@@ -328,8 +342,8 @@ rs_result rs_batch_status(rs_store *s, uint64_t id, rs_batch_info *out) {
     pthread_mutex_lock(&s->batches.mutex);
     rs_result e = s->failed ? RS_IO : id > s->ids.bid ? RS_NOT_FOUND : RS_OK;
     bool open = false;
-    for (size_t i = 0; i < s->batches.count; i++)
-        if (s->batches.open[i]->id == id) {
+    for (size_t i = 0; i < s->batches.allocated; i++)
+        if (s->batches.all[i]->id == id) {
             open = true;
             break;
         }

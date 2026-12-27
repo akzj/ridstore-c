@@ -239,3 +239,7 @@ make -s writer-profile WRITER_ARGS="--bytes 64 --threads 1 8 32 --batch 1 10 100
 ## 容量引起的同步屏障
 
 profile 模式的 window_fences 统计暂存提交数已到上限时再次提交的次数。budget_fences 统计槽位仍有空余但下一批的编码空间或增量表余量不足的次数。两个条件同时成立时只计入前者。capacity_fence_pct 统计这些屏障的总耗时占计时窗口的百分比，已包含在 submit_pct 中。屏障可能包含写出、等待同步、发布与通知，也可能在没有待提交记录时直接返回，次数不能当作 fsync 次数。参见[待发布窗口](commit-window.md)。
+
+## Batch 领取与归还
+
+profile 的 begin_lock_ns 是调用线程执行本地 Begin 时首次获取注册表锁的平均耗时，包含读钟和探针开销，不含 Writer 补充编号的路径。batch_return_ns 从临时资源清理后计到 Writer 发布句柄，按提交数平均。batch_return_pct 是同一段累计时间占墙钟窗口的百分比，已经计入 submit_pct。可用[批次归还对照](batch-return.md)中的命令复查。

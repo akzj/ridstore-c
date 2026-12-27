@@ -29,28 +29,32 @@ static uint64_t now(clockid_t clock) {
 /* Producers keep private counters. With maintenance disabled all measured
  * Writer and Flusher may both perform syncs. Collect only after join. */
 typedef struct {
-    uint64_t lock, space, copy, crc, reads, copies;
+    uint64_t lock, space, copy, crc, reads, copies, batch_lock;
 } producer_stats;
 static _Thread_local producer_stats *local;
 static _Thread_local uint64_t started;
 static struct {
     uint64_t drains, encode, append, copies, admission, write_ns, reads, writes, bytes;
     uint64_t submit, finish, notify, signals, signal_ns;
-    uint64_t full_windows, full_budgets, fence_ns;
+    uint64_t full_windows, full_budgets, fence_ns, return_ns;
     _Atomic uint64_t sync_ns, syncs;
 } writer;
 static _Atomic bool measuring;
 void rs_test_point(const char *p) {
     static bool copying_put;
-    static uint64_t fence_start; /* Writer only */
+    static uint64_t fence_start, return_start; /* Writer only */
     /* Only the busy Writer owns these counters. The Flusher also signals
      * replies, so scope signal timing to this thread's notification loop. */
     static _Thread_local uint64_t submit, finish, notify, signal_start;
     if (!measuring)
         return;
     if (local) {
-        if (!strcmp(p, "put-lock-start") || !strcmp(p, "queue-wait") ||
-            !strcmp(p, "enqueue-copy-start") || !strcmp(p, "enqueue-crc-start"))
+        if (!strcmp(p, "batch-lock-start"))
+            started = NS();
+        else if (!strcmp(p, "batch-lock-end"))
+            local->batch_lock += NS() - started;
+        else if (!strcmp(p, "put-lock-start") || !strcmp(p, "queue-wait") ||
+                 !strcmp(p, "enqueue-copy-start") || !strcmp(p, "enqueue-crc-start"))
             started = NS();
         else if (!strcmp(p, "put-lock-end"))
             local->lock += NS() - started;
@@ -63,7 +67,11 @@ void rs_test_point(const char *p) {
             local->copies++;
         }
     } else {
-        if (!strcmp(p, "writer-drained"))
+        if (!strcmp(p, "batch-return-start"))
+            return_start = NS();
+        else if (!strcmp(p, "batch-returned"))
+            writer.return_ns += NS() - return_start;
+        else if (!strcmp(p, "writer-drained"))
             writer.drains++;
         else if (!strcmp(p, "put-encode-start") || !strcmp(p, "append-copy-start") ||
                  !strcmp(p, "space-start"))
@@ -377,6 +385,7 @@ int main(int argc, char **argv) {
         put_ns += w->put_ns;
 #ifdef RS_TESTING
         total.lock += w->stats.lock;
+        total.batch_lock += w->stats.batch_lock;
         total.copy += w->stats.copy;
         total.crc += w->stats.crc;
         total.copies += w->stats.copies;
@@ -421,6 +430,8 @@ int main(int argc, char **argv) {
            writer.signals ? (double)writer.signal_ns / writer.signals : 0.);
     printf(",%llu,%llu,%.2f", (unsigned long long)writer.full_windows,
            (unsigned long long)writer.full_budgets, writer.fence_ns * pct);
+    printf(",%.1f,%.1f,%.2f", (double)total.batch_lock / count, (double)writer.return_ns / count,
+           writer.return_ns * pct);
 #endif
     printf(",%zu,%llu,%llu", o.mapping_cache_bytes,
            (unsigned long long)(after.mapping_hits - before.mapping_hits),

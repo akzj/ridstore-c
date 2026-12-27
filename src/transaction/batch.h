@@ -10,6 +10,7 @@ struct space_sample;
 rs_store *rsi_batch_store(const rs_batch *b);
 rs_result rsi_batch_error(const rs_batch *b);
 void rsi_batch_fail(rs_batch *b, rs_result error);
+/* Caller holds the state lock or has quiesced all batch users for close. */
 size_t rsi_batch_count(rs_store *s);
 size_t rsi_batch_size(const rs_batch *b);
 rs_result rsi_batch_init(rs_store *s);
