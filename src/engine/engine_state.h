@@ -18,7 +18,8 @@ typedef struct {
     size_t head, tail, wrap; /* Under control, includes the Writer-owned prefix. */
     pthread_t thread;
     pthread_cond_t ready, space;
-    size_t queued, queued_bytes, blocked;
+    size_t queued, queued_bytes, largest_wait;
+    _Atomic size_t blocked;                      /* Updated under control, sampled by the Writer. */
     struct pending_copy *first_copy, *last_copy; /* Under control, in FIFO order. */
     uint64_t waits, sync_groups, synced_batches, sync_ns, sync_max_ns;
     uint64_t idle_published_batches;

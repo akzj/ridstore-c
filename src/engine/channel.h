@@ -64,5 +64,14 @@ bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec 
 /* The locked variant requires control. Both consume the entire chain. */
 void rsi_channel_notify_locked(reply *acks);
 void rsi_channel_notify(rs_store *s, reply *acks);
+/* Invalidate the consumed prefix, retaining all replies and the unread suffix. */
+void rsi_channel_reclaim(rs_store *s, channel_view *view);
+/* The hint only controls early reuse. A missed waiter is always notified
+ * at drain end. The stride limits handoffs, never the size of a drain. */
+static inline void rsi_channel_consumed(rs_store *s, channel_view *view) {
+    if (view->used >= s->options.queue_bytes / 4 && view->used < view->available &&
+        atomic_load_explicit(&s->writer.blocked, memory_order_relaxed))
+        rsi_channel_reclaim(s, view);
+}
 void rsi_channel_release(rs_store *s, channel_view *view);
 #endif

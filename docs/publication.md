@@ -5,7 +5,7 @@
 ## 线程如何交接
 
 1. [Writer](../src/engine/writer.c) 按 FIFO 处理请求。[Commit](../src/transaction/commit.c) 校验条件、预留增量表容量、追加 Commit 并接管 Put 的段引用。Writer 从新到旧查暂存区，删除遮蔽更早的值。对 Writer 而言，最新序号等于已发布序号加暂存批数。
-2. [Publication](../src/engine/publication.c) 按相同顺序保存 Commit 末尾位置和调用者的应答指针。调用者持有应答直到收到通知。Batch 可回池，轮末可归还 Channel 字节。依赖暂存结果的提交冲突也等前序提交得到处理。
+2. [Publication](../src/engine/publication.c) 按相同顺序保存 Commit 末尾位置和调用者的应答指针。调用者持有应答直到收到通知。Batch 可回池，已消费的 Channel 字节可在[轮内归还](channel.md#生产者等待空间时)。依赖暂存结果的提交冲突也等前序提交得到处理。
 3. [Log](../src/storage/log.c) 写出尾部。只有 pwrite 完成后才能提高 requested，它是最后一条新 Commit 结束处的段号和偏移。普通路径上 Writer 立即继续下一轮。
 4. [Flusher](../src/storage/flusher.c) 在 control 锁内取得描述符和 requested，解锁执行 fsync。成功只把 durable 推进到调用前取到的位置。同步期间的请求只更新同一个最高位置。存储层 Flusher 只返回同步结果。引擎层根据 Writer 的状态选择发布线程。
 5. Publication 在状态写锁内发布末尾位置不超过 durable 的连续前缀，更新 Mapping、CommitSeq 和 History，归还对应的段引用，再应答。剩余编码和旧段号一起前移，后续提交保留原序号。发布阶段无需分配或 I/O。

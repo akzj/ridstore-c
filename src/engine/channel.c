@@ -7,6 +7,7 @@
  * oldest range ends at wrap and the newer range starts at zero. Only
  * release advances head, so a Producer cannot reuse in-flight bytes. */
 rs_result rsi_channel_init(rs_store *s) {
+    atomic_init(&s->writer.blocked, 0);
     s->writer.ring = rsi_alloc(&s->budget, 1, s->options.queue_bytes);
     return s->writer.ring ? RS_OK : RS_NOMEM;
 }
@@ -96,10 +97,14 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     request *slot;
     while (!(slot = reserve(s, (size_t)cost))) {
         w->waits++;
-        w->blocked++;
+        size_t blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
+        if (!blocked || cost > w->largest_wait)
+            w->largest_wait = (size_t)cost;
+        atomic_store_explicit(&w->blocked, blocked + 1, memory_order_relaxed);
         rs_test_point("queue-wait");
         pthread_cond_wait(&w->space, &s->control);
-        w->blocked--;
+        blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
+        atomic_store_explicit(&w->blocked, blocked - 1, memory_order_relaxed);
         rs_test_point("queue-resume");
     }
     *slot = req;
@@ -152,25 +157,53 @@ void rsi_channel_notify(rs_store *s, reply *acks) {
     pthread_mutex_unlock(&s->control);
 }
 
+/* Return only bytes whose last use is complete. The view keeps its
+ * original end, including when producers wrap again behind the Writer. */
+static void retire_locked(writer_state *w, channel_view *view) {
+    assert(view->used && view->used <= view->available);
+    w->queued -= view->count;
+    w->queued_bytes -= view->used;
+    if (w->wrap && view->used >= w->wrap - w->head) {
+        /* Crossing has already reset cursor in next(). An exact fit
+         * instead needs to start the remaining range at offset zero. */
+        if (view->cursor == w->wrap)
+            view->cursor = 0;
+        w->wrap = view->wrap = 0;
+    }
+    w->head = view->cursor;
+    size_t bytes = view->used;
+    view->available -= bytes;
+    view->used = view->count = 0;
+    if (!w->queued)
+        w->head = w->tail = 0;
+    size_t blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
+    if (!blocked)
+        return;
+    /* Bound mid-drain wakeups by newly returned space. The last
+     * release always wakes everyone, including mixed-size waiters. */
+    assert(w->largest_wait);
+    size_t wakes = bytes / w->largest_wait;
+    if (!view->available || wakes >= blocked)
+        pthread_cond_broadcast(&w->space);
+    else
+        for (size_t i = 0; i < wakes; i++)
+            pthread_cond_signal(&w->space);
+}
+
+void rsi_channel_reclaim(rs_store *s, channel_view *view) {
+    assert(view->used < view->available);
+    pthread_mutex_lock(&s->control);
+    retire_locked(&s->writer, view);
+    pthread_mutex_unlock(&s->control);
+    rs_test_point("channel-reclaimed");
+}
+
 static void release_locked(writer_state *w, channel_view *view) {
     rsi_channel_notify_locked(view->acks);
     view->acks = NULL;
-    if (!view->available)
-        return;
-    w->queued -= view->count;
-    w->queued_bytes -= view->used;
     assert(view->used == view->available);
-    w->head = view->cursor;
-    /* Only retire a wrap we consumed. A new wrap may have appeared
-     * after take, possibly at the exact end of this drain. */
-    if (view->wrap)
-        w->wrap = 0;
-    else if (w->head == w->wrap)
-        w->head = w->wrap = 0;
-    if (!w->queued)
-        w->head = w->tail = 0;
-    if (w->blocked)
-        pthread_cond_broadcast(&w->space);
+    if (view->used)
+        retire_locked(w, view);
 }
 
 /* False means shutdown. An empty view means the append timer expired or a sync completed. */

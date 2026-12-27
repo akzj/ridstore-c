@@ -22,11 +22,17 @@ static atomic_uint lookups, sorts, pages;
 static atomic_bool gate, candidate, missed, hold_candidate;
 static atomic_uint permit;
 static atomic_uint writes, syncs, checks, drains;
+static atomic_bool pause_reclaim, reclaimed;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (pause_reclaim && !strcmp(where, "channel-reclaimed")) {
+        reclaimed = true;
+        while (pause_reclaim)
+            tick();
+    }
     if (copy_id && !strcmp(where, "enqueue-copy-start")) {
         copying[copy_id] = true;
         while (hold_copy[copy_id])
@@ -1062,6 +1068,110 @@ static void parallel_copy(rs_store *s, unsigned last) {
     rsi_channel_destroy(s);
 }
 
+/* A producer blocked on a full queue must be able to overwrite the first
+ * slots while the Writer is still paused with four unread requests. */
+static void *seventh_put(void *arg) {
+    job *j = arg;
+    uint8_t value[LARGE];
+    memset(value, 7, sizeof value);
+    j->rc = rs_put(j->b, j->seq, value, sizeof value);
+    return NULL;
+}
+
+static void early_reuse(const char *path, rs_options o) {
+    const size_t slot = (size_t)rsi_request_bytes(LARGE);
+    o.queue_bytes = sizeof(request) + 6 * slot;
+    rs_store *s;
+    assert(!rs_open_ex(path, &o, &s));
+    job j = {0};
+    uint64_t first;
+    assert(!rs_begin(s, &j.b));
+    assert(!rs_allocate_range(j.b, 7, &first));
+    rs_batch *guard = freeze(s);
+    uint8_t value[LARGE];
+    for (unsigned i = 0; i < 6; i++) {
+        memset(value, i + 1, sizeof value);
+        assert(!rs_put(j.b, first + i, value, sizeof value));
+    }
+    j.seq = first + 6;
+    waiting = reclaimed = false;
+    pause_reclaim = true;
+    assert(!pthread_create(&j.thread, NULL, seventh_put, &j));
+    while (!waiting)
+        tick();
+    hold = false;
+    while (!reclaimed)
+        tick();
+    done(&j, RS_OK);
+    pthread_mutex_lock(&s->control);
+    assert(s->writer.queued == 5 && s->writer.queued_bytes == 5 * slot);
+    assert(s->writer.wrap && s->writer.tail == slot);
+    pthread_mutex_unlock(&s->control);
+    pause_reclaim = false;
+    assert(!rs_commit(j.b, NULL));
+    assert(!rs_abort(guard));
+    assert(!rs_close(s));
+    assert(!rs_open_ex(path, &o, &s));
+    for (unsigned i = 0; i < 7; i++) {
+        size_t n = sizeof value;
+        assert(!rs_get(s, first + i, value, &n, NULL) && n == LARGE);
+        for (size_t k = 0; k < n; k++)
+            assert(value[k] == i + 1);
+    }
+    assert(!rs_close(s));
+}
+
+/* Start with [7,8,9,4,5,6]. Retire before the wrap, then exactly at
+ * it or just beyond it. Refill the returned slots and force a second
+ * wrap before the original view ends. Replies belong to the whole view. */
+static void retire_wrapped(rs_store *s, bool cross) {
+    const size_t slot = (size_t)rsi_request_bytes(LARGE);
+    s->options.queue_bytes = 6 * slot + 3;
+    assert(!rsi_channel_init(s));
+    channel_view v = {0};
+    for (unsigned i = 1; i <= 3; i++)
+        send_large(s, i);
+    assert(rsi_channel_advance(s, &v, NULL));
+    for (unsigned i = 4; i <= 6; i++)
+        send_large(s, i);
+    for (unsigned i = 1; i <= 3; i++)
+        check_large(&v, i);
+    rsi_channel_release(s, &v);
+    for (unsigned i = 7; i <= 9; i++)
+        send_large(s, i);
+    assert(rsi_channel_advance(s, &v, NULL));
+    reply ack = {.ready = PTHREAD_COND_INITIALIZER};
+    v.acks = &ack;
+    check_large(&v, 4);
+    rsi_channel_reclaim(s, &v);
+    assert(v.wrap && !ack.done);
+    send_large(s, 10);
+    check_large(&v, 5);
+    check_large(&v, 6);
+    if (cross)
+        check_large(&v, 7);
+    rsi_channel_reclaim(s, &v);
+    assert(!v.wrap && v.cursor == (cross ? slot : 0) && !ack.done);
+    send_large(s, 11);
+    send_large(s, 12);
+    if (!cross) {
+        check_large(&v, 7);
+        rsi_channel_reclaim(s, &v);
+    }
+    send_large(s, 13);
+    assert(s->writer.wrap && !ack.done);
+    check_large(&v, 8);
+    check_large(&v, 9);
+    assert(!rsi_channel_next(&v));
+    assert(rsi_channel_advance(s, &v, NULL));
+    assert(ack.done && !v.acks && !pthread_cond_destroy(&ack.ready));
+    for (unsigned i = 10; i <= 13; i++)
+        check_large(&v, i);
+    rsi_channel_release(s, &v);
+    assert(!s->writer.queued && !s->writer.queued_bytes);
+    rsi_channel_destroy(s);
+}
+
 /* Drive the single consumer manually. Hold a view while producers append
  * to force wrap and exact fits without depending on thread scheduling. */
 static void ring_test(void) {
@@ -1071,6 +1181,8 @@ static void ring_test(void) {
     assert(!pthread_mutex_init(&s.control, NULL));
     assert(!pthread_cond_init(&s.writer.ready, NULL));
     assert(!pthread_cond_init(&s.writer.space, NULL));
+    retire_wrapped(&s, false);
+    retire_wrapped(&s, true);
     parallel_copy(&s, 7);
     parallel_copy(&s, 8);
     const size_t slot = (size_t)rsi_request_bytes(1);
@@ -1242,6 +1354,7 @@ int main(int argc, char **argv) {
     assert(!rs_close(s));
     pipeline(argv[1], o, id, false);
     pipeline(argv[1], o, id, true);
+    early_reuse(argv[1], o);
     assert(!rs_verify(argv[1]));
     puts("PASS channel (90 puts + 10 commits, 1 write, 1 sync)");
 }

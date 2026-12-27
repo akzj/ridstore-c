@@ -87,12 +87,14 @@ static void process(rs_store *s, channel_view *view) {
             j->ack->rc = e;
             if (j->op == SUBMIT && rsi_commit_count(s)) {
                 rsi_publication_add(s, j->ack);
-                continue;
+            } else {
+                j->ack->next = view->acks;
+                view->acks = j->ack;
             }
-            j->ack->next = view->acks;
-            view->acks = j->ack;
         } else if (e)
             rsi_batch_fail(j->batch, e);
+        /* No access to j or its payload after returning these bytes. */
+        rsi_channel_consumed(s, view);
     }
     if (s->maintenance.waiters)
         rsi_publication_fence(s);
