@@ -36,8 +36,12 @@ static rs_result checkpoint(rs_store *s, uint32_t exclude, bool reuse_only) {
         return RS_NO_SPACE;
     if (s->index.base.generation == UINT64_MAX)
         return RS_LIMIT;
+    /* Reclaim stale files before checking free space for the next root. */
+    rs_result e = rsi_mapping_retry_cleanup(&s->index);
+    if (e)
+        return e;
     uint64_t bytes = rsi_backend_bytes(&s->index.base, s->index.active.used);
-    rs_result e = rsi_space(s, true, s->log.buffered + PREFIX + bytes + CURRENT_BYTES + 4096);
+    e = rsi_space(s, true, s->log.buffered + PREFIX + bytes + CURRENT_BYTES + 4096);
     if (e)
         return e;
     map_candidate candidate = {.next = {.cut = rsi_address(s->log.seg, s->log.end),

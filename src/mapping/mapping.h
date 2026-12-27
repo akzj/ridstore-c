@@ -24,6 +24,8 @@ typedef struct {
     entry *sorted;
     uint64_t bytes;
 } map_candidate;
+/* Exclusive access, before a new build or after workers stop. */
+rs_result rsi_mapping_retry_cleanup(mapping *m);
 rs_result rsi_mapping_prepare(mapping *m, map_candidate *c);
 void rsi_mapping_freeze(mapping *m);
 rs_result rsi_mapping_build(mapping *m, map_candidate *c, uint32_t retire);

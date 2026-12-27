@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -44,6 +45,24 @@ static void exercise(const char *path, const char *point) {
         OK(rs_begin(s, &b));
         OK(rs_put(b, 1021, "b", 1));
         OK(rs_commit(b, NULL));
+        if (!point) {
+            /* The partial merge retains generation 1, but must delete 2.
+             * Retry cleanup in this process with a nonadjacent parent. */
+            assert(!chdir(path));
+            const char *old = "map-0000000000000002";
+            assert(!rename(old, "saved") && !mkdir(old, 0700));
+            OK(rs_checkpoint(s));
+            rs_stats st;
+            OK(rs_status(s, &st));
+            assert(st.mapping_cleanup_error == RS_IO);
+            assert(!rmdir(old) && !rename("saved", old));
+            OK(rs_checkpoint(s));
+            OK(rs_status(s, &st));
+            assert(!st.mapping_cleanup_error && access(old, F_OK) != 0);
+            assert(!access("map-0000000000000001", F_OK));
+            OK(rs_close(s));
+            _exit(73);
+        }
         stop = point;
         rs_checkpoint(s);
         _exit(1);
@@ -76,5 +95,6 @@ int main(int argc, char **argv) {
     exercise("before", "before-install");
     exercise("after", "after-rename");
     exercise("unlink", "merge-unlink");
+    exercise("retry", NULL);
     puts("PASS retained base, crash recovery and eventual full merge");
 }

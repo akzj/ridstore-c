@@ -12,6 +12,7 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
                    .active_segment = s->log.seg,
                    .delta_entries = s->index.active.used,
                    .log_bytes = s->log.end};
+    st.mapping_cleanup_error = s->index.cleanup_error;
     st.failure = atomic_load(&s->failure);
     st.sealed_segments = s->segments.count - 1;
     for (uint32_t i = 0; i < st.sealed_segments; i++) {

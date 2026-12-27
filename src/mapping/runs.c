@@ -1,3 +1,4 @@
+#include "mapping/files.h"
 #include "mapping/runs.h"
 #include "base/codec.h"
 #include <errno.h>
@@ -30,22 +31,20 @@ void rsi_backend_close(backend_state *b) {
     rsi_free(b->set);
     b->set = NULL;
 }
-static void remove_generation(int dir, uint64_t gen) {
-    char path[32];
-    rsi_backend_name(path, gen);
-    unlinkat(dir, path, 0);
-}
-void rsi_backend_retire(mapping *s, backend_state *old) {
+rs_result rsi_backend_retire(mapping *s, backend_state *old) {
     s->base.set->borrowed = false;
     if (!old->set)
-        return;
+        return RS_OK;
     /* The retained suffix has moved to the new root. Free only replaced files. */
     old->set->n -= s->base.set->n - 1;
+    rs_result e = RS_OK;
     for (unsigned i = 0; i < old->set->n; i++) {
-        remove_generation(s->dir, old->set->files[i].gen);
+        if (rsi_remove_generation(s->dir, old->set->files[i].gen))
+            e = RS_IO;
         rs_test_point("merge-unlink");
     }
     rsi_backend_close(old);
+    return e;
 }
 rs_result rsi_backend_cleanup(mapping *s) {
     uint64_t gen = s->base.generation;
@@ -61,9 +60,7 @@ rs_result rsi_backend_cleanup(mapping *s) {
                 keep = true;
         if (keep)
             continue;
-        char path[32];
-        rsi_backend_name(path, candidate);
-        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
+        if (rsi_remove_generation(s->dir, candidate))
             return RS_IO;
     }
     return RS_OK;

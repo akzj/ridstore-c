@@ -173,6 +173,7 @@ typedef struct {
     uint64_t gc_scans, gc_scan_bytes, gc_copy_bytes, gc_yields;
     uint32_t open_segments;
     uint64_t segment_hits, segment_misses, segment_evictions, segment_waits;
+    rs_result mapping_cleanup_error; /* Retryable cleanup after successful root installation. */
 } rs_stats;
 /* Also fills stats on RS_IO so callers can diagnose a failed instance. */
 rs_result rs_status(rs_store *s, rs_stats *stats);
@@ -181,6 +182,8 @@ rs_result rs_count_live(rs_store *s, uint64_t *out);
 /* Wait for any maintenance pass to finish. Manual compaction remains available.
  * Enabling requires a nonzero maintenance_ms. The setting is not persisted. */
 rs_result rs_set_background_gc(rs_store *s, int enabled);
+/* Success covers publication. A failed obsolete-file removal is reported
+ * in stats and retried before building another root and on clean close. */
 rs_result rs_checkpoint(rs_store *s);
 /* Reclaim one sealed segment. NOT_FOUND means no eligible candidate. */
 rs_result rs_compact(rs_store *s, uint32_t *retired);

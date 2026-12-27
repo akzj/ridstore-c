@@ -1,3 +1,4 @@
+#include "mapping/files.h"
 #include "mapping/snapshot.h"
 #include "base/codec.h"
 #include "base/io.h"
@@ -430,25 +431,13 @@ void rsi_backend_close(backend_state *base) {
         close(base->fd);
     rsi_free(base->first);
 }
-void rsi_backend_retire(mapping *s, backend_state *old) {
+rs_result rsi_backend_retire(mapping *s, backend_state *old) {
     rsi_backend_close(old);
-    if (old->generation) {
-        char path[32];
-        rsi_backend_name(path, old->generation);
-        unlinkat(s->dir, path, 0);
-    }
+    return old->generation ? rsi_remove_generation(s->dir, old->generation) : RS_OK;
 }
 rs_result rsi_backend_cleanup(mapping *s) {
-    char path[32];
-    if (s->base.generation > 1) {
-        snprintf(path, sizeof path, "map-%016llx", (unsigned long long)(s->base.generation - 1));
-        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
-            return RS_IO;
-    }
-    if (s->base.generation < UINT64_MAX) {
-        snprintf(path, sizeof path, "map-%016llx", (unsigned long long)(s->base.generation + 1));
-        if (unlinkat(s->dir, path, 0) && errno != ENOENT)
-            return RS_IO;
-    }
-    return RS_OK;
+    uint64_t gen = s->base.generation;
+    if (gen > 1 && rsi_remove_generation(s->dir, gen - 1))
+        return RS_IO;
+    return gen < UINT64_MAX ? rsi_remove_generation(s->dir, gen + 1) : RS_OK;
 }

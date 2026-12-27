@@ -40,6 +40,7 @@ typedef struct mapping {
     backend_state base;
     delta_table active, frozen;
     uint64_t seq;
+    rs_result cleanup_error; /* Old files still within the current recovery window. */
     struct cache_page *cache;
     size_t cache_slots;
     _Atomic uint64_t mapping_hits, mapping_misses;

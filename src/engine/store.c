@@ -278,6 +278,8 @@ rs_result rs_close(rs_store *s) {
     rs_result e = rsi_failed(s) ? RS_IO : rsi_drain(s, true);
     if (!e && s->segments.unlinked)
         e = rsi_segment_retire(&s->segments, s->dir, s->segments.unlinked);
+    if (!e)
+        e = rsi_mapping_retry_cleanup(&s->index);
     release(s);
     return e;
 }

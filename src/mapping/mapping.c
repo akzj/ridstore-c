@@ -42,14 +42,25 @@ void rsi_mapping_apply(mapping *s, const uint8_t *p, uint32_t n) {
     s->seq++;
 }
 
+/* Never let a failed unlink age past the backend's bounded recovery
+ * window. The installed root still identifies every retained generation. */
+rs_result rsi_mapping_retry_cleanup(mapping *m) {
+    if (m->cleanup_error)
+        m->cleanup_error = rsi_backend_cleanup(m);
+    return m->cleanup_error;
+}
+
 rs_result rsi_mapping_prepare(mapping *m, map_candidate *c) {
+    rs_result e = rsi_mapping_retry_cleanup(m);
+    if (e)
+        return e;
     if (m->base.generation == UINT64_MAX)
         return RS_LIMIT;
     c->next.fd = -1;
     c->next.generation = m->base.generation + 1;
     c->next.covered = m->seq;
     c->bytes = rsi_backend_bytes(&m->base, m->active.used);
-    rs_result e = rsi_backend_prepare(m, &c->next, c->bytes);
+    e = rsi_backend_prepare(m, &c->next, c->bytes);
     if (e)
         return e;
     c->sorted = rsi_alloc(m->budget, m->active.used + 1, sizeof(entry));
@@ -86,7 +97,7 @@ void rsi_mapping_discard(map_candidate *c) {
 void rsi_mapping_publish(mapping *m, map_candidate *c) {
     backend_state old = m->base;
     m->base = c->next;
-    rsi_backend_retire(m, &old);
+    m->cleanup_error = rsi_backend_retire(m, &old);
     rsi_free(m->frozen.items);
     m->frozen = (delta_table){0};
 }

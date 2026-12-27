@@ -225,6 +225,56 @@ static void low_space_gc(void) {
     OK(rs_close(s));
 }
 
+/* Replace an obsolete name with a directory to force a real unlinkat
+ * failure while the old root remains readable through its open fd. */
+enum cleanup_retry { NEXT_CHECKPOINT, CLEAN_CLOSE, REOPEN };
+static void mapping_cleanup(const char *path, enum cleanup_retry retry) {
+    rs_store *s;
+    rs_options o = options();
+    OK(rs_create_ex(path, &o, &s));
+    uint64_t id = put(s, 0, 1, 'A');
+    OK(rs_checkpoint(s));
+#if defined(RSI_LSM) || defined(RSI_RADIX)
+    /* The ninth generation replaces the first eight runs. */
+    for (unsigned i = 2; i <= 8; ++i)
+        OK(rs_checkpoint(s));
+#endif
+    char old[128], saved[128];
+    snprintf(old, sizeof old, "%s/map-0000000000000001", path);
+    snprintf(saved, sizeof saved, "%s/saved", path);
+    assert(!rename(old, saved) && !mkdir(old, 0700));
+    put(s, id, 1, 'B');
+    OK(rs_checkpoint(s));
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.mapping_cleanup_error == RS_IO && st.covered_seq == 2 && !st.failure);
+    read_value(s, id, 1, 'B');
+    uint64_t checkpoints = st.checkpoints;
+    put(s, id, 1, 'C');
+    assert(rs_checkpoint(s) == RS_IO);
+    OK(rs_status(s, &st));
+    assert(st.mapping_cleanup_error == RS_IO && st.checkpoints == checkpoints);
+    assert(st.covered_seq == 2 && st.commit_seq == 3 && !st.frozen_entries);
+    read_value(s, id, 1, 'C');
+    if (retry == REOPEN)
+        assert(rs_close(s) == RS_IO);
+    assert(!rmdir(old) && !rename(saved, old));
+    if (retry == NEXT_CHECKPOINT) {
+        OK(rs_checkpoint(s));
+        OK(rs_status(s, &st));
+        assert(!st.mapping_cleanup_error && st.covered_seq == 3);
+        assert(access(old, F_OK) != 0);
+    }
+    if (retry != REOPEN)
+        OK(rs_close(s));
+    OK(rs_verify(path));
+    assert((access(old, F_OK) == 0) == (retry == REOPEN));
+    OK(rs_open_ex(path, &o, &s));
+    assert(access(old, F_OK) != 0);
+    read_value(s, id, 1, 'C');
+    OK(rs_close(s));
+}
+
 static void pressure(void) {
     rs_store *s;
     rs_options o = options();
@@ -312,6 +362,9 @@ int main(int argc, char **argv) {
     restore_branch(argv[2]);
     watermark();
     low_space_gc();
+    mapping_cleanup("retry-root", NEXT_CHECKPOINT);
+    mapping_cleanup("retry-close", CLEAN_CLOSE);
+    mapping_cleanup("retry-open", REOPEN);
     pressure();
     terminal_error();
     reclaim("unlink", "segment-unlink", false);
