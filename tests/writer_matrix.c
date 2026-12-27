@@ -29,7 +29,7 @@ static uint64_t now(clockid_t clock) {
 /* Producers keep private counters. With maintenance disabled all measured
  * Writer and Flusher may both perform syncs. Collect only after join. */
 typedef struct {
-    uint64_t lock, space, copy, crc, reads, copies, batch_lock;
+    uint64_t lock, space, copy, crc, reads, copies, batch_lock, submit_lock;
 } producer_stats;
 static _Thread_local producer_stats *local;
 static _Thread_local uint64_t started;
@@ -53,6 +53,10 @@ void rs_test_point(const char *p) {
             started = NS();
         else if (!strcmp(p, "batch-lock-end"))
             local->batch_lock += NS() - started;
+        else if (!strcmp(p, "submit-lock-start"))
+            started = NS();
+        else if (!strcmp(p, "submit-lock-end"))
+            local->submit_lock += NS() - started;
         else if (!strcmp(p, "put-lock-start") || !strcmp(p, "queue-wait") ||
                  !strcmp(p, "enqueue-copy-start") || !strcmp(p, "enqueue-crc-start"))
             started = NS();
@@ -152,7 +156,7 @@ int probe_sync(int fd) {
 
 static rs_store *store;
 static unsigned bytes, batch, rounds, threads, keys, depth;
-static bool insert, mixed;
+static bool insert, mixed, combined;
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
 static unsigned waiting;
@@ -241,13 +245,17 @@ static void *run(void *arg) {
             if (insert)
                 w->ids[k] = first + i;
             fill(w, w->ids[k], r + 1);
-            OK(rs_put(b, w->ids[k], w->data, bytes));
+            if (!combined || i + 1 < batch)
+                OK(rs_put(b, w->ids[k], w->data, bytes));
             w->versions[k] = r + 1;
         }
         uint64_t end = NS();
         w->put_ns += end - t;
         if (group) {
-            OK(rs_commit_async(b, group));
+            if (combined)
+                OK(rs_put_commit_async(b, w->ids[base + batch - 1], w->data, bytes, group));
+            else
+                OK(rs_commit_async(b, group));
             w->latency[r] = start;
             w->commit[r] = end;
             if (++pending < depth && r + 1 < rounds)
@@ -292,7 +300,7 @@ static void percentiles(uint64_t *v, size_t n) {
         printf(",%.2f", v[(n * pct[i] + 999) / 1000 - 1] / 1000.);
 }
 int main(int argc, char **argv) {
-    assert(argc >= 8 && argc <= 10);
+    assert(argc >= 8 && argc <= 11);
     insert = !strcmp(argv[2], "insert");
     mixed = !strcmp(argv[2], "mixed");
     bool striped = !strcmp(argv[2], "striped");
@@ -315,7 +323,9 @@ int main(int argc, char **argv) {
     keys = groups * batch;
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
-    depth = argc == 10 ? (unsigned)atoi(argv[9]) : 0;
+    combined = argc == 11 && atoi(argv[10]);
+    depth = argc >= 10 ? (unsigned)atoi(argv[9]) : 0;
+    assert(!combined || depth);
     assert(depth <= RIDSTORE_MAX_BATCHES / threads && (!mixed || depth <= 1));
     if (argc >= 9)
         o.mapping_cache_bytes = strtoull(argv[8], NULL, 10);
@@ -386,6 +396,7 @@ int main(int argc, char **argv) {
 #ifdef RS_TESTING
         total.lock += w->stats.lock;
         total.batch_lock += w->stats.batch_lock;
+        total.submit_lock += w->stats.submit_lock;
         total.copy += w->stats.copy;
         total.crc += w->stats.crc;
         total.copies += w->stats.copies;
@@ -432,11 +443,12 @@ int main(int argc, char **argv) {
            (unsigned long long)writer.full_budgets, writer.fence_ns * pct);
     printf(",%.1f,%.1f,%.2f", (double)total.batch_lock / count, (double)writer.return_ns / count,
            writer.return_ns * pct);
+    printf(",%.1f", (double)total.submit_lock / count);
 #endif
     printf(",%zu,%llu,%llu", o.mapping_cache_bytes,
            (unsigned long long)(after.mapping_hits - before.mapping_hits),
            (unsigned long long)(after.mapping_misses - before.mapping_misses));
-    printf(",%u\n", depth);
+    printf(",%u,%u\n", combined ? 1u : 0u, depth);
     free(workers);
     free(commit);
     free(latency);

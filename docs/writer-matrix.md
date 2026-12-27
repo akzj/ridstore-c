@@ -243,3 +243,7 @@ profile 模式的 window_fences 统计暂存提交数已到上限时再次提交
 ## Batch 领取与归还
 
 profile 的 begin_lock_ns 是调用线程执行本地 Begin 时首次获取注册表锁的平均耗时，包含读钟和探针开销，不含 Writer 补充编号的路径。batch_return_ns 从临时资源清理后计到 Writer 发布句柄，按提交数平均。batch_return_pct 是同一段累计时间占墙钟窗口的百分比，已经计入 submit_pct。可用[批次归还对照](batch-return.md)中的命令复查。
+
+## 合并最后一次 Put 和异步提交
+
+正数深度配合 `--combined` 使用 [rs_put_commit_async](put-commit.md)，输出 combined 为 1。最后一次写入的入队时间计入 commit 延迟，put_loop_ns 只含前面的写入以及生成最后一条载荷的时间。两种模式请比较整批延迟和总吞吐。profile 的 lock_ns 包含写入请求取锁时间，按记录数平均。submit_lock_ns 只统计独立提交请求入队的取锁时间，按提交数平均，合并模式为零。

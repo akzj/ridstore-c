@@ -128,6 +128,11 @@ rs_result rs_commit_group_create(rs_store *s, size_t capacity, rs_commit_group *
 /* May wait for queue space. Only RS_OK consumes b. RS_BUSY means group full.
  * Success here is admission only. Do not use b again after admission. */
 rs_result rs_commit_async(rs_batch *b, rs_commit_group *group);
+/* Admit a final Put and asynchronous commit as one FIFO request. On error
+ * neither is enqueued and b remains open. On success reuse data immediately
+ * and check the per-batch result at rs_commit_wait, as for rs_commit_async. */
+rs_result rs_put_commit_async(rs_batch *b, uint64_t id, const void *data, size_t len,
+                              rs_commit_group *group);
 /* Returns submitted results in order and resets the group. Check each result,
  * including RS_UNKNOWN. On RS_SMALL, *count is required size and nothing is
  * consumed. An empty group returns RS_OK and a count of zero. */

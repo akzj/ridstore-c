@@ -47,25 +47,20 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
     rs_result e = rsi_batch_error(b);
     if (!e && s->failed)
         e = RS_IO;
-    if (j->op == SUBMIT) {
-        assert(j->ack);
-        rs_test_point("submit-start");
-        if (!e)
-            e = stage(s, b, j->ack);
-        rsi_batch_finish(b, e);
-        rs_test_point("submit-end");
-        return e;
-    }
     if (e)
         return e;
     switch (j->op) {
     case ALLOCATE:
         return rsi_batch_allocate(b, (uint32_t)j->arg, &j->ack->value);
+    case SUBMIT:
+        return RS_OK;
+    case WRITE_SUBMIT_CRC:
+    case WRITE_SUBMIT:
     case WRITE_CRC:
     case WRITE:
-    case MOVE:
-        e = rsi_batch_put(b, j->id,
-                          (record_payload){data, j->op == WRITE_CRC ? &j->payload_crc : NULL},
+    case MOVE: {
+        bool crc = j->op == WRITE_CRC || j->op == WRITE_SUBMIT_CRC;
+        e = rsi_batch_put(b, j->id, (record_payload){data, crc ? &j->payload_crc : NULL},
                           j->len, sample);
         /* The batch now owns the pending reference, even if transfer fails. */
         if (!e && s->log.buffered >= s->options.buffer_bytes)
@@ -73,6 +68,7 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
         if (!e && j->op == MOVE)
             e = rsi_batch_expect(b, j->id, j->arg);
         return e;
+    }
     case DELETE_ID:
         return rsi_batch_delete(b, j->id);
     case EXPECT:
@@ -89,11 +85,22 @@ static void process(rs_store *s, channel_view *view) {
     const request *j;
     while ((j = rsi_channel_next(view))) {
         rs_result e = execute(s, &sample, j, j + 1);
-        /* execute may publish the preceding group before staging this
+        bool submit = j->op == SUBMIT || j->op == WRITE_SUBMIT || j->op == WRITE_SUBMIT_CRC;
+        /* A submission consumes the handle even if an earlier operation or
+         * its final Put failed. No batch access after finish. */
+        if (submit) {
+            assert(j->ack);
+            rs_test_point("submit-start");
+            if (!e)
+                e = stage(s, j->batch, j->ack);
+            rsi_batch_finish(j->batch, e);
+            rs_test_point("submit-end");
+        }
+        /* stage may publish the preceding group before staging this
          * request. Only completed requests may enter the reply list. */
         if (j->ack) {
             j->ack->rc = e;
-            if (j->op == SUBMIT && rsi_commit_count(s)) {
+            if (submit && rsi_commit_count(s)) {
                 rsi_publication_add(s, j->ack);
             } else {
                 j->ack->next = view->acks;

@@ -2,6 +2,8 @@
 
 当多个事务互不依赖时，同一个生产者可以在第一笔还没刷盘时继续提交下一笔。每个 Batch 仍独立验证、写入 Commit Record 和发布。等待组只合并等待与唤醒，不提供跨 Batch 原子性。要么全部生效、要么全部放弃的修改应放在同一 Batch。
 
+最后一次写入已知时，可以用 [rs_put_commit_async](put-commit.md) 一次提交最后一条记录和整个 Batch。可和 rs_commit_async 共用同一等待组。
+
 ## 使用约定
 
 1. 用 `rs_commit_group_create(store, capacity, &group)` 建立单库、单调用者的定长等待组。可在不同线程间转交所有权，禁止并发操作同一组。多个组可以并用。该组一次分配并计入 memory_limit。

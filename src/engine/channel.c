@@ -67,13 +67,13 @@ static void copy_unlocked(rs_store *s, request *slot, const void *payload, size_
     pthread_mutex_unlock(&s->control);
 
     copy_payload(slot, payload, len);
-    /* Only WRITE has a free argument. MOVE still needs the old address.
+    /* Both Put forms have a free argument. MOVE still needs the old address.
      * Publish the checksum and bytes together when unlinking the marker. */
-    if (slot->op == WRITE) {
+    if (slot->op == WRITE || slot->op == WRITE_SUBMIT) {
         rs_test_point("enqueue-crc-start");
         slot->payload_crc = rsi_crc(slot + 1, len);
         rs_test_point("enqueue-crc-end");
-        slot->op = WRITE_CRC;
+        slot->op = slot->op == WRITE ? WRITE_CRC : WRITE_SUBMIT_CRC;
     }
 
     rs_test_point("put-lock-start");
@@ -99,10 +99,14 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     if (req.len > s->format.max_value || cost > s->options.queue_bytes)
         return RS_LIMIT;
     writer_state *w = &s->writer;
-    if (req.len)
+    if (req.op == SUBMIT)
+        rs_test_point("submit-lock-start");
+    else if (req.len)
         rs_test_point("put-lock-start");
     pthread_mutex_lock(&s->control);
-    if (req.len)
+    if (req.op == SUBMIT)
+        rs_test_point("submit-lock-end");
+    else if (req.len)
         rs_test_point("put-lock-end");
     request *slot;
     while (!(slot = reserve(s, (size_t)cost))) {

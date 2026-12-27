@@ -41,7 +41,7 @@ rs_result rs_commit_group_create(rs_store *s, size_t capacity, rs_commit_group *
     return RS_OK;
 }
 
-rs_result rs_commit_async(rs_batch *b, rs_commit_group *g) {
+static rs_result submit(rs_batch *b, rs_commit_group *g, request req, const void *data) {
     if (!g || rsi_batch_store(b) != g->store)
         return RS_INVALID;
     if (g->used == g->capacity)
@@ -49,11 +49,25 @@ rs_result rs_commit_async(rs_batch *b, rs_commit_group *g) {
     /* Writer can recycle b before send returns. Only the slot survives. */
     commit_slot *slot = &g->slots[g->used];
     *slot = (commit_slot){.ack.gate = &g->gate, .id = rs_batch_id(b)};
-    request req = {.op = SUBMIT, .batch = b, .ack = &slot->ack};
-    rs_result e = rsi_channel_send(g->store, req, NULL);
+    req.batch = b;
+    req.ack = &slot->ack;
+    rs_result e = rsi_channel_send(g->store, req, data);
     if (!e)
         g->used++;
     return e;
+}
+
+rs_result rs_commit_async(rs_batch *b, rs_commit_group *g) {
+    return submit(b, g, (request){.op = SUBMIT}, NULL);
+}
+
+rs_result rs_put_commit_async(rs_batch *b, uint64_t id, const void *data, size_t n,
+                              rs_commit_group *g) {
+    if (!b || !g || !id || (n && !data))
+        return RS_INVALID;
+    if (n > UINT32_MAX)
+        return RS_LIMIT;
+    return submit(b, g, (request){.op = WRITE_SUBMIT, .id = id, .len = (uint32_t)n}, data);
 }
 
 rs_result rs_commit_wait(rs_commit_group *g, rs_commit_result *results, size_t capacity,

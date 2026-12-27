@@ -1,5 +1,7 @@
 # ridstore-c
 
+[单条写入与异步提交](docs/put-commit.md)可用 rs_put_commit_async 一次入队，按原有等待组收取结果。
+
 [Batch 句柄回收](docs/batch-return.md)由 Writer 单向归还，Begin 按需批量领取。
 
 [异步提交和批量等待](docs/async-commit.md) 支持连续提交多个独立 Batch，按提交顺序一次收取结果。同步 rs_commit 仍可直接使用。[待发布窗口](docs/commit-window.md)按并发 Batch 数和修改项预算确定，默认容纳 256 次提交。

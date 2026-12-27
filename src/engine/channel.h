@@ -14,7 +14,9 @@ typedef enum {
     MOVE,
     BARRIER,
     CANCEL,
-    SUBMIT
+    SUBMIT,
+    WRITE_SUBMIT,
+    WRITE_SUBMIT_CRC
 } operation;
 
 /* One owner waits for all replies. target is zero while an async group

@@ -1566,6 +1566,64 @@ static void ring_test(void) {
     pthread_mutex_destroy(&s.control);
 }
 
+static void combined_commits(rs_store *s) {
+    rs_batch *b;
+    rs_commit_group *g;
+    rs_commit_result results[5];
+    uint64_t first;
+    assert(!rs_commit_group_create(s, 5, &g));
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate_range(b, 3, &first));
+    assert(!rs_put(b, first, &first, sizeof first));
+    assert(rs_put_commit_async(b, 0, NULL, 0, g) == RS_INVALID);
+    assert(rs_put_commit_async(b, first, NULL, 1, g) == RS_INVALID);
+    unsigned char bytes[LARGE];
+    memset(bytes, 42, sizeof bytes);
+    assert(rs_put_commit_async(b, first, bytes, LARGE + 1, g) == RS_LIMIT);
+
+    rs_batch *guard = freeze(s);
+    rs_stats before = stats(s);
+    uint64_t bid = rs_batch_id(b);
+    assert(!rs_put_commit_async(b, first + 1, bytes, LARGE, g));
+    memset(bytes, 0, sizeof bytes);
+    rs_stats after = stats(s);
+    assert(after.queued_requests == before.queued_requests + 1);
+    assert(after.queued_bytes == before.queued_bytes + rsi_request_bytes(LARGE));
+
+    /* A zero-length final Put is distinct from a plain Submit. */
+    assert(!rs_begin(s, &b));
+    assert(!rs_put_commit_async(b, first + 2, NULL, 0, g));
+    assert(!rs_begin(s, &b));
+    assert(!rs_expect(b, first, NULL));
+    assert(!rs_put_commit_async(b, first, NULL, 0, g));
+    assert(!rs_begin(s, &b));
+    assert(!rs_delete(b, first));
+    assert(!rs_put_commit_async(b, UINT64_MAX, NULL, 0, g));
+    assert(!rs_begin(s, &b));
+    assert(!rs_delete(b, UINT64_MAX));
+    assert(!rs_put_commit_async(b, first, NULL, 0, g));
+    assert(rs_put_commit_async(guard, first, NULL, 0, g) == RS_BUSY);
+    hold = false;
+    assert(!rs_abort(guard));
+
+    size_t n;
+    assert(!rs_commit_wait(g, results, 5, &n) && n == 5);
+    assert(results[0].batch_id == bid);
+    rs_result expected[] = {RS_OK, RS_OK, RS_CONFLICT, RS_NOT_FOUND, RS_NOT_FOUND};
+    for (size_t i = 0; i < n; i++) {
+        assert(results[i].result == expected[i]);
+        assert(results[i].commit_seq == (i < 2 ? before.commit_seq + i + 1 : 0));
+    }
+    assert(read_id(s, first, NULL) == first);
+    n = sizeof bytes;
+    assert(!rs_get(s, first + 1, bytes, &n, NULL) && n == LARGE);
+    for (size_t i = 0; i < n; i++)
+        assert(bytes[i] == 42);
+    n = 0;
+    assert(!rs_get(s, first + 2, NULL, &n, NULL) && !n);
+    assert(!rs_commit_group_destroy(g));
+}
+
 static void async_results(rs_store *s, uint64_t id) {
     rs_commit_group *g;
     rs_commit_result results[4];
@@ -1638,7 +1696,7 @@ static void async_results(rs_store *s, uint64_t id) {
 }
 
 /* One wait covers two durable prefixes. Only the second sync fails. */
-static void async_failure(const char *path, rs_options o, uint64_t id) {
+static void async_failure(const char *path, rs_options o, uint64_t id, bool combined) {
     rs_store *s;
     assert(!rs_open_ex(path, &o, &s));
     rs_commit_group *g;
@@ -1654,8 +1712,12 @@ static void async_failure(const char *path, rs_options o, uint64_t id) {
     while (!syncs)
         tick();
     v++;
-    assert(!rs_put(b, id, &v, sizeof v));
-    assert(!rs_commit_async(b, g));
+    if (combined) {
+        assert(!rs_put_commit_async(b, id, &v, sizeof v, g));
+    } else {
+        assert(!rs_put(b, id, &v, sizeof v));
+        assert(!rs_commit_async(b, g));
+    }
     while (writes < 2 || stats(s).queued_bytes)
         tick();
     assert(read_id(s, id, NULL) == old);
@@ -1711,6 +1773,7 @@ int main(int argc, char **argv) {
     writer_during_build(s);
     backlog(s);
     async_results(s, id);
+    combined_commits(s);
     uint64_t reverse = sorted_batch(s, 128, 0);
     uint64_t partial = sorted_batch(s, 127, 96);
     uint64_t large = sorted_batch(s, 129, 0);
@@ -1753,7 +1816,8 @@ int main(int argc, char **argv) {
     assert(!rs_close(s));
     pipeline(argv[1], o, id, false);
     pipeline(argv[1], o, id, true);
-    async_failure(argv[1], o, id);
+    async_failure(argv[1], o, id, false);
+    async_failure(argv[1], o, id, true);
     early_reuse(argv[1], o);
     last_window(argv[1], &o);
     assert(!rs_verify(argv[1]));
