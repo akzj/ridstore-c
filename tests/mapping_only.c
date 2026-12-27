@@ -138,6 +138,30 @@ static void tight_build(int dir) {
     CHECK(m.base.live == LIMIT && !m.base.set->files[0].filters);
     for (uint64_t i = 1; i <= LIMIT; i++)
         expect(&m, i * 16, address(i + (i <= 512)));
+    /* Force the first replay allocation to fail. With no headroom,
+     * dropping a three-page filter still cannot fit a 64-slot delta.
+     * With room for the slots alone it also pays the allocation header. */
+    for (unsigned retry = 0; retry < 2; retry++) {
+        rsi_mapping_destroy(&m);
+        CHECK(!atomic_load(&budget.bytes));
+        budget.limit = 8u << 20;
+        rsi_mapping_init(&m, dir, uuid, &budget);
+        m.base.generation = generation;
+        m.seq = m.base.covered = covered;
+        m.base.reserved_rid = LIMIT * 16;
+        m.base.cut = UINT64_MAX;
+        OK(rsi_backend_open(&m, NULL, NULL));
+        CHECK(m.base.set->files[0].filters);
+        budget.limit = atomic_load(&budget.bytes) + retry * 64 * sizeof(entry);
+        uint8_t deletion[CHANGE_BYTES] = {0};
+        rsi_set64(deletion, 16);
+        rs_result e = rsi_mapping_replay(&m, deletion, sizeof deletion, LIMIT);
+        CHECK(e == (retry ? RS_OK : RS_NOMEM));
+        CHECK(!m.base.set->files[0].filters && m.seq == covered + retry);
+        CHECK(m.active.used == retry && atomic_load(&budget.bytes) <= budget.limit);
+        expect(&m, 16, retry ? 0 : address(2));
+        expect(&m, LIMIT * 16, address(LIMIT));
+    }
 #endif
     rsi_mapping_destroy(&m);
     CHECK(!atomic_load(&budget.bytes));

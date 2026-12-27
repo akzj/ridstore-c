@@ -14,6 +14,8 @@ rs_result rsi_mapping_get(const mapping *m, uint64_t id, uint64_t *addr);
  * Address zero shadows all older values. Apply cannot allocate or perform IO. */
 rs_result rsi_mapping_reserve(mapping *m, size_t extra, uint32_t limit);
 void rsi_mapping_apply(mapping *m, const uint8_t *items, uint32_t len);
+/* Startup only. Replay may reclaim optional backend allocations. */
+rs_result rsi_mapping_replay(mapping *m, const uint8_t *items, uint32_t len, uint32_t limit);
 
 /* Zero-init next with cut, reserved_rid and reserved_bid. Prepare before draining the log. Freeze
  * under exclusive access, then build with the root and frozen table pinned. Publish only after

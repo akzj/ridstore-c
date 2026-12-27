@@ -42,6 +42,26 @@ void rsi_mapping_apply(mapping *s, const uint8_t *p, uint32_t n) {
     s->seq++;
 }
 
+rs_result rsi_mapping_replay(mapping *m, const uint8_t *items, uint32_t len, uint32_t limit) {
+    /* A crash during checkpoint construction can leave two deltas. */
+    size_t extra = len / CHANGE_BYTES;
+    if (!len || len % CHANGE_BYTES || m->active.used + extra > 2ull * limit)
+        return RS_CORRUPT;
+    size_t slots = m->active.slots;
+    rs_result e = rsi_mapping_reserve(m, extra, limit);
+    if (e == RS_NOMEM && rsi_backend_trim(&m->base))
+        e = rsi_mapping_reserve(m, extra, limit);
+    if (e)
+        return e;
+    rsi_mapping_apply(m, items, len);
+    /* Growth can succeed by borrowing space reserved for the future
+     * Writer buffers. Give that space back before starting workers. */
+    if (slots != m->active.slots &&
+        m->budget->limit - atomic_load(&m->budget->bytes) < m->budget->reserve)
+        rsi_backend_trim(&m->base);
+    return RS_OK;
+}
+
 /* Never let a failed unlink age past the backend's bounded recovery
  * window. The installed root still identifies every retained generation. */
 rs_result rsi_mapping_retry_cleanup(mapping *m) {

@@ -1,6 +1,7 @@
 #include "ridstore.h"
 #include "live_count.h"
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -26,6 +27,33 @@ static void audit(rs_store *s) {
     assert(st.mapping_hits && st.mapping_misses);
     printf("%llu %llu\n", (unsigned long long)st.commit_seq, (unsigned long long)live);
 }
+#ifdef RSI_LSM
+static void tight_open(const char *path, rs_options opts, bool replay) {
+    rs_store *s;
+    rs_stats before, after;
+    opts.mapping_cache_bytes = 0;
+    OK(rs_open_ex(path, &opts, &s));
+    OK(rs_status(s, &before));
+    assert((before.replayed_commits != 0) == replay && (before.delta_entries != 0) == replay);
+    OK(rs_close(s));
+    /* Take one byte from optional filters. Without replay they cannot
+     * all fit at open. With replay they fit until the delta grows. */
+    opts.memory_limit = before.memory_bytes - 1;
+    OK(rs_open_ex(path, &opts, &s));
+    OK(rs_status(s, &after));
+    assert(after.memory_bytes <= opts.memory_limit && after.commit_seq == before.commit_seq);
+    assert(after.delta_entries == before.delta_entries &&
+           after.replayed_commits == before.replayed_commits);
+    for (unsigned i = 0; i < N; i++) {
+        uint64_t v;
+        size_t len = sizeof v;
+        rs_result e = rs_get(s, i + 1, &v, &len, NULL);
+        assert(model[i] ? !e && v == model[i] : e == RS_NOT_FOUND);
+    }
+    OK(rs_close(s));
+}
+#endif
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     rs_options o = rs_defaults();
@@ -87,25 +115,7 @@ int main(int argc, char **argv) {
     audit(s);
     OK(rs_close(s));
 #ifdef RSI_LSM
-    /* Keep every required allocation, but remove one byte of the space
-     * previously occupied by the optional incremental filters. */
-    rs_options tight = o;
-    tight.mapping_cache_bytes = 0;
-    OK(rs_open_ex(argv[2], &tight, &s));
-    rs_stats before, after;
-    OK(rs_status(s, &before));
-    OK(rs_close(s));
-    tight.memory_limit = before.memory_bytes - 1;
-    OK(rs_open_ex(argv[2], &tight, &s));
-    OK(rs_status(s, &after));
-    assert(after.memory_bytes <= tight.memory_limit && after.commit_seq == before.commit_seq);
-    for (unsigned i = 0; i < N; i++) {
-        uint64_t value;
-        size_t len = sizeof value;
-        rs_result e = rs_get(s, i + 1, &value, &len, NULL);
-        assert(model[i] ? !e && value == model[i] : e == RS_NOT_FOUND);
-    }
-    OK(rs_close(s));
+    tight_open(argv[2], o, false);
 #endif
     OK(rs_open_ex(argv[2], &o, &s));
     audit(s);
@@ -125,6 +135,10 @@ int main(int argc, char **argv) {
             OK(rs_checkpoint(s));
         OK(rs_close(s));
         OK(rs_verify(argv[2]));
+#ifdef RSI_LSM
+        if (r == 4)
+            tight_open(argv[2], o, true);
+#endif
         OK(rs_open_ex(argv[2], &o, &s));
         audit(s);
     }

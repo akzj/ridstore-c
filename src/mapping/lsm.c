@@ -32,6 +32,18 @@ void rsi_filter_init(mapping *s, run *r, uint32_t pages) {
     if (pages >= 2 && pages <= 256)
         r->filters = rsi_alloc_class(s->budget, MEMORY_CLIENT, pages, WORDS * sizeof(uint64_t));
 }
+bool rsi_backend_trim(backend_state *base) {
+    bool released = false;
+    for (unsigned i = 0; base->set && i < base->set->n; i++) {
+        run *r = &base->set->files[i];
+        if (r->filters) {
+            rsi_free(r->filters);
+            r->filters = NULL;
+            released = true;
+        }
+    }
+    return released;
+}
 static bool bloom(uint64_t *bits, uint64_t id, bool insert) {
     uint64_t h = id * UINT64_C(11400714819323198485);
     h ^= h >> 31;

@@ -51,6 +51,15 @@ rs_result rsi_backend_prepare(mapping *s, backend_state *next, uint64_t bytes);
 rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state *out);
 /* Drop handles on any failure. Only obsolete versions may be unlinked. */
 void rsi_backend_close(backend_state *base);
+/* Before readers start, release optional lookup data under memory pressure. */
+#ifdef RSI_LSM
+bool rsi_backend_trim(backend_state *base);
+#else
+static inline bool rsi_backend_trim(backend_state *base) {
+    (void)base;
+    return false;
+}
+#endif
 rs_result rsi_backend_retire(mapping *s, backend_state *old);
 rs_result rsi_backend_cleanup(mapping *s);
 #endif

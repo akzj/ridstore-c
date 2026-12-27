@@ -2,7 +2,7 @@
 #include "engine/runtime.h"
 #include "transaction/history.h"
 #include "storage/log.h"
-#include "mapping/backend.h"
+#include "mapping/mapping.h"
 #include "storage/manifest.h"
 #include "base/io.h"
 #include "storage/index.h"
@@ -25,13 +25,7 @@ static rs_result replay_commit(rs_store *s, record r, uint64_t addr, const uint8
                 return e;
         }
     }
-    /* The last crash may have left both an active and a frozen delta. */
-    if (s->index.active.used + r.len / 16 > 2ull * s->format.delta_limit)
-        return RS_CORRUPT;
-    rs_result e = rsi_index_reserve(s, r.len / 16);
-    if (!e)
-        rsi_mapping_apply(&s->index, p, r.len);
-    return e;
+    return rsi_mapping_replay(&s->index, p, r.len, s->format.delta_limit);
 }
 
 static rs_result scan(rs_store *s, uint32_t id, uint64_t size, bool links, bool *sealed) {
