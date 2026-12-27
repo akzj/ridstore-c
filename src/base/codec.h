@@ -19,6 +19,10 @@ static inline uint64_t rsi_address(uint32_t segment, uint32_t offset) {
 static inline uint32_t rsi_header_size(uint32_t type) {
     return type == ABORT ? 24 : 32;
 }
+enum { CHANGE_BYTES = 16 };
+static inline uint32_t rsi_commit_payload(uint32_t changes) {
+    return CHANGE_BYTES * changes;
+}
 static inline uint64_t rsi_span(uint32_t type, uint32_t len) {
     return (rsi_header_size(type) + (uint64_t)len + 7) & ~UINT64_C(7);
 }

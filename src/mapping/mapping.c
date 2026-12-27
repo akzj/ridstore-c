@@ -80,12 +80,10 @@ rs_result rsi_mapping_build(mapping *m, map_candidate *c, uint32_t retire) {
                         .base = &m->base,
                         .frozen = &m->frozen,
                         .retire = retire,
+                        .batch_output = c->bytes >= SNAPSHOT_BATCH_PAGES * PAGE,
                         .owner = m};
-    if (c->bytes >= SNAPSHOT_BATCH_PAGES * PAGE)
-        in.output = rsi_alloc(m->budget, SNAPSHOT_BATCH_PAGES, PAGE);
     rsi_sorted_delta(in.frozen, c->sorted);
     rs_result e = rsi_backend_build(&in, c->sorted, &c->next);
-    rsi_free(in.output);
     rsi_free(c->sorted);
     c->sorted = NULL;
     return e;

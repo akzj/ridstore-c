@@ -223,6 +223,12 @@ rs_result rsi_recovery_open(rs_store *s, bool create) {
     rs_result e = rsi_manifest_load(s);
     if (e)
         return e;
+    /* The manifest now supplies actual record and batch limits. Protect
+     * fixed buffers alongside the Channel without charging replay twice. */
+    if (!s->verify &&
+        (!rsi_budget_reserve_buffer(&s->budget, rsi_log_buffer_size(s)) ||
+         !rsi_budget_reserve_buffer(&s->budget, rsi_commit_payload(s->format.max_changes))))
+        return RS_NOMEM;
     if (!s->format.legacy_manifest) {
         e = rsi_segments_discover(&s->segments, &s->budget, s->dir, s->index.base.cut >> 32,
                                   s->log.seg);

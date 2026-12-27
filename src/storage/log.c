@@ -13,6 +13,13 @@ _Static_assert(RIDSTORE_SEGMENT_SIZE <= UINT32_MAX &&
                    RIDSTORE_SEGMENT_SIZE >= 96ull + 16ull * RIDSTORE_MAX_BATCH_MUTATIONS,
                "largest record must fit in an empty segment");
 
+size_t rsi_log_buffer_size(const rs_store *s) {
+    size_t put = rsi_span(PUT, s->format.max_value);
+    size_t commit = rsi_span(COMMIT, rsi_commit_payload(s->format.max_changes));
+    size_t largest = put > commit ? put : commit;
+    return s->options.buffer_bytes > largest ? s->options.buffer_bytes : largest;
+}
+
 rs_result rsi_rotate(rs_store *s) {
     if (s->log.seg == UINT32_MAX)
         return RS_LIMIT;

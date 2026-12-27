@@ -13,6 +13,7 @@ typedef struct {
 rs_result rsi_log_frame(const store_format *format, int fd, uint64_t addr, uint32_t end,
                         log_frame *frame);
 rs_result rsi_log_payload(int fd, uint64_t addr, const log_frame *frame, void *data);
+size_t rsi_log_buffer_size(const rs_store *s);
 rs_result rsi_rotate(rs_store *s);
 rs_result rsi_append(rs_store *s, record r, record_payload data, bool sync, uint64_t *addr);
 /* Writer only. May drop state while transferring the immutable tail. */

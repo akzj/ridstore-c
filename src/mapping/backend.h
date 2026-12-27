@@ -9,9 +9,15 @@ typedef struct {
     const backend_state *base;
     const delta_table *frozen;
     uint32_t retire;
-    uint8_t *output;
+    bool batch_output;
     mapping *owner; /* budget only while building without the state lock */
 } backend_input;
+/* The builder owns this optional buffer and may drop it before completion. */
+static inline uint8_t *rsi_output_buffer(const backend_input *in) {
+    if (!in->batch_output)
+        return NULL;
+    return rsi_alloc_class(in->owner->budget, MEMORY_CLIENT, SNAPSHOT_BATCH_PAGES, PAGE);
+}
 static inline uint64_t rsi_backend_bytes(const backend_state *base, uint64_t changes) {
 #ifdef RSI_LSM
     /* A dense page can split into two sparse pages during a merge. */

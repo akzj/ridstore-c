@@ -350,10 +350,22 @@ static void pressure(void) {
     rs_store *s;
     rs_options o = options();
     o.memory_limit = 1u << 20;
-    o.queue_bytes = 4096;
+    o.queue_bytes = sizeof(request) + 256;
     o.buffer_bytes = 1024;
     OK(rs_create_ex("pressure", &o, &s));
     uint64_t id = put(s, 0, 32, 'P');
+    uint64_t other = put(s, 0, 200, 'B');
+    for (unsigned i = 0; i < 3; ++i)
+        put(s, other, 200, 'C');
+    /* Keep a later segment pinned while GC moves the first live RID.
+     * A full-sized Put occupies the entire Channel. */
+    rs_batch *held;
+    OK(rs_begin(s, &held));
+    uint64_t first;
+    OK(rs_allocate_range(held, 7, &first));
+    char page[256] = {0};
+    OK(rs_put(held, other, page, sizeof page));
+    OK(rs_batch_wait(held));
     rs_commit_group *groups[256];
     size_t n = 0;
     while (n < 256) {
@@ -368,6 +380,20 @@ static void pressure(void) {
     OK(rs_status(s, &st));
     assert(st.memory_reserve_bytes && st.memory_bytes <= o.memory_limit - st.memory_reserve_bytes);
     OK(rs_checkpoint(s));
+    for (unsigned i = 0; i < 7; ++i)
+        OK(rs_put(held, first + i, page, sizeof page));
+    OK(rs_batch_wait(held));
+    OK(rs_status(s, &st));
+    assert(st.pinned_segments && st.open_batches == 1);
+    uint32_t retired;
+    OK(rs_compact(s, &retired));
+    assert(retired == 1);
+    OK(rs_status(s, &st));
+    assert(st.gc_copy_bytes && st.memory_bytes <= o.memory_limit && !st.failure);
+    OK(rs_abort(held));
+    OK(rs_status(s, &st));
+    assert(!st.pinned_segments && !st.open_batches && !st.frozen_entries);
+    read_value(s, other, 200, 'C');
     while (n)
         OK(rs_commit_group_destroy(groups[--n]));
     read_value(s, id, 32, 'P');

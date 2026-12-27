@@ -129,6 +129,7 @@ static void seed(void) {
 static void refuse_live(void) {
     delta_table empty = {0};
     backend_input in = {.dir = s->dir,
+                        .owner = &s->index,
                         .uuid = s->format.uuid,
                         .base = &s->index.base,
                         .frozen = &empty,
@@ -151,8 +152,7 @@ static void refuse_live(void) {
         profile.reads = 0;
         OK(rsi_backend_build(&in, &scratch, &out));
         assert(profile.reads == 33 && !close(out.fd));
-        in.output = rsi_alloc(&s->budget, SNAPSHOT_BATCH_PAGES, PAGE);
-        assert(in.output);
+        in.batch_output = true;
         unsigned bad[] = {15, 16, 32};
         corrupt_clone = true;
         for (unsigned i = 0; i < 3; i++) {
@@ -182,19 +182,16 @@ static void refuse_live(void) {
         uint64_t addr;
         OK(rsi_backend_lookup(&out, middle.id, &addr));
         assert(addr == middle.addr && !close(out.fd));
-        rsi_free(in.output);
     }
     if (cloned && compare_reads) {
         /* Alternate the order within each pair on one immutable snapshot.
          * Warm both modes before recording ten pairs. Never install the output. */
         in.retire = 2;
         in.frozen = &empty;
-        uint8_t *buffer = rsi_alloc(&s->budget, SNAPSHOT_BATCH_PAGES, PAGE);
-        assert(buffer);
         for (unsigned pair = 0; pair <= 10; pair++) {
             for (unsigned j = 0; j < 2; j++) {
-                in.output = ((pair + j) % 2) ? buffer : NULL;
-                unsigned width = in.output ? SNAPSHOT_BATCH_PAGES : 1;
+                in.batch_output = (pair + j) % 2;
+                unsigned width = in.batch_output ? SNAPSHOT_BATCH_PAGES : 1;
                 memset(&profile, 0, sizeof profile);
                 OK(rsi_backend_build(&in, &scratch, &out));
                 assert(out.pages == s->index.base.pages && out.live == s->index.base.live);
@@ -206,7 +203,6 @@ static void refuse_live(void) {
                            profile.check_ns / 1e6);
             }
         }
-        rsi_free(buffer);
     }
     rsi_free(out.first);
     check(1);

@@ -6,9 +6,8 @@
 #include "storage/segment.h"
 #include <stdlib.h>
 
-enum { CHANGE_BYTES = 16 };
 rs_result rsi_commit_init(rs_store *s) {
-    s->commits.commit_buf = rsi_alloc(&s->budget, CHANGE_BYTES, s->format.max_changes);
+    s->commits.commit_buf = rsi_alloc(&s->budget, 1, rsi_commit_payload(s->format.max_changes));
     return s->commits.commit_buf ? RS_OK : RS_NOMEM;
 }
 void rsi_commit_destroy(rs_store *s) {

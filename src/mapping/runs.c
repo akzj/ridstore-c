@@ -93,14 +93,13 @@ static uint32_t index_crc(const run *r) {
     }
     return rsi_u32(pair);
 }
-static rs_result load_run(mapping *s, run *r, uint64_t gen, uint32_t expected, bool head,
-                          uint32_t *distance, uint32_t *parent) {
+static rs_result load_header(mapping *s, run *r, uint64_t gen, uint32_t expected, bool head,
+                             uint32_t *distance, uint32_t *parent, uint8_t h[PREFIX]) {
     char path[32];
     rsi_backend_name(path, gen);
     r->fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (r->fd < 0)
         return errno == ENOENT ? RS_CORRUPT : RS_IO;
-    uint8_t h[PREFIX];
     rs_result e = rsi_transfer(r->fd, h, PREFIX, 0, false);
     if (e)
         return e;
@@ -129,14 +128,18 @@ static rs_result load_run(mapping *s, run *r, uint64_t gen, uint32_t expected, b
         if (!r->index)
             return RS_NOMEM;
     }
+    return RS_OK;
+}
+
+static rs_result load_pages(mapping *s, run *r, const uint8_t h[PREFIX]) {
 #ifdef RSI_LSM
-    if (*distance)
+    if (rsi_u32(h + 48))
         rsi_filter_init(s, r, r->pages);
 #endif
     uint64_t last = 0;
     for (uint32_t i = 0; i < r->pages; i++) {
         uint8_t p[PAGE];
-        e = rsi_transfer(r->fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
+        rs_result e = rsi_transfer(r->fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
         if (e)
             return e;
         uint32_t crc = rsi_u32(p + 12);
@@ -165,12 +168,15 @@ rs_result rsi_backend_open(mapping *s, visit_ref visit, void *ctx) {
     uint32_t distance = 1;
     uint64_t gen = b->generation;
     uint32_t parent = 0;
+    /* Reserve every required directory before the newest run can claim
+     * optional filter memory. Keep the validated headers for the page pass. */
+    uint8_t headers[MAX_RUNS][PREFIX];
     while (distance) {
         unsigned i = set->n;
         if (i >= MAX_RUNS)
             return RS_CORRUPT;
         run *r = &set->files[set->n++];
-        e = load_run(s, r, gen, parent, !i, &distance, &parent);
+        e = load_header(s, r, gen, parent, !i, &distance, &parent, headers[i]);
         if (e)
             return e;
         if ((i && r->covered > set->files[i - 1].covered) || r->pages > UINT32_MAX - b->pages)
@@ -179,6 +185,12 @@ rs_result rsi_backend_open(mapping *s, visit_ref visit, void *ctx) {
         if (b->generation - gen > MAX_DISTANCE + MAX_RUNS - 1)
             return RS_CORRUPT;
         b->pages += r->pages;
+    }
+    for (unsigned i = 0; i < set->n; i++) {
+        run *r = &set->files[i];
+        e = load_pages(s, r, headers[i]);
+        if (e)
+            return e;
         b->extra_leaves += r->extra_leaves;
     }
     visitor v = {s, visit, ctx, 0};
@@ -200,7 +212,7 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
     r->owner = in->owner;
     r->gen = out->generation;
     r->covered = out->covered;
-    run_writer w = {.owner = in->owner, .dest = r, .buf = in->output};
+    run_writer w = {.owner = in->owner, .dest = r, .buf = rsi_output_buffer(in)};
     /* Leave a large cold base in place. The temporary input enumerates
      * only newer runs, but Radix can still fetch untouched base siblings. */
     backend_input input = *in;
@@ -222,6 +234,7 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
     rs_result e = rsi_run_build(&input, delta, &w, merge);
     if (!e)
         e = flush_run(&w);
+    rsi_free(w.buf);
     if (e)
         return e;
     uint8_t h[PREFIX] = {0};

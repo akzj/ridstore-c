@@ -102,11 +102,7 @@ static rs_result prepare_runtime(rs_store *s, bool create) {
         if (e)
             return e;
     }
-    size_t put = rsi_span(PUT, s->format.max_value);
-    size_t commit = rsi_span(COMMIT, 16 * s->format.max_changes);
-    s->log.buffer_size = put > commit ? put : commit;
-    if (s->options.buffer_bytes > s->log.buffer_size)
-        s->log.buffer_size = s->options.buffer_bytes;
+    s->log.buffer_size = rsi_log_buffer_size(s);
     s->log.buffer = rsi_alloc(&s->budget, 1, s->log.buffer_size);
     if (!s->log.buffer)
         return RS_NOMEM;

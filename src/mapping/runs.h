@@ -92,6 +92,23 @@ static inline rs_result emit_block(run_writer *w, uint8_t *buf) {
         if (cap <= w->capacity || cap > SIZE_MAX / sizeof(fence))
             return RS_LIMIT;
         fence *index = rsi_grow(w->owner->budget, r->index, cap * sizeof(fence));
+        /* Only discard unpublished, builder-owned accelerators. Flush
+         * earlier pages before switching to direct single-page writes. */
+        if (!index && w->buf) {
+            rs_result e = flush_run(w);
+            if (e)
+                return e;
+            rsi_free(w->buf);
+            w->buf = NULL;
+            index = rsi_grow(w->owner->budget, r->index, cap * sizeof(fence));
+        }
+#ifdef RSI_LSM
+        if (!index && r->filters) {
+            rsi_free(r->filters);
+            r->filters = NULL;
+            index = rsi_grow(w->owner->budget, r->index, cap * sizeof(fence));
+        }
+#endif
         if (!index)
             return RS_NOMEM;
         w->capacity = cap;

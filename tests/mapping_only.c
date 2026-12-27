@@ -3,6 +3,9 @@
 #include "base/codec.h"
 #include "base/io.h"
 #include "mapping/mapping.h"
+#ifdef RSI_LSM
+#include "mapping/runs.h"
+#endif
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -95,6 +98,51 @@ static void borrowed_page(int dir) {
     CHECK(!atomic_load(&budget.bytes));
 }
 
+/* Leave enough space for a 16-page output buffer and the initial
+ * fences, but not for growth while the buffer holds pending pages. */
+static void tight_build(int dir) {
+    memory_budget budget = {.limit = 8u << 20};
+    mapping m;
+    rsi_mapping_init(&m, dir, uuid, &budget);
+    for (uint64_t i = 1; i <= LIMIT; i++)
+        apply(&m, i * 16, address(i));
+    map_candidate c = freeze(&m, LIMIT * 16);
+    budget.limit = atomic_load(&budget.bytes) + SNAPSHOT_BATCH_PAGES * PAGE + 160;
+    OK(rsi_mapping_build(&m, &c, 0));
+    rsi_mapping_publish(&m, &c);
+    for (uint64_t i = 1; i <= LIMIT; i++)
+        expect(&m, i * 16, address(i));
+#ifdef RSI_LSM
+    /* The incremental run can fit a Bloom filter or its index, not both. */
+    budget.limit = 8u << 20;
+    for (uint64_t i = 1; i <= 512; i++)
+        apply(&m, i * 16, address(i + 1));
+    c = freeze(&m, LIMIT * 16);
+    budget.limit = atomic_load(&budget.bytes) + 832;
+    OK(rsi_mapping_build(&m, &c, 0));
+    rsi_mapping_publish(&m, &c);
+    for (uint64_t i = 1; i <= LIMIT; i++)
+        expect(&m, i * 16, address(i + (i <= 512)));
+    /* Reopen with room for both directories, but not for the newest
+     * run's filter as well. The older run must remain readable. */
+    uint64_t generation = m.base.generation, covered = m.base.covered;
+    rsi_mapping_destroy(&m);
+    CHECK(!atomic_load(&budget.bytes));
+    budget.limit = sizeof(run_set) + 1024;
+    rsi_mapping_init(&m, dir, uuid, &budget);
+    m.base.generation = generation;
+    m.seq = m.base.covered = covered;
+    m.base.reserved_rid = LIMIT * 16;
+    m.base.cut = UINT64_MAX;
+    OK(rsi_backend_open(&m, NULL, NULL));
+    CHECK(m.base.live == LIMIT && !m.base.set->files[0].filters);
+    for (uint64_t i = 1; i <= LIMIT; i++)
+        expect(&m, i * 16, address(i + (i <= 512)));
+#endif
+    rsi_mapping_destroy(&m);
+    CHECK(!atomic_load(&budget.bytes));
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 3);
     char *end;
@@ -103,6 +151,7 @@ int main(int argc, char **argv) {
     int dir = open(argv[1], O_RDONLY | O_DIRECTORY);
     CHECK(dir >= 0);
     borrowed_page(dir);
+    tight_build(dir);
     memory_budget budget = {.limit = 1};
     mapping m;
     rsi_mapping_init(&m, dir, uuid, &budget);

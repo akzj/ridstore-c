@@ -34,13 +34,12 @@ static void build(int dir) {
     for (uint32_t i = 0; i < records; i++)
         sorted[i] = (entry){i + 1, address(i + 1)};
     delta_table frozen = {.used = records};
-    uint8_t output[SNAPSHOT_BATCH_PAGES * PAGE];
     backend_input in = {.dir = dir,
                         .uuid = uuid,
                         .base = &map.base,
                         .frozen = &frozen,
                         .owner = &map,
-                        .output = output};
+                        .batch_output = true};
     map_candidate c = {
         .next = {
             .fd = -1, .generation = 1, .covered = 1, .cut = UINT64_MAX, .reserved_rid = records}};

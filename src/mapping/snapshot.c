@@ -339,11 +339,12 @@ static int clone_source(const backend_input *in, const entry *delta, size_t coun
 
 rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state *out) {
     uint8_t single[PAGE];
+    uint8_t *output = rsi_output_buffer(in);
     builder b = {.fd = -1,
                  .first = out->first,
                  .checksums = out->checksums,
-                 .buffer = in->output ? in->output : single,
-                 .capacity = in->output ? SNAPSHOT_BATCH_PAGES : 1};
+                 .buffer = output ? output : single,
+                 .capacity = output ? SNAPSHOT_BATCH_PAGES : 1};
     b.page = b.buffer;
     memset(b.page, 0, PAGE);
     rs_result e = RS_OK;
@@ -399,6 +400,7 @@ rs_result rsi_backend_build(const backend_input *in, entry *delta, backend_state
 
     if (in->retire)
         rs_test_point("retire-sync-end");
+    rsi_free(output);
     out->fd = b.fd;
     out->pages = b.pages;
     out->live = b.total;

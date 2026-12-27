@@ -10,9 +10,12 @@ typedef union {
 
 bool rsi_budget_reserve_buffer(memory_budget *s, size_t bytes) {
     size_t free_bytes = s->limit - atomic_load(&s->bytes);
+    if (s->reserve > free_bytes)
+        return false;
+    free_bytes -= s->reserve;
     if (free_bytes < sizeof(block) || bytes > free_bytes - sizeof(block))
         return false;
-    s->reserve = bytes + sizeof(block);
+    s->reserve += bytes + sizeof(block);
     return true;
 }
 

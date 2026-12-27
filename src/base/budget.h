@@ -10,7 +10,7 @@ typedef struct {
     size_t limit, reserve; /* Fixed before worker startup. */
 } memory_budget;
 typedef enum { MEMORY_CORE, MEMORY_CLIENT } memory_class;
-/* Startup only. Protect space from optional allocations without charging
+/* Startup only. Accumulate space protected from optional allocations without charging
  * the working set until the required buffer is actually allocated. */
 bool rsi_budget_reserve_buffer(memory_budget *s, size_t bytes);
 void *rsi_alloc_class(memory_budget *s, memory_class kind, size_t count, size_t size);

@@ -86,6 +86,27 @@ int main(int argc, char **argv) {
     OK(rs_checkpoint(s));
     audit(s);
     OK(rs_close(s));
+#ifdef RSI_LSM
+    /* Keep every required allocation, but remove one byte of the space
+     * previously occupied by the optional incremental filters. */
+    rs_options tight = o;
+    tight.mapping_cache_bytes = 0;
+    OK(rs_open_ex(argv[2], &tight, &s));
+    rs_stats before, after;
+    OK(rs_status(s, &before));
+    OK(rs_close(s));
+    tight.memory_limit = before.memory_bytes - 1;
+    OK(rs_open_ex(argv[2], &tight, &s));
+    OK(rs_status(s, &after));
+    assert(after.memory_bytes <= tight.memory_limit && after.commit_seq == before.commit_seq);
+    for (unsigned i = 0; i < N; i++) {
+        uint64_t value;
+        size_t len = sizeof value;
+        rs_result e = rs_get(s, i + 1, &value, &len, NULL);
+        assert(model[i] ? !e && value == model[i] : e == RS_NOT_FOUND);
+    }
+    OK(rs_close(s));
+#endif
     OK(rs_open_ex(argv[2], &o, &s));
     audit(s);
     for (unsigned r = 1; r <= ROUNDS; r++) {

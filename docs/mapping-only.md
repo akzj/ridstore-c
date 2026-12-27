@@ -8,11 +8,17 @@ make MAPPING=radix mapping-only MAP_RECORDS=1000000
 make MAPPING=lsm mapping-only MAP_RECORDS=1000000
 ```
 
-默认后端为 Snapshot。mapping-test 固定装载 8,192 条，已纳入 make check。mapping-only 默认装载 100 万条，可指定 4,096 至 1 亿条。测试把引擎分配预算固定为 64 MiB，文件系统页缓存另计。
+默认后端为 Snapshot。mapping-test 固定装载 8,192 条，已纳入 make check。mapping-only 默认装载 100 万条，可指定 4,096 至 1 亿条。主负载把引擎分配预算固定为 64 MiB，文件系统页缓存另计。
 
 测试先验证内存不足与预留上限，再装载连续 RID。冻结后对同一 RID 删除，并更新另一个 RID，检查新表能遮蔽冻结表和旧根。继续发布十代，覆盖多文件后端的归并。最后写出一个新候选，放弃发布并销毁实例，按原元数据重开，逐条验证可见项并清理孤立文件。这一步模拟未发布的候选，进程崩溃与持久化顺序由引擎测试覆盖。
 
 输出中的 ns/query 包含生成随机 RID、查询和核对结果，共十万次。heap 表示重开后当时记账的堆字节数。它们不能代表完整 Get 的延迟或构建时的峰值。需要评估数据段读取、组提交和检查点的整体代价时，使用[引擎基准](backends.md)。
+
+## 低内存回归
+
+- `make mapping-test` 在冻结 4,096 个稀疏 RID 后，把剩余预算缩到 64 KiB 加 160 字节。Radix 和 LSM 必须在已有待写页时释放批量缓冲才能完成目录扩容。发布后逐条核对地址，销毁后检查预算归零。LSM 还验证增量过滤器与必需目录无法同时容纳时的构建和重开。
+- `make MAPPING=lsm backend-test` 关闭 Mapping 页缓存，把内存上限设为前一次成功重开后占用量减 1 字节，验证 Writer 仍能启动，并核对 2,048 个 RID 的值和删除状态。
+- `make lifecycle` 在 1 MiB 预算下用等待组耗尽可用的业务额度。Channel 仅容纳一条最大 Put。长事务跨段写入期间，执行检查点和 GC，随后中止事务，检查段引用、已提交数据和重开校验。
 
 ## 宿主约定
 
