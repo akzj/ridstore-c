@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 void rsi_backend_name(char p[32], uint64_t gen) {
@@ -97,15 +96,13 @@ static rs_result load_header(mapping *s, run *r, uint64_t gen, uint32_t expected
                              uint32_t *distance, uint32_t *parent, uint8_t h[PREFIX]) {
     char path[32];
     rsi_backend_name(path, gen);
-    r->fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (r->fd < 0)
-        return errno == ENOENT ? RS_CORRUPT : RS_IO;
-    rs_result e = rsi_transfer(r->fd, h, PREFIX, 0, false);
+    off_t size;
+    rs_result e = rsi_open_regular(s->dir, path, false, &r->fd, &size);
     if (e)
         return e;
-    struct stat st;
-    if (fstat(r->fd, &st))
-        return RS_IO;
+    e = rsi_transfer(r->fd, h, PREFIX, 0, false);
+    if (e)
+        return e;
     r->owner = s;
     r->gen = gen;
     r->covered = rsi_u64(h + 32);
@@ -121,7 +118,7 @@ static rs_result load_header(mapping *s, run *r, uint64_t gen, uint32_t expected
         r->header_crc != rsi_crc(h, 60) ||
         (head ? r->covered != s->base.covered : expected != r->header_crc) ||
         *distance > MAX_DISTANCE || (*distance >= gen) || (!*distance && *parent) ||
-        st.st_size != PREFIX + (off_t)r->pages * PAGE)
+        size != PREFIX + (off_t)r->pages * PAGE)
         return RS_CORRUPT;
     if (r->pages) {
         r->index = rsi_alloc(s->budget, r->pages, sizeof(fence));

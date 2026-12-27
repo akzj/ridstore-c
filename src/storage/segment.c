@@ -8,7 +8,6 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 rs_result rsi_segments_reserve(segment_directory *d, memory_budget *budget, uint32_t count) {
@@ -119,16 +118,12 @@ rs_result rsi_segment_open_file(int dir, const store_format *format, uint32_t id
                                 int *out, uint64_t *size) {
     char path[32];
     rsi_segment_name(path, id);
-    int mode = writable ? O_RDWR : O_RDONLY;
-    int fd = openat(dir, path, mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0)
-        return errno == ENOENT ? RS_CORRUPT : RS_IO;
-
-    /* A frame binds its RID and address, but only the segment header binds
-     * those bytes to the store. Check the same fd that will serve reads. */
-    struct stat st;
-    rs_result e = fstat(fd, &st) ? RS_IO : RS_OK;
-    if (!e && (!S_ISREG(st.st_mode) || st.st_size < SEG_HEADER))
+    int fd;
+    off_t bytes;
+    rs_result e = rsi_open_regular(dir, path, writable, &fd, &bytes);
+    if (e)
+        return e;
+    if (bytes < SEG_HEADER)
         e = RS_CORRUPT;
     if (!e) {
         uint8_t got[SEG_HEADER], want[SEG_HEADER];
@@ -142,7 +137,7 @@ rs_result rsi_segment_open_file(int dir, const store_format *format, uint32_t id
         return e;
     }
     if (size)
-        *size = (uint64_t)st.st_size;
+        *size = (uint64_t)bytes;
     *out = fd;
     return RS_OK;
 }

@@ -184,6 +184,47 @@ static void prefix(int cut) {
     }
 }
 
+static void reject_input(const char *file) {
+    rs_store *s;
+    assert(!rename(file, "inputs/saved"));
+    /* No peer will ever open the FIFO. Bound a regression in blocking open. */
+    assert(!mkfifo(file, 0600));
+    alarm(5);
+    assert(rs_verify("inputs") == RS_CORRUPT);
+    assert(rs_open("inputs", &s) == RS_CORRUPT && !s);
+    alarm(120);
+    assert(!unlink(file));
+    assert(!mkdir(file, 0700));
+    assert(rs_verify("inputs") == RS_CORRUPT);
+    assert(rs_open("inputs", &s) == RS_CORRUPT && !s);
+    assert(!rmdir(file));
+    assert(!symlink("saved", file));
+    assert(rs_verify("inputs") == RS_CORRUPT);
+    assert(rs_open("inputs", &s) == RS_CORRUPT && !s);
+    assert(!unlink(file));
+    assert(rs_verify("inputs") == RS_CORRUPT);
+    assert(rs_open("inputs", &s) == RS_CORRUPT && !s);
+    assert(!rename("inputs/saved", file));
+    OK(rs_verify("inputs"));
+}
+
+static void checkpoint_inputs(void) {
+    rs_store *s = seed("inputs");
+    OK(rs_checkpoint(s));
+    OK(rs_checkpoint(s));
+    OK(rs_close(s));
+    reject_input("inputs/map-0000000000000002");
+#if defined(RSI_RADIX) || defined(RSI_LSM)
+    reject_input("inputs/map-0000000000000001");
+#endif
+    reject_input("inputs/CURRENT");
+    reject_input("inputs/seg-00000001");
+    OK(rs_open("inputs", &s));
+    value(s, 1, 1);
+    value(s, 2, 2);
+    OK(rs_close(s));
+}
+
 /* A stale page from the same file position has a valid page CRC and
  * still points at a valid Put for the same RID. */
 static void stale_page(void) {
@@ -387,6 +428,7 @@ int main(int argc, char **argv) {
     alarm(120);
     upgrade_exit("upgrade-pre", "before-install");
     upgrade_exit("upgrade-post", "after-rename");
+    checkpoint_inputs();
     stale_page();
 #if !defined(RSI_RADIX) && !defined(RSI_LSM)
     legacy();

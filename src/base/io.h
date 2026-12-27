@@ -17,6 +17,8 @@ static inline uint64_t rsi_elapsed_ns(uint64_t start) {
     return start && now > start ? now - start : 0;
 }
 rs_result rsi_random_id(uint8_t id[16]);
+/* Open a required store file. On failure *out is -1. */
+rs_result rsi_open_regular(int dir, const char *path, bool writable, int *out, off_t *size);
 rs_result rsi_transfer(int fd, void *buf, size_t n, off_t offset, bool write_mode);
 rs_result rsi_flush(int fd);
 /* source < 0 requests an empty file. Caller closes any nonnegative fd even on error. */

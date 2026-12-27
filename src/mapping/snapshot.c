@@ -4,7 +4,6 @@
 #include "base/io.h"
 #include "base/budget.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -49,20 +48,18 @@ rs_result rsi_backend_open(mapping *s, visit_ref visit, void *ctx) {
         return RS_OK;
     char path[32];
     rsi_backend_name(path, s->base.generation);
-    s->base.fd = openat(s->dir, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (s->base.fd < 0)
-        return errno == ENOENT ? RS_CORRUPT : RS_IO;
-    uint8_t h[PREFIX];
-    rs_result e = rsi_transfer(s->base.fd, h, PREFIX, 0, false);
+    off_t size;
+    rs_result e = rsi_open_regular(s->dir, path, false, &s->base.fd, &size);
     if (e)
         return e;
-    struct stat st;
-    if (fstat(s->base.fd, &st))
-        return RS_IO;
+    uint8_t h[PREFIX];
+    e = rsi_transfer(s->base.fd, h, PREFIX, 0, false);
+    if (e)
+        return e;
     s->base.pages = rsi_u32(h + 48);
     if (memcmp(h, "RIDMAP01", 8) || memcmp(h + 8, s->uuid, 16) ||
         rsi_u64(h + 24) != s->base.generation || rsi_u64(h + 32) != s->base.covered ||
-        rsi_u32(h + 60) != rsi_crc(h, 60) || st.st_size != PREFIX + (off_t)s->base.pages * PAGE)
+        rsi_u32(h + 60) != rsi_crc(h, 60) || size != PREFIX + (off_t)s->base.pages * PAGE)
         return RS_CORRUPT;
     /* Legacy RIDMAP01 headers have eight zero bytes at offsets 52..59. */
     if (rsi_u64(h + 52) && memcmp(h + 52, "CRC1", 4))

@@ -6,7 +6,6 @@
 #include "base/budget.h"
 #include <fcntl.h>
 #include <unistd.h>
-#include <sys/stat.h>
 #include <stdio.h>
 
 /* 04 stores a checkpoint and a witnessed lower bound on the active ID.
@@ -77,12 +76,13 @@ static rs_result load_entries(rs_store *s, const uint8_t *p, size_t n, bool spar
 }
 
 rs_result rsi_manifest_load(rs_store *s) {
-    int fd = openat(s->dir, "CURRENT", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
-        return RS_IO;
-    struct stat st;
+    int fd;
+    off_t size;
+    rs_result e = rsi_open_regular(s->dir, "CURRENT", false, &fd, &size);
+    if (e)
+        return e;
     uint8_t h[84];
-    rs_result e = fstat(fd, &st) ? RS_IO : rsi_transfer(fd, h, sizeof h, 0, false);
+    e = rsi_transfer(fd, h, sizeof h, 0, false);
     bool sparse = false, fixed = false;
     size_t n = 0;
     if (!e) {
@@ -90,11 +90,11 @@ rs_result rsi_manifest_load(rs_store *s) {
         fixed = !memcmp(h + 6, "04", 2);
         sparse = !memcmp(h + 6, "03", 2);
         if ((memcmp(h, "RIDLOG", 6) && memcmp(h, "RIDRDX", 6) && memcmp(h, "RIDLSM", 6)) ||
-            (!fixed && !sparse && memcmp(h + 6, "02", 2)) || !s->log.seg || st.st_size < 92 ||
-            (uint64_t)st.st_size > SIZE_MAX)
+            (!fixed && !sparse && memcmp(h + 6, "02", 2)) || !s->log.seg || size < 92 ||
+            (uint64_t)size > SIZE_MAX)
             e = RS_CORRUPT;
         else {
-            n = (size_t)st.st_size;
+            n = (size_t)size;
             if (fixed    ? n != CURRENT_BYTES
                 : sparse ? ((n - 88) % 8 || (n - 88) / 8 > s->log.seg)
                          : n != 88 + 4ull * s->log.seg)

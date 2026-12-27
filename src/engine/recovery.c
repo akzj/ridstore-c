@@ -7,8 +7,6 @@
 #include "base/io.h"
 #include "storage/index.h"
 #include "base/budget.h"
-#include <fcntl.h>
-#include <sys/stat.h>
 #include <errno.h>
 #include <unistd.h>
 
@@ -108,18 +106,18 @@ static rs_result scan(rs_store *s, uint32_t id, uint64_t size, bool links, bool 
 static rs_result check_orphan(rs_store *s, uint32_t id) {
     char path[32];
     rsi_segment_name(path, id);
-    int fd = openat(s->dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0)
-        return RS_IO;
-    struct stat st;
-    rs_result e = fstat(fd, &st) ? RS_IO : RS_OK;
-    if (!e && (!S_ISREG(st.st_mode) || st.st_size > SEG_HEADER))
+    int fd;
+    off_t size;
+    rs_result e = rsi_open_regular(s->dir, path, false, &fd, &size);
+    if (e)
+        return e;
+    if (size > SEG_HEADER)
         e = RS_CORRUPT;
-    if (!e && st.st_size) {
+    if (!e && size) {
         uint8_t h[SEG_HEADER], want[SEG_HEADER];
         rsi_segment_header(&s->format, id, want);
-        e = rsi_transfer(fd, h, st.st_size, 0, false);
-        if (!e && memcmp(h, want, st.st_size))
+        e = rsi_transfer(fd, h, size, 0, false);
+        if (!e && memcmp(h, want, size))
             e = RS_CORRUPT;
     }
     close(fd);

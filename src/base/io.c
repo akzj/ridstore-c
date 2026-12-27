@@ -2,6 +2,7 @@
 #include "base/io.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #ifdef __APPLE__
 #include <sys/clonefile.h>
 #elif defined(__linux__)
@@ -25,6 +26,27 @@ rs_result rsi_random_id(uint8_t id[16]) {
     }
     close(fd);
     return done == 16 ? RS_OK : RS_IO;
+}
+
+rs_result rsi_open_regular(int dir, const char *path, bool writable, int *out, off_t *size) {
+    *out = -1;
+    /* A FIFO can block open itself. Check the descriptor we will read. */
+    int mode = writable ? O_RDWR : O_RDONLY;
+    int fd = openat(dir, path, mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return errno == ENOENT || errno == ELOOP || errno == EISDIR ? RS_CORRUPT : RS_IO;
+    struct stat st;
+    if (fstat(fd, &st)) {
+        close(fd);
+        return RS_IO;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return RS_CORRUPT;
+    }
+    *size = st.st_size;
+    *out = fd;
+    return RS_OK;
 }
 
 rs_result rsi_transfer(int fd, void *buf, size_t n, off_t off, bool write_mode) {
