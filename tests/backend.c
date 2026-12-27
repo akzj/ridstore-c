@@ -113,8 +113,7 @@ int main(int argc, char **argv) {
         OK(rs_begin(s, &b));
         for (unsigned j = 0; j < 150; j++) {
             unsigned i = (r * 73 + j * 31) % N;
-            if (!model[i])
-                continue;
+            /* A deleted RID may be written again or deleted repeatedly. */
             model[i] = j % 5 ? ((uint64_t)r << 32) + i : 0;
             if (model[i])
                 OK(rs_put(b, i + 1, &model[i], 8));

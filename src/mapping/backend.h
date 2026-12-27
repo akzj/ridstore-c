@@ -8,6 +8,8 @@ typedef struct {
     const uint8_t *uuid;
     const backend_state *base;
     const delta_table *frozen;
+    /* Reject this segment in new output. GC proves logical absence
+     * before building. Retained runs may contain shadowed addresses. */
     uint32_t retire;
     bool batch_output;
     mapping *owner; /* budget only while building without the state lock */

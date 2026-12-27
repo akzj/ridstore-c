@@ -148,11 +148,20 @@ static rs_result flush_sparse(run_writer *w, packer *a) {
     a->leaves = a->count = 0;
     return emit_block(w, a->page);
 }
-static rs_result append_leaf(run_writer *w, packer *a, uint8_t *p) {
+/* Check the complete replacement leaf, including inherited siblings.
+ * Only a full merge may drop an empty prefix. */
+static rs_result append_leaf(run_writer *w, packer *a, uint8_t *p, uint32_t retire,
+                             bool keep_empty) {
     uint64_t key = rsi_u64(p);
     unsigned n = 0;
-    for (unsigned i = 0; i < FANOUT; i++)
-        n += rsi_u64(address(p, i)) != 0;
+    for (unsigned i = 0; i < FANOUT; i++) {
+        uint64_t addr = rsi_u64(address(p, i));
+        if (retire && (addr >> 32) == retire)
+            return RS_BUSY;
+        n += addr != 0;
+    }
+    if (!n && !keep_empty)
+        return RS_OK;
     if (a->leaves &&
         (a->count + n > ITEMS || a->leaves == 16 || rsi_u64(a->page) + a->leaves != key)) {
         rs_result e = flush_sparse(w, a);
@@ -207,19 +216,17 @@ static rs_result walk(const run_set *set, const entry *delta, size_t n, run_writ
             rsi_set64(address(p, slot(delta[k].id)), delta[k].addr);
             k++;
         }
-        bool any = false;
-        for (unsigned i = 0; i < FANOUT; i++) {
-            uint64_t a = rsi_u64(address(p, i));
-            if (!a)
-                continue;
-            any = true;
-            if (retire && (a >> 32) == retire)
-                return RS_BUSY;
-            if (visit && (e = visit(ctx, key * FANOUT + i + 1, a)))
+        if (w) {
+            e = append_leaf(w, &a, p, retire, set && set->partial);
+            if (e)
                 return e;
+        } else if (visit) {
+            for (unsigned i = 0; i < FANOUT; i++) {
+                uint64_t addr = rsi_u64(address(p, i));
+                if (addr && (e = visit(ctx, key * FANOUT + i + 1, addr)))
+                    return e;
+            }
         }
-        if (w && (any || (set && set->partial)) && (e = append_leaf(w, &a, p)))
-            return e;
     }
 }
 rs_result rsi_run_walk(const run_set *set, visit_ref visit, void *ctx) {
@@ -241,7 +248,7 @@ rs_result rsi_run_build(const backend_input *in, const entry *delta, run_writer 
             i++;
         } while (i < n && prefix(delta[i].id) == key);
         /* An empty leaf masks every older version until a full merge. */
-        if ((e = append_leaf(w, &a, p)))
+        if ((e = append_leaf(w, &a, p, in->retire, true)))
             return e;
     }
     return flush_sparse(w, &a);

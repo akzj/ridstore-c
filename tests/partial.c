@@ -1,4 +1,5 @@
 #include "ridstore.h"
+#include "storage/log.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
@@ -8,7 +9,8 @@
 #include <stdio.h>
 
 #define OK(x) assert((x) == RS_OK)
-static const char *stop;
+/* Only the thread running the manual checkpoint injects a crash. */
+static _Thread_local const char *stop;
 void rs_test_point(const char *p) {
     if (stop && !strcmp(stop, p))
         _exit(73);
@@ -27,15 +29,32 @@ static void exercise(const char *path, const char *point) {
     OK(rs_create_ex(path, &o, &s));
     OK(rs_begin(s, &b));
     OK(rs_allocate_range(b, 4080, &first));
-    for (unsigned i = 1; i <= 4080; i++)
+    for (unsigned i = 1; i <= 4080; i++) {
         OK(rs_put(b, i, "a", 1));
+        if (i == 510) {
+            /* Seal the first leaf without padding a 256 MiB segment.
+             * The test is the only producer and the Writer has drained. */
+            OK(rs_batch_wait(b));
+            pthread_rwlock_wrlock(&s->lock);
+            OK(rsi_rotate(s));
+            pthread_rwlock_unlock(&s->lock);
+        }
+    }
     OK(rs_commit(b, NULL));
     OK(rs_checkpoint(s));
     OK(rs_begin(s, &b));
     for (unsigned i = 1; i <= 510; i++)
         OK(rs_delete(b, i));
     OK(rs_commit(b, NULL));
-    for (unsigned i = 2; i <= 8; i++)
+    /* GC installs generation 2. The retained base now points into
+     * a deleted file for every RID hidden by this generation. */
+    uint32_t retired;
+    OK(rs_compact(s, &retired));
+    assert(retired == 1);
+    char source[128];
+    snprintf(source, sizeof source, "%s/seg-00000001", path);
+    assert(access(source, F_OK) != 0);
+    for (unsigned i = 3; i <= 8; i++)
         OK(rs_checkpoint(s));
     OK(rs_close(s));
     pid_t pid = fork();
@@ -79,10 +98,20 @@ static void exercise(const char *path, const char *point) {
             char v;
             size_t n = 1;
             rs_result e = rs_get(s, i, &v, &n, NULL);
-            if (i <= 510)
+            if (round && i == 510)
+                assert(!e && n == 1 && v == 'c');
+            else if (i <= 510)
                 assert(e == RS_NOT_FOUND);
             else
                 assert(!e && n == 1 && v == (i == 1021 ? 'b' : 'a'));
+        }
+        uint64_t live;
+        OK(rs_count_live(s, &live));
+        assert(live == 4080 - 510 + (round != 0));
+        if (!round) {
+            OK(rs_begin(s, &b));
+            OK(rs_put(b, 510, "c", 1));
+            OK(rs_commit(b, NULL));
         }
         if (round < 2)
             for (unsigned i = 0; i < (round ? 72 : 1); i++)

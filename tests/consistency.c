@@ -1,5 +1,7 @@
 #include "ridstore.h"
 #include "base/codec.h"
+#include "engine/internal.h"
+#include "mapping/backend.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -225,6 +227,38 @@ static void checkpoint_inputs(void) {
     OK(rs_close(s));
 }
 
+/* Deliberately bypass GC's source scan. A newly encoded page must
+ * reject a live source address even if it came from an older leaf. */
+static void reject_retired_output(void) {
+    rs_store *s = seed("excluded");
+    OK(rs_checkpoint(s));
+    mapping *m = &s->index;
+    delta_table frozen = {.used = 1};
+    backend_input in = {.dir = s->dir, .owner = m, .uuid = m->uuid, .base = &m->base,
+                        .frozen = &frozen, .retire = 1};
+    backend_state out = {.fd = -1, .generation = 2, .covered = m->seq};
+    entry change = {.id = 2};
+    OK(rsi_backend_lookup(&m->base, 2, &change.addr));
+    assert(change.addr >> 32 == 1);
+    OK(rsi_backend_prepare(m, &out, rsi_backend_bytes(&m->base, 1)));
+    assert(rsi_backend_build(&in, &change, &out) == RS_BUSY);
+    rsi_backend_close(&out);
+#ifdef RSI_RADIX
+    /* Deleting RID 2 still copies RID 1 into the replacement leaf. */
+    change.addr = 0;
+    out = (backend_state){.fd = -1, .generation = 2, .covered = m->seq};
+    OK(rsi_backend_prepare(m, &out, rsi_backend_bytes(&m->base, 1)));
+    assert(rsi_backend_build(&in, &change, &out) == RS_BUSY);
+    rsi_backend_close(&out);
+#endif
+    OK(rs_close(s));
+    OK(rs_verify("excluded"));
+    OK(rs_open("excluded", &s));
+    value(s, 1, 1);
+    value(s, 2, 2);
+    OK(rs_close(s));
+}
+
 /* A stale page from the same file position has a valid page CRC and
  * still points at a valid Put for the same RID. */
 static void stale_page(void) {
@@ -429,6 +463,7 @@ int main(int argc, char **argv) {
     upgrade_exit("upgrade-pre", "before-install");
     upgrade_exit("upgrade-post", "after-rename");
     checkpoint_inputs();
+    reject_retired_output();
     stale_page();
 #if !defined(RSI_RADIX) && !defined(RSI_LSM)
     legacy();
