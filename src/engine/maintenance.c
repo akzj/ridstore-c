@@ -63,7 +63,14 @@ void *rsi_maintenance_main(void *arg) {
         if (s->maintenance.stop)
             break;
         pthread_mutex_unlock(&s->control);
+        rs_test_point("maintenance-due");
         pthread_mutex_lock(&s->maintenance.serial);
+        /* Close writes stop under both serial and control. It may have
+         * won serial after this tick dropped control. */
+        if (s->maintenance.stop) {
+            pthread_mutex_unlock(&s->maintenance.serial);
+            return NULL;
+        }
         pthread_rwlock_wrlock(&s->lock);
         rs_result e = RS_OK;
         if (rsi_failed(s))

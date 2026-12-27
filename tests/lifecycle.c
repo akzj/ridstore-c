@@ -12,7 +12,28 @@ bool rs_test_fail(const char *where) {
     const char *name = atomic_load(&fault);
     return name && !strcmp(name, where) && atomic_compare_exchange_strong(&fault, &name, NULL);
 }
-void rs_test_point(const char *where) { (void)where; }
+/* Hold a due tick outside serial until Close has published stop. */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static bool intercept, due, stopped, late_freeze;
+void rs_test_point(const char *where) {
+    if (!intercept)
+        return;
+    if (!strcmp(where, "maintenance-due")) {
+        pthread_mutex_lock(&gate);
+        due = true;
+        pthread_cond_signal(&changed);
+        while (!stopped)
+            pthread_cond_wait(&changed, &gate);
+        pthread_mutex_unlock(&gate);
+    } else if (!strcmp(where, "maintenance-stop")) {
+        pthread_mutex_lock(&gate);
+        stopped = true;
+        pthread_cond_signal(&changed);
+        pthread_mutex_unlock(&gate);
+    } else if (!strcmp(where, "frozen"))
+        late_freeze = true;
+}
 
 static rs_options options(void) {
     rs_options o = rs_defaults();
@@ -215,6 +236,37 @@ static void terminal_error(void) {
     OK(rs_close(s));
 }
 
+static void close_with_due_tick(void) {
+    rs_options o = options();
+    o.maintenance_ms = 1;
+    rs_store *s;
+    intercept = true;
+    OK(rs_create_ex("shutdown", &o, &s));
+    pthread_mutex_lock(&gate);
+    while (!due)
+        pthread_cond_wait(&changed, &gate);
+    pthread_mutex_unlock(&gate);
+    rs_batch *open;
+    OK(rs_begin(s, &open));
+    assert(rs_close(s) == RS_BUSY && !stopped);
+    OK(rs_abort(open));
+    /* Rotate with a dirty delta so a late pass would freeze it. */
+    uint64_t id = put(s, 0, 200, 'A');
+    for (int i = 0; i < 4; i++)
+        put(s, id, 200, 'B');
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.sealed_segments && st.delta_entries && !st.checkpoints);
+    OK(rs_close(s));
+    intercept = false;
+    assert(stopped && !late_freeze);
+    OK(rs_verify("shutdown"));
+    o.maintenance_ms = 0;
+    OK(rs_open_ex("shutdown", &o, &s));
+    read_value(s, id, 200, 'B');
+    OK(rs_close(s));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3 && !chdir(argv[1]));
     reopen();
@@ -224,5 +276,6 @@ int main(int argc, char **argv) {
     terminal_error();
     reclaim("unlink", "segment-unlink", false);
     reclaim("sync", "segment-dir-sync", true);
+    close_with_due_tick();
     puts("PASS lifecycle");
 }

@@ -261,6 +261,7 @@ rs_result rs_close(rs_store *s) {
     pthread_cond_signal(&s->maintenance.tick);
     pthread_mutex_unlock(&s->control);
     pthread_mutex_unlock(&s->maintenance.serial);
+    rs_test_point("maintenance-stop");
     if (s->options.maintenance_ms)
         pthread_join(s->maintenance.thread, NULL);
     stop_writer(s);
