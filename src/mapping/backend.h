@@ -22,9 +22,10 @@ static inline uint64_t rsi_backend_bytes(const backend_state *base, uint64_t cha
     return (base->pages + (changes + ITEMS - 1) / ITEMS) * PAGE;
 #endif
 }
-#if defined(RSI_RADIX) || defined(RSI_LSM)
 void rsi_cache_init(mapping *s, size_t bytes);
-#endif
+/* Only immutable, validated pages may enter the point lookup cache. */
+bool rsi_cache_get(mapping *s, uint64_t gen, uint32_t page, uint8_t *buf);
+void rsi_cache_put(mapping *s, uint64_t gen, uint32_t page, const uint8_t *buf);
 void rsi_backend_name(char path[32], uint64_t generation);
 rs_result rsi_backend_open(mapping *s, visit_ref visit, void *ctx);
 rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *addr);

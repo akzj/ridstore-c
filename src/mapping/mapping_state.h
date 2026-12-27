@@ -24,6 +24,7 @@ typedef struct {
     struct run_set *set;
     uint64_t extra_leaves;
 #else
+    struct mapping *owner;
     uint64_t last_id, *first;
     uint8_t *checksums; /* LE page CRCs in the same allocation as first. */
 #endif
@@ -32,7 +33,7 @@ typedef struct {
 
 /* Stable address from initialization to destroy. The caller owns the fd,
  * UUID bytes, budget and serialization. Backends borrow this context. */
-typedef struct {
+typedef struct mapping {
     int dir;
     const uint8_t *uuid;
     memory_budget *budget;

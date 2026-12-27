@@ -22,9 +22,7 @@ static void audit(rs_store *s) {
     rs_stats st;
     OK(rs_status(s, &st));
     assert(st.live_records == live);
-#if defined(RSI_LSM) || defined(RSI_RADIX)
     assert(st.mapping_hits && st.mapping_misses);
-#endif
     printf("%llu %llu\n", (unsigned long long)st.commit_seq, (unsigned long long)live);
 }
 int main(int argc, char **argv) {

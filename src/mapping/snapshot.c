@@ -17,6 +17,7 @@ void rsi_backend_name(char p[32], uint64_t gen) {
 rs_result rsi_snapshot_directory(mapping *s, backend_state *base, size_t pages) {
     if (!pages)
         return RS_OK;
+    base->owner = s;
     base->first = rsi_alloc(s->budget, pages, sizeof(uint64_t) + 4);
     if (!base->first)
         return RS_NOMEM;
@@ -116,10 +117,18 @@ rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *a
         page = lo - 1;
     }
     uint8_t p[PAGE];
-    rs_test_point("snapshot-lookup-page");
-    rs_result e = read_page(base, page, p);
-    if (e)
-        return e;
+    /* A discarded candidate can share its generation with a later
+     * retry. Only a published root may populate or consult the cache. */
+    mapping *owner = base->owner;
+    bool cached = owner && base == &owner->base && owner->cache;
+    if (!cached || !rsi_cache_get(owner, base->generation, page, p)) {
+        rs_test_point("snapshot-lookup-page");
+        rs_result e = read_page(base, page, p);
+        if (e)
+            return e;
+        if (cached)
+            rsi_cache_put(owner, base->generation, page, p);
+    }
     if (dense) {
         entry v = at(p, offset % ITEMS);
         if (v.id != id)

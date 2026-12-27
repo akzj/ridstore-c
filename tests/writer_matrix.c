@@ -216,7 +216,7 @@ static void percentiles(uint64_t *v, size_t n) {
         printf(",%.2f", v[(n * pct[i] + 999) / 1000 - 1] / 1000.);
 }
 int main(int argc, char **argv) {
-    assert(argc == 8);
+    assert(argc == 8 || argc == 9);
     insert = !strcmp(argv[2], "insert");
     mixed = !strcmp(argv[2], "mixed");
     assert(insert || mixed || !strcmp(argv[2], "overwrite"));
@@ -238,6 +238,8 @@ int main(int argc, char **argv) {
     keys = groups * batch;
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
+    if (argc == 9)
+        o.mapping_cache_bytes = strtoull(argv[8], NULL, 10);
     if (atoi(argv[7]))
         o.queue_bytes = (size_t)atoi(argv[7]);
     OK(rs_create_ex(argv[1], &o, &store));
@@ -331,6 +333,9 @@ int main(int argc, char **argv) {
            1000000. * writer.syncs / n, writer.bytes / (n * bytes));
     printf(",%.1f", total.crc / n);
 #endif
+    printf(",%zu,%llu,%llu", o.mapping_cache_bytes,
+           (unsigned long long)(after.mapping_hits - before.mapping_hits),
+           (unsigned long long)(after.mapping_misses - before.mapping_misses));
     putchar('\n');
     free(workers);
     free(commit);

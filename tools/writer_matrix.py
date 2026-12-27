@@ -17,7 +17,10 @@ parser.add_argument("--queue-bytes", nargs="+", type=int, default=[0], help="0 u
 parser.add_argument("--repeat", type=int, default=1)
 parser.add_argument("--commits", type=int, default=2048, help="target total commits per case")
 parser.add_argument("--mib", type=int, default=64, help="maximum measured payload per case")
+parser.add_argument("--mapping-cache-bytes", type=int, default=0)
 args = parser.parse_args()
+if not 0 <= args.mapping_cache_bytes <= 2147483647:
+    parser.error("expected mapping cache bytes 0..2147483647")
 if min(args.repeat, args.commits, args.mib) < 1:
     parser.error("repeat, commits and mib must be positive")
 cases = list(itertools.product(args.work, args.bytes, args.batch, args.threads, args.queue_bytes))
@@ -37,6 +40,7 @@ if profile:
     fields += (",payload_copies,lock_ns,queue_ns,enqueue_copy_ns,encode_ns,append_copy_ns,admission_ns,"
                "pwrite_ns,fsync_ns,puts_per_drain,pread_per_million,pwrite_per_million,"
                "fsync_per_million,write_amp,enqueue_crc_ns")
+fields += ",mapping_cache_bytes,mapping_hits,mapping_misses"
 print(fields, flush=True)
 for iteration in range(1, args.repeat + 1):
     for work, size, batch, threads, queue_bytes in cases:
@@ -46,7 +50,7 @@ for iteration in range(1, args.repeat + 1):
             parser.error("too many rounds per thread")
         with tempfile.TemporaryDirectory() as tmp:
             cmd = [args.binary.resolve(), Path(tmp) / "db", work, str(size), str(batch),
-                   str(threads), str(rounds), str(queue_bytes)]
+                   str(threads), str(rounds), str(queue_bytes), str(args.mapping_cache_bytes)]
             row = subprocess.check_output(cmd, text=True).strip()
         mode = "profile" if profile else "release"
         line = f"{args.backend},{mode},{iteration},{row}"

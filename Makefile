@@ -4,11 +4,11 @@ OUT = build
 else ifeq ($(MAPPING),radix)
 OUT = build/radix
 override CPPFLAGS += -DRSI_RADIX
-BACKEND_COMMON = src/mapping/runs.c src/mapping/cache.c
+BACKEND_COMMON = src/mapping/runs.c
 else ifeq ($(MAPPING),lsm)
 OUT = build/lsm
 override CPPFLAGS += -DRSI_LSM
-BACKEND_COMMON = src/mapping/runs.c src/mapping/cache.c
+BACKEND_COMMON = src/mapping/runs.c
 else
 $(error Unknown MAPPING=$(MAPPING))
 endif
@@ -17,7 +17,7 @@ override CPPFLAGS += -Iinclude -Isrc -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURC
 CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 BASE_SRC = src/base/codec.c src/base/io.c src/base/budget.c
-MAP_SRC = $(BASE_SRC) src/mapping/delta.c src/mapping/mapping.c $(BACKEND_COMMON) src/mapping/$(MAPPING).c
+MAP_SRC = $(BASE_SRC) src/mapping/cache.c src/mapping/delta.c src/mapping/mapping.c $(BACKEND_COMMON) src/mapping/$(MAPPING).c
 STORAGE_SRC = src/storage/flusher.c src/storage/segment.c src/storage/segment_cache.c src/storage/log.c \
               src/storage/manifest.c src/storage/admission.c src/storage/index.c
 TXN_SRC = src/transaction/allocator.c src/transaction/batch.c src/transaction/commit.c src/transaction/history.c

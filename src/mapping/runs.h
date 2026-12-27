@@ -50,9 +50,15 @@ static inline rs_result read_block(const run *r, uint32_t i, uint8_t *buf) {
         return RS_CORRUPT;
     return RS_OK;
 }
-rs_result rsi_cached_block(const run *r, uint32_t i, uint8_t *buf);
 static inline rs_result point_block(const run *r, uint32_t i, uint8_t *buf) {
-    return r->owner->cache ? rsi_cached_block(r, i, buf) : read_block(r, i, buf);
+    if (!r->owner->cache)
+        return read_block(r, i, buf);
+    if (rsi_cache_get(r->owner, r->gen, i, buf))
+        return RS_OK;
+    rs_result e = read_block(r, i, buf);
+    if (!e)
+        rsi_cache_put(r->owner, r->gen, i, buf);
+    return e;
 }
 static inline fence make_fence(const uint8_t *p, uint32_t crc) {
     fence f = {.key = rsi_u64(p), .crc = crc};

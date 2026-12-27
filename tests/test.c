@@ -1005,6 +1005,64 @@ static void model(void) {
     cleanup("model");
 }
 
+static void snapshot_cache(void) {
+#if !defined(RSI_RADIX) && !defined(RSI_LSM)
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    o.mapping_cache_bytes = 8192; /* one page plus metadata */
+    rs_store *s;
+    rs_batch *b;
+    rs_stats st;
+    uint64_t id;
+    OK(rs_create_ex("page-cache", &o, &s));
+    OK(rs_begin(s, &b));
+    OK(rs_allocate(b, &id));
+    OK(rs_put(b, id, "a", 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_checkpoint(s));
+
+    /* A corrupt miss must never seed the cache. Restore the byte so the
+     * second miss can validate the same page before a subsequent hit. */
+    int fd = open("page-cache/map-0000000000000001", O_RDWR);
+    assert(fd >= 0);
+    uint8_t orig;
+    assert(pread(fd, &orig, 1, 80) == 1);
+    uint8_t bad = orig ^ 1;
+    assert(pwrite(fd, &bad, 1, 80) == 1);
+    char v;
+    size_t n = 1;
+    assert(rs_get(s, id, &v, &n, NULL) == RS_CORRUPT);
+    assert(pwrite(fd, &orig, 1, 80) == 1);
+    close(fd);
+    check(s, id, "a");
+    check(s, id, "a");
+    OK(rs_status(s, &st));
+    assert(st.mapping_misses == 2 && st.mapping_hits == 1);
+
+    /* The Writer reuses this page. A newer generation with the same
+     * page number must miss, even with only one available slot. */
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, id, "b", 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_status(s, &st));
+    assert(st.mapping_hits == 2);
+    OK(rs_checkpoint(s));
+    check(s, id, "b");
+    OK(rs_status(s, &st));
+    assert(st.mapping_misses == 3);
+    OK(rs_close(s));
+
+    o.mapping_cache_bytes = SIZE_MAX;
+    OK(rs_open_ex("page-cache", &o, &s));
+    check(s, id, "b");
+    OK(rs_status(s, &st));
+    assert(!st.mapping_hits && !st.mapping_misses);
+    OK(rs_close(s));
+    OK(rs_verify("page-cache"));
+    cleanup("page-cache");
+#endif
+}
+
 static void corruption(void) {
     rs_store *s;
     rs_batch *b;
@@ -1348,6 +1406,7 @@ int main(void) {
     read_prefix();
     conflict();
     corruption();
+    snapshot_cache();
     truncation();
     model();
     packed();

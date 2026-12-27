@@ -61,7 +61,7 @@ typedef struct {
     uint32_t gc_bytes_per_second; /* periodic copying, zero disables throttling */
     uint32_t gc_batch_bytes;      /* soft limit, a single larger record is allowed */
     uint64_t gc_reserve_bytes;    /* protect checkpoint headroom during relocation */
-    size_t mapping_cache_bytes;   /* optional Radix / LSM point lookup cache */
+    size_t mapping_cache_bytes;   /* optional mapping page cache for point lookups */
 } rs_options;
 
 rs_options rs_defaults(void);

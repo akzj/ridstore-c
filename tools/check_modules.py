@@ -22,7 +22,8 @@ allowed = {
     "manifest": "segment budget codec io",
     "flusher": "io",
     "log": "flusher segment segment_cache budget codec io manifest",
-    "snapshot": "budget codec io",
+    "snapshot": "budget codec io cache",
+    "cache": "budget",
     "delta": "budget",
     "mapping": "delta budget codec snapshot",
     "index": "segment codec log mapping snapshot",
@@ -40,7 +41,7 @@ allowed = {
     "recovery": "history segment budget codec io log manifest mapping index snapshot",
     "gc": "segment batch budget checkpoint io log index channel",
     "maintenance": "checkpoint io gc",
-    "store": "publication flusher log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping",
+    "store": "publication flusher log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping cache",
 }
 
 # nm cannot detect direct access through the shared store definition.
@@ -90,9 +91,7 @@ if backend != "snapshot":
     for name in allowed:
         allowed[name] = allowed[name].replace("snapshot", backend + " runs")
     allowed[backend] = "budget codec io cache"
-    allowed["cache"] = "budget codec io"
     allowed["runs"] = backend + " budget codec io"
-    allowed["store"] += " cache"
 sources = {p.relative_to("src").as_posix() for p in Path("src").rglob("*.c")}
 expected = {f"{layer}/{name}.c" for name, layer in locations.items()}
 if sources != expected:

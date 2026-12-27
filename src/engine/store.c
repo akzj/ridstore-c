@@ -185,10 +185,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
             e = rsi_checkpoint_locked(s, 0);
             pthread_rwlock_unlock(&s->lock);
         }
-#if defined(RSI_RADIX) || defined(RSI_LSM)
         if (!e)
             rsi_cache_init(&s->index, options.mapping_cache_bytes);
-#endif
         bool started = !e && !pthread_create(&s->flusher.thread, NULL, rsi_sync_main, s);
         if (!e && !started)
             e = RS_IO;
