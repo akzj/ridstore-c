@@ -16,6 +16,7 @@ static inline uint64_t rsi_elapsed_ns(uint64_t start) {
     uint64_t now = rsi_now_ns();
     return start && now > start ? now - start : 0;
 }
+rs_result rsi_random_id(uint8_t id[16]);
 rs_result rsi_transfer(int fd, void *buf, size_t n, off_t offset, bool write_mode);
 rs_result rsi_flush(int fd);
 struct timespec rsi_after_ms(uint32_t ms);

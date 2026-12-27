@@ -24,7 +24,7 @@ rs_result rsi_reserve_bids(rs_store *s, uint64_t *limit) {
 }
 
 rs_result rsi_issue_rids(rs_store *s, uint32_t count, uint64_t *out) {
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     uint64_t available = s->ids.rid_high - s->ids.rid;
     if (count > available) {

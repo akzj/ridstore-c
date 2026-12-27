@@ -16,7 +16,9 @@ rs_result rsi_segment_pin(segment_directory *d, int dir, const log_state *log, u
                           record_pin *out, uint64_t *epoch);
 rs_result rsi_segment_wait(segment_directory *d, uint64_t epoch, const struct timespec *deadline);
 void rsi_segment_unpin(segment_directory *d, record_pin *pin);
-void rsi_segment_retire(segment_directory *d, uint32_t id);
+/* Retirement only. Drop the directory entry and invalidate future pins.
+ * Current readers retain their descriptor through last unpin. */
+void rsi_segment_detach(segment_directory *d, segment_entry *entry);
 void rsi_segment_stats(segment_directory *d, rs_stats *out);
 /* Offline replay owns and closes this descriptor. */
 rs_result rsi_segment_open(segment_directory *d, int dir, const log_state *log, uint64_t addr,

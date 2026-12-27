@@ -71,7 +71,7 @@ static void begin_copy(rs_store *s, pending_copy *copy, request *slot) {
 
 static void copy_large(request *slot, const void *payload, size_t len) {
     copy_payload(slot, payload, len);
-    /* Both Put forms have a free argument. MOVE still needs the old address.
+    /* Both Put forms have a free argument.
      * Publish the checksum and bytes together when unlinking the marker. */
     if (slot->op == WRITE || slot->op == WRITE_SUBMIT) {
         rs_test_point("enqueue-crc-start");
@@ -102,18 +102,22 @@ static void finish_copy(rs_store *s, pending_copy *copy) {
 /* Called with control held. A wrap is always before the whole span. */
 static request *reserve_wait(rs_store *s, size_t cost, size_t count) {
     writer_state *w = &s->writer;
-    request *slot;
-    while (!(slot = reserve(s, cost))) {
-        w->waits++;
+    request *slot = reserve(s, cost);
+    if (!slot) {
+        /* A wake can return fewer bytes than requested. Keep the waiter
+         * visible to the Writer's lock-free hint until reservation succeeds. */
         size_t blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
         if (!blocked || cost > w->largest_wait)
             w->largest_wait = cost;
         atomic_store_explicit(&w->blocked, blocked + 1, memory_order_relaxed);
-        rs_test_point("queue-wait");
-        pthread_cond_wait(&w->space, &s->control);
+        do {
+            w->waits++;
+            rs_test_point("queue-wait");
+            pthread_cond_wait(&w->space, &s->control);
+            rs_test_point("queue-resume");
+        } while (!(slot = reserve(s, cost)));
         blocked = atomic_load_explicit(&w->blocked, memory_order_relaxed);
         atomic_store_explicit(&w->blocked, blocked - 1, memory_order_relaxed);
-        rs_test_point("queue-resume");
     }
     w->queued_bytes += cost;
     w->queued += count;
@@ -122,6 +126,8 @@ static request *reserve_wait(rs_store *s, size_t cost, size_t count) {
 
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
     if (!s || (req.len && !payload))
+        return RS_INVALID;
+    if (req.op == MOVE && (!req.ack || req.len || !req.move))
         return RS_INVALID;
     uint64_t cost = rsi_request_bytes(req.len);
     if (req.len > s->format.max_value || cost > s->options.queue_bytes)
@@ -286,12 +292,28 @@ static void release_locked(writer_state *w, channel_view *view) {
     rsi_channel_notify(acks);
 }
 
+bool rsi_channel_busy(rs_store *s) {
+    pthread_mutex_lock(&s->control);
+    bool busy = s->writer.queued_bytes > s->options.queue_bytes / 2;
+    pthread_mutex_unlock(&s->control);
+    return busy;
+}
+
+bool rsi_channel_idle_locked(const rs_store *s) {
+    return s->writer.parked && !s->writer.queued && !s->writer.stop;
+}
+
+void rsi_channel_wake_locked(rs_store *s) {
+    if (s->writer.parked)
+        pthread_cond_signal(&s->writer.ready);
+}
+
 /* False means shutdown. An empty view means the append timer expired or a sync completed. */
 bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec *deadline) {
     writer_state *w = &s->writer;
     pthread_mutex_lock(&s->control);
     release_locked(w, view);
-    while (!readable(w) && !w->stop && !s->flusher.completion) {
+    while (!readable(w) && !w->stop && !rsi_flusher_ready_locked(s)) {
         w->parked = true;
         if (!deadline)
             pthread_cond_wait(&w->ready, &s->control);
@@ -306,7 +328,7 @@ bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec 
                            .cursor = w->head,
                            .wrap = w->wrap && bytes > w->wrap - w->head ? w->wrap : 0,
                            .available = bytes,
-                           .completion = s->flusher.completion};
+                           .completion = rsi_flusher_ready_locked(s)};
     if (view->completion)
         view->result = rsi_flusher_collect_locked(s);
     bool run = w->queued || !w->stop;

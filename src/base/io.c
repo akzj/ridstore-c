@@ -10,6 +10,23 @@
 #endif
 #include <unistd.h>
 
+rs_result rsi_random_id(uint8_t id[16]) {
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return RS_IO;
+    size_t done = 0;
+    while (done < 16) {
+        ssize_t n = read(fd, id + done, 16 - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        done += (size_t)n;
+    }
+    close(fd);
+    return done == 16 ? RS_OK : RS_IO;
+}
+
 rs_result rsi_transfer(int fd, void *buf, size_t n, off_t off, bool write_mode) {
     uint8_t *p = buf;
     while (n) {

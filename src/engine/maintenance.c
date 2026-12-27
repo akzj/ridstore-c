@@ -66,12 +66,12 @@ void *rsi_maintenance_main(void *arg) {
         pthread_mutex_lock(&s->maintenance.serial);
         pthread_rwlock_wrlock(&s->lock);
         rs_result e = RS_OK;
-        if (s->failed)
+        if (rsi_failed(s))
             e = RS_IO;
         else if (s->index.active.used &&
                  (s->index.active.used * 4 >= s->format.delta_limit * 3ull ||
                   s->log.seg > (s->index.base.cut >> 32)))
-            e = rsi_checkpoint_locked(s, 0);
+            e = rsi_checkpoint_locked(s);
         uint32_t sealed = s->segments.count - 1;
         pthread_rwlock_unlock(&s->lock);
         if (!e && sealed && !s->options.disable_segment_gc)

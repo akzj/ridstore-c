@@ -9,6 +9,7 @@
 struct rs_store {
     int dir;
     store_format format;
+    uint8_t instance[16]; /* Volatile token scope, never copied into the log. */
     rs_options options;
     log_state log;
     segment_directory segments;
@@ -30,9 +31,20 @@ struct rs_store {
     flusher_state flusher;
     maintenance_state maintenance;
     uint64_t recovery_ns, replayed_commits;
-    atomic_bool failed; /* Local Begin observes terminal failure without state. */
+    _Atomic(rs_result) failure; /* Local Begin reads without state. */
     bool verify;
 };
+
+/* Terminal errors only. The first cause survives later cleanup errors.
+ * Call with exclusive state, or before starting / after joining workers. */
+static inline void rsi_fail(rs_store *s, rs_result cause) {
+    rs_result healthy = RS_OK;
+    atomic_compare_exchange_strong(&s->failure, &healthy, cause);
+}
+
+static inline bool rsi_failed(const rs_store *s) {
+    return atomic_load(&s->failure) != RS_OK;
+}
 
 /* State protects all checkpoint predicates and the waiter count. A waiter
  * takes control before dropping state, so a wake cannot pass its cond_wait. */

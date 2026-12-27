@@ -1,0 +1,228 @@
+#include "engine/channel.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define OK(expr) assert((expr) == RS_OK)
+static _Atomic(const char *) fault;
+bool rs_test_fail(const char *where) {
+    const char *name = atomic_load(&fault);
+    return name && !strcmp(name, where) && atomic_compare_exchange_strong(&fault, &name, NULL);
+}
+void rs_test_point(const char *where) { (void)where; }
+
+static rs_options options(void) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    return o;
+}
+
+static uint64_t put(rs_store *s, uint64_t id, size_t n, char value) {
+    rs_batch *b;
+    char data[256];
+    memset(data, value, sizeof data);
+    OK(rs_begin(s, &b));
+    if (!id)
+        OK(rs_allocate(b, &id));
+    OK(rs_put(b, id, data, n));
+    OK(rs_commit(b, NULL));
+    return id;
+}
+
+static rs_token read_value(rs_store *s, uint64_t id, size_t n, char value) {
+    rs_token t;
+    char data[256];
+    size_t len = sizeof data;
+    OK(rs_get(s, id, data, &len, &t));
+    assert(len == n);
+    for (size_t i = 0; i < n; ++i)
+        assert(data[i] == value);
+    return t;
+}
+
+static void reopen(void) {
+    rs_store *s;
+    rs_options o = options();
+    OK(rs_create_ex("tokens", &o, &s));
+    uint64_t id = put(s, 0, 1, 'A');
+    rs_token old = read_value(s, id, 1, 'A');
+    OK(rs_close(s));
+    OK(rs_open_ex("tokens", &o, &s));
+    rs_token now = read_value(s, id, 1, 'A');
+    assert(old.addr == now.addr);
+    rs_batch *b;
+    OK(rs_begin(s, &b));
+    assert(rs_expect(b, id, &old) == RS_INVALID);
+    OK(rs_expect(b, id, &now));
+    OK(rs_put(b, id, "B", 1));
+    OK(rs_commit(b, NULL));
+    OK(rs_close(s));
+}
+
+static void reclaim(const char *path, const char *failure, bool removed) {
+    rs_store *s;
+    rs_options o = options();
+    OK(rs_create_ex(path, &o, &s));
+    uint64_t live = put(s, 0, 100, 'A');
+    uint64_t other = put(s, 0, 200, 'B');
+    for (int i = 0; i < 3; ++i)
+        put(s, other, 200, 'C');
+    OK(rs_close(s));
+    o.queue_bytes = sizeof(request);
+    OK(rs_open_ex(path, &o, &s));
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.sealed_segments == 1);
+    uint32_t retired = 0;
+    fault = failure;
+    assert(rs_compact(s, &retired) == RS_IO && !fault && !retired);
+    OK(rs_status(s, &st));
+    assert(!st.reclaimed_segments && st.sealed_segments == 1 && !st.open_batches);
+    char file[128];
+    snprintf(file, sizeof file, "%s/seg-00000001", path);
+    assert((access(file, F_OK) != 0) == removed);
+    read_value(s, live, 100, 'A');
+    uint64_t scans = st.gc_scans;
+    uint64_t checkpoints = st.checkpoints;
+    OK(rs_compact(s, &retired));
+    assert(retired == 1);
+    OK(rs_status(s, &st));
+    assert(st.reclaimed_segments == 1 && !st.sealed_segments);
+    assert(st.gc_scans == scans && st.checkpoints == checkpoints);
+    OK(rs_close(s));
+    OK(rs_verify(path));
+    OK(rs_open_ex(path, &o, &s));
+    read_value(s, live, 100, 'A');
+    read_value(s, other, 200, 'C');
+    OK(rs_close(s));
+}
+
+static void run_tool(const char *tool, const char *op, const char *from, const char *to) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        execl(tool, tool, op, from, to, (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void restore_branch(const char *tool) {
+    rs_options o = options();
+    rs_store *s;
+    OK(rs_create_ex("source", &o, &s));
+    uint64_t id = put(s, 0, 1, 'A');
+    OK(rs_close(s));
+    run_tool(tool, "backup", "source", "backup");
+    OK(rs_open_ex("source", &o, &s));
+    put(s, id, 1, 'B');
+    rs_token old = read_value(s, id, 1, 'B');
+    OK(rs_close(s));
+    run_tool(tool, "restore", "backup", "restored");
+    OK(rs_open_ex("restored", &o, &s));
+    put(s, id, 1, 'C');
+    rs_token now = read_value(s, id, 1, 'C');
+    assert(old.addr == now.addr && memcmp(old.instance, now.instance, sizeof old.instance));
+    rs_batch *b;
+    OK(rs_begin(s, &b));
+    assert(rs_expect(b, id, &old) == RS_INVALID);
+    OK(rs_abort(b));
+    read_value(s, id, 1, 'C');
+    OK(rs_close(s));
+}
+
+static void watermark(void) {
+    rs_options o = options();
+    rs_store *s;
+    OK(rs_create_ex("tail", &o, &s));
+    uint64_t id = put(s, 0, 1, 'A');
+    OK(rs_checkpoint(s));
+    const char *path = "tail/seg-00000001";
+    struct stat st;
+    assert(!stat(path, &st));
+    off_t cut = st.st_size;
+    put(s, id, 1, 'B');
+    OK(rs_close(s));
+    o.minimum_commit_seq = 2;
+    OK(rs_open_ex("tail", &o, &s));
+    read_value(s, id, 1, 'B');
+    OK(rs_close(s));
+    /* A short tail below the caller's floor must not be repaired. */
+    assert(!truncate(path, cut + 1));
+    assert(rs_open_ex("tail", &o, &s) == RS_CORRUPT && !s);
+    assert(!stat(path, &st) && st.st_size == cut + 1);
+    assert(!truncate(path, cut));
+    assert(rs_open_ex("tail", &o, &s) == RS_CORRUPT && !s);
+    /* Structural verification alone cannot detect a complete missing suffix. */
+    OK(rs_verify("tail"));
+    o.minimum_commit_seq = 1;
+    OK(rs_open_ex("tail", &o, &s));
+    read_value(s, id, 1, 'A');
+    OK(rs_close(s));
+}
+
+static void pressure(void) {
+    rs_store *s;
+    rs_options o = options();
+    o.memory_limit = 1u << 20;
+    o.queue_bytes = 4096;
+    o.buffer_bytes = 1024;
+    OK(rs_create_ex("pressure", &o, &s));
+    uint64_t id = put(s, 0, 32, 'P');
+    rs_commit_group *groups[256];
+    size_t n = 0;
+    while (n < 256) {
+        rs_result e = rs_commit_group_create(s, 128, &groups[n]);
+        if (e == RS_NOMEM)
+            break;
+        OK(e);
+        n++;
+    }
+    assert(n && n < 256);
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.memory_reserve_bytes && st.memory_bytes <= o.memory_limit - st.memory_reserve_bytes);
+    OK(rs_checkpoint(s));
+    while (n)
+        OK(rs_commit_group_destroy(groups[--n]));
+    read_value(s, id, 32, 'P');
+    OK(rs_close(s));
+    OK(rs_verify("pressure"));
+}
+
+static void terminal_error(void) {
+    rs_options o = options();
+    rs_store *s;
+    OK(rs_create_ex("failure", &o, &s));
+    uint64_t id = put(s, 0, 1, 'A');
+    rs_batch *b;
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, id, "B", 1));
+    OK(rs_batch_wait(b));
+    fault = "sync";
+    assert(rs_commit(b, NULL) == RS_UNKNOWN && !fault);
+    rs_stats st;
+    assert(rs_status(s, &st) == RS_IO && st.failure == RS_IO && !st.open_batches);
+    assert(rs_begin(s, &b) == RS_IO && !b);
+    assert(rs_close(s) == RS_IO);
+    OK(rs_open_ex("failure", &o, &s));
+    OK(rs_status(s, &st));
+    assert(!st.failure);
+    OK(rs_close(s));
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3 && !chdir(argv[1]));
+    reopen();
+    restore_branch(argv[2]);
+    watermark();
+    pressure();
+    terminal_error();
+    reclaim("unlink", "segment-unlink", false);
+    reclaim("sync", "segment-dir-sync", true);
+    puts("PASS lifecycle");
+}

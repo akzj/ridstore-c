@@ -17,6 +17,8 @@ rs_result update_leaf(rs_store *s, uint64_t parent, const rs_token *pt,
 }
 ```
 
+每次 Create 或 Open 都生成独立的随机实例标识。Token 只在产生它的实例有效。跨实例的 Token 会让 rs_expect 立即返回 RS_INVALID，条件不会入队，已有写入仍在 Batch 中。调用方应检查返回码，中止该批次并重新读取。
+
 传 NULL 要求不存在。同一 RID 重复相同条件只占一个名额，矛盾条件使该批次失败。默认最多 4096 个不同条件，可通过 RIDSTORE_MAX_BATCH_CONDITIONS 修改。条件和写入分别计数，Commit 至少包含一条实际变更。
 
 入队成功后，Wait 可以检查参数和容量错误。只有 Commit 才检查条件是否满足。Writer 仅对显式条件按组内提交顺序读取当前地址，条件不匹配则整批返回 RS_CONFLICT。条件不写日志，重放只应用已经通过检查的写入。GC 搬迁也会使令牌失效，冲突后应重新读取受影响的路径。多个 Get 不共享快照。

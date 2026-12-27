@@ -1,4 +1,5 @@
 #include "storage/segment_cache.h"
+#include "storage/retirement.h"
 #include "engine/internal.h"
 #include "engine/runtime.h"
 #include "mapping/mapping.h"
@@ -90,6 +91,61 @@ state:
     return RS_IO;
 }
 
+/* Before worker startup only. Required buffers and recovery precede
+ * admission policy and all optional caches. */
+static rs_result prepare_runtime(rs_store *s) {
+    size_t put = rsi_span(PUT, s->format.max_value);
+    size_t commit = rsi_span(COMMIT, 16 * s->format.max_changes);
+    s->log.buffer_size = put > commit ? put : commit;
+    if (s->options.buffer_bytes > s->log.buffer_size)
+        s->log.buffer_size = s->options.buffer_bytes;
+    s->log.buffer = rsi_alloc(&s->budget, 1, s->log.buffer_size);
+    if (!s->log.buffer)
+        return RS_NOMEM;
+    rs_result e = rsi_commit_init(s);
+    if (e)
+        return e;
+    if (s->index.active.used > s->format.delta_limit) {
+        pthread_rwlock_wrlock(&s->lock);
+        e = rsi_checkpoint_locked(s);
+        pthread_rwlock_unlock(&s->lock);
+        if (e)
+            return e;
+    }
+    size_t free_bytes = s->budget.limit - atomic_load(&s->budget.bytes);
+    uint64_t target = (uint64_t)s->format.max_value +
+                      (uint64_t)s->format.delta_limit * sizeof(entry) + (64u << 10);
+    s->budget.reserve = target < free_bytes / 8 ? (size_t)target : free_bytes / 8;
+    rsi_cache_init(&s->index, s->options.mapping_cache_bytes);
+    return RS_OK;
+}
+
+static void stop_writer(rs_store *s) {
+    pthread_mutex_lock(&s->control);
+    s->writer.stop = true;
+    pthread_cond_signal(&s->writer.ready);
+    pthread_mutex_unlock(&s->control);
+    pthread_join(s->writer.thread, NULL);
+}
+
+/* Start dependencies first. On a partial start, join in reverse order
+ * before any resource can be freed. */
+static rs_result start_workers(rs_store *s) {
+    if (pthread_create(&s->flusher.thread, NULL, rsi_sync_main, s))
+        return RS_IO;
+    if (pthread_create(&s->writer.thread, NULL, rsi_writer_main, s)) {
+        rsi_flusher_stop(s);
+        return RS_IO;
+    }
+    if (s->options.maintenance_ms &&
+        pthread_create(&s->maintenance.thread, NULL, rsi_maintenance_main, s)) {
+        stop_writer(s);
+        rsi_flusher_stop(s);
+        return RS_IO;
+    }
+    return RS_OK;
+}
+
 static rs_result start(const char *path, rs_store **out, bool create, bool verify,
                        const rs_options *o) {
     if (!path || !out)
@@ -98,6 +154,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     rs_options options = o ? *o : rs_defaults();
     if (!options.max_open_segments)
         options.max_open_segments = 256;
+    if (create && options.minimum_commit_seq)
+        return RS_INVALID;
     if (options.queue_bytes < sizeof(request) || !options.flush_ms || !options.buffer_bytes ||
         !options.memory_limit)
         return RS_INVALID;
@@ -106,7 +164,7 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         return RS_NOMEM;
     s->log.fd = s->dir = s->index.base.fd = -1;
     s->verify = verify;
-    atomic_init(&s->failed, false);
+    atomic_init(&s->failure, RS_OK);
     atomic_init(&s->budget.bytes, 0);
     atomic_init(&s->maintenance.scans, 0);
     atomic_init(&s->maintenance.scan_bytes, 0);
@@ -133,6 +191,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         return e;
     }
     if (!verify)
+        e = rsi_random_id(s->instance);
+    if (!verify && !e)
         e = rsi_channel_init(s);
     if (!verify && !e)
         e = rsi_history_init(s);
@@ -172,38 +232,10 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
         }
     }
 
-    if (!e && !verify) {
-        size_t n = rsi_span(PUT, s->format.max_value),
-               m = rsi_span(COMMIT, 16 * s->format.max_changes);
-        s->log.buffer_size = n > m ? n : m;
-        if (options.buffer_bytes > s->log.buffer_size)
-            s->log.buffer_size = options.buffer_bytes;
-        s->log.buffer = rsi_alloc(&s->budget, 1, s->log.buffer_size);
-        e = s->log.buffer ? rsi_commit_init(s) : RS_NOMEM;
-        if (!e && s->index.active.used > s->format.delta_limit) {
-            pthread_rwlock_wrlock(&s->lock);
-            e = rsi_checkpoint_locked(s, 0);
-            pthread_rwlock_unlock(&s->lock);
-        }
-        if (!e)
-            rsi_cache_init(&s->index, options.mapping_cache_bytes);
-        bool started = !e && !pthread_create(&s->flusher.thread, NULL, rsi_sync_main, s);
-        if (!e && !started)
-            e = RS_IO;
-        if (!e && pthread_create(&s->writer.thread, NULL, rsi_writer_main, s))
-            e = RS_IO;
-        else if (!e && options.maintenance_ms &&
-                 pthread_create(&s->maintenance.thread, NULL, rsi_maintenance_main, s)) {
-            pthread_mutex_lock(&s->control);
-            s->writer.stop = true;
-            pthread_cond_signal(&s->writer.ready);
-            pthread_mutex_unlock(&s->control);
-            pthread_join(s->writer.thread, NULL);
-            e = RS_IO;
-        }
-        if (e && started)
-            rsi_flusher_stop(s);
-    }
+    if (!e && !verify)
+        e = prepare_runtime(s);
+    if (!e && !verify)
+        e = start_workers(s);
     if (e)
         release(s);
     else
@@ -231,13 +263,11 @@ rs_result rs_close(rs_store *s) {
     pthread_mutex_unlock(&s->maintenance.serial);
     if (s->options.maintenance_ms)
         pthread_join(s->maintenance.thread, NULL);
-    pthread_mutex_lock(&s->control);
-    s->writer.stop = true;
-    pthread_cond_signal(&s->writer.ready);
-    pthread_mutex_unlock(&s->control);
-    pthread_join(s->writer.thread, NULL);
+    stop_writer(s);
     rsi_flusher_stop(s);
-    rs_result e = s->failed ? RS_IO : rsi_drain(s, true);
+    rs_result e = rsi_failed(s) ? RS_IO : rsi_drain(s, true);
+    if (!e && s->segments.unlinked)
+        e = rsi_segment_retire(&s->segments, s->dir, s->segments.unlinked);
     release(s);
     return e;
 }

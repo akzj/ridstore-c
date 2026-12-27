@@ -9,7 +9,7 @@ void rsi_cache_init(mapping *s, size_t bytes) {
     size_t n = bytes / sizeof(cache_page);
     if (!n)
         return;
-    s->cache = rsi_alloc(s->budget, n, sizeof(cache_page));
+    s->cache = rsi_alloc_class(s->budget, MEMORY_CLIENT, n, sizeof(cache_page));
     if (!s->cache)
         return;
     s->cache_slots = n;

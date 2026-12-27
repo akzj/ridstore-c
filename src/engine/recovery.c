@@ -127,6 +127,10 @@ static rs_result check_orphan(rs_store *s, uint32_t id) {
 }
 
 static rs_result finish_tail(rs_store *s, uint32_t remaining, uint64_t size) {
+    /* A complete suffix can disappear without leaving a malformed frame.
+     * Check an independent caller watermark before any tail repair or cleanup. */
+    if (s->index.seq < s->options.minimum_commit_seq)
+        return RS_CORRUPT;
     if (remaining > 2)
         return RS_CORRUPT;
     if (remaining == 2) {
@@ -219,13 +223,9 @@ static rs_result recover_segments(rs_store *s) {
 
 rs_result rsi_recovery_open(rs_store *s, bool create) {
     if (create) {
-        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-        if (fd < 0)
-            return RS_IO;
-        ssize_t n = read(fd, s->format.uuid, 16);
-        close(fd);
-        if (n != 16)
-            return RS_IO;
+        rs_result e = rsi_random_id(s->format.uuid);
+        if (e)
+            return e;
         s->format.capacity = RIDSTORE_SEGMENT_SIZE;
         s->index.base.cut = rsi_address(1, SEG_HEADER);
         s->format.delta_limit = RIDSTORE_DELTA_LIMIT;

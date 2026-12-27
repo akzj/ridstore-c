@@ -39,6 +39,14 @@ typedef struct reply {
 
 void rsi_channel_wait(reply_gate *gate, size_t count);
 
+/* Only maintenance may lend a buffer, through a blocking MOVE. Writer
+ * copies into the log before replying. No pointer survives the reply. */
+typedef struct {
+    uint64_t expected;
+    const void *data;
+    uint32_t len;
+} relocation_input;
+
 typedef struct {
     rs_batch *batch;
     reply *ack;
@@ -46,6 +54,7 @@ typedef struct {
     union {
         uint64_t arg;
         uint32_t payload_crc;
+        const relocation_input *move; /* MOVE has zero inline length. */
     };
     uint32_t len;
     operation op;
@@ -79,6 +88,11 @@ rs_result rsi_channel_putv(rs_store *s, rs_batch *b, const rs_put_item *items, s
 /* Start with a zeroed view. Each advance returns the previous range and
  * replies before waiting for and taking the next snapshot under one lock. */
 bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec *deadline);
+/* Sample backpressure without holding state. */
+bool rsi_channel_busy(rs_store *s);
+/* Control held. Only Channel interprets in-flight reservations and parking. */
+bool rsi_channel_idle_locked(const rs_store *s);
+void rsi_channel_wake_locked(rs_store *s);
 /* Consumes the entire chain. Each caller may return immediately. */
 void rsi_channel_notify(reply *acks);
 /* Invalidate the consumed prefix, retaining all replies and the unread suffix. */

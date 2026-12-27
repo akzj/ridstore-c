@@ -9,9 +9,9 @@ from pathlib import Path
 layers = {
     "base": "codec io budget",
     "mapping": "mapping delta snapshot radix lsm cache runs",
-    "storage": "flusher segment segment_cache manifest log admission index",
+    "storage": "flusher segment segment_cache retirement manifest log admission index",
     "transaction": "allocator history commit batch",
-    "engine": "publication channel checkpoint writer recovery gc maintenance store",
+    "engine": "publication channel checkpoint writer recovery gc relocation maintenance store",
     "api": "read write async stats",
 }
 locations = {name: layer for layer, names in layers.items() for name in names.split()}
@@ -19,6 +19,7 @@ allowed = {
     "codec": "", "io": "", "budget": "", "admission": "",
     "segment": "budget codec io",
     "segment_cache": "segment budget io",
+    "retirement": "segment segment_cache io",
     "manifest": "segment budget codec io",
     "flusher": "io",
     "log": "flusher segment segment_cache budget codec io manifest",
@@ -31,18 +32,19 @@ allowed = {
     "history": "budget",
     "commit": "budget codec mapping index log segment history",
     "batch": "allocator admission budget commit log segment history",
-    "checkpoint": "commit mapping segment segment_cache io log manifest admission",
+    "checkpoint": "commit mapping io log manifest admission",
     "channel": "budget flusher codec",
     "publication": "commit channel log flusher",
     "writer": "batch channel checkpoint publication commit io log",
     "read": "segment_cache log index io",
     "write": "batch channel",
     "async": "batch budget channel",
-    "stats": "segment_cache batch mapping",
+    "stats": "segment_cache batch mapping publication",
     "recovery": "history segment budget codec io log manifest mapping index snapshot",
-    "gc": "segment batch budget checkpoint io log index channel",
+    "gc": "segment retirement checkpoint log index relocation",
+    "relocation": "batch budget log channel",
     "maintenance": "checkpoint io gc",
-    "store": "publication flusher log commit history channel segment_cache batch budget checkpoint io maintenance recovery writer mapping cache",
+    "store": "publication flusher log commit history channel segment_cache retirement batch budget checkpoint io maintenance recovery writer mapping cache",
 }
 
 # nm cannot detect direct access through the shared store definition.
@@ -63,7 +65,7 @@ for path in Path("src").rglob("*.[ch]"):
     if layer not in headers:
         sys.exit(f"{path}: unknown layer")
     independent = layer in ("base", "mapping") or path.stem in (
-        "segment", "segment_cache", "storage_state", "txn_state", "engine_state"
+        "segment", "segment_cache", "retirement", "storage_state", "txn_state", "engine_state"
     )
     if independent and re.search(r"\brs_store\b", source):
         sys.exit(f"{path}: standalone components cannot depend on rs_store")
@@ -71,12 +73,16 @@ for path in Path("src").rglob("*.[ch]"):
         if dep == "ridstore.h" or (not (Path("src") / dep).exists() and not dep.startswith(".")):
             continue
         if independent and dep.split("/")[0] != "base" and layer != "mapping":
-            if dep not in {"storage/storage_state.h", "storage/segment.h", "storage/segment_cache.h"} or layer != "storage":
+            if dep not in {"storage/storage_state.h", "storage/segment.h", "storage/segment_cache.h", "storage/retirement.h"} or layer != "storage":
                 sys.exit(f"{path}: forbidden dependency {dep}")
         if not independent and dep == "engine/internal.h":
             continue
         if ".." in Path(dep).parts or dep.split("/")[0] not in headers[layer]:
             sys.exit(f"{path}: forbidden dependency {dep}")
+    if path.stem not in {"store", "flusher"} and re.search(r"->flusher\b", source):
+        sys.exit(f"{path}: access synchronization results through flusher.h")
+    if path.stem not in {"internal", "store", "stats"} and re.search(r"->failure\b", source):
+        sys.exit(f"{path}: use rsi_fail and rsi_failed")
     for field, owner in fields.items():
         if path.stem == owner:
             continue

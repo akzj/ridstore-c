@@ -18,11 +18,11 @@ CFLAGS ?= -O2 -g
 CFLAGS += -pthread -std=c17 -Wall -Wextra -Wpedantic -Werror
 BASE_SRC = src/base/codec.c src/base/io.c src/base/budget.c
 MAP_SRC = $(BASE_SRC) src/mapping/cache.c src/mapping/delta.c src/mapping/mapping.c $(BACKEND_COMMON) src/mapping/$(MAPPING).c
-STORAGE_SRC = src/storage/flusher.c src/storage/segment.c src/storage/segment_cache.c src/storage/log.c \
+STORAGE_SRC = src/storage/flusher.c src/storage/segment.c src/storage/segment_cache.c src/storage/retirement.c src/storage/log.c \
               src/storage/manifest.c src/storage/admission.c src/storage/index.c
 TXN_SRC = src/transaction/allocator.c src/transaction/batch.c src/transaction/commit.c src/transaction/history.c
 ENGINE_SRC = src/engine/publication.c src/engine/channel.c src/engine/writer.c src/engine/store.c src/engine/recovery.c \
-             src/engine/checkpoint.c src/engine/gc.c src/engine/maintenance.c
+             src/engine/checkpoint.c src/engine/gc.c src/engine/relocation.c src/engine/maintenance.c
 SRC = $(MAP_SRC) $(STORAGE_SRC) $(TXN_SRC) $(ENGINE_SRC) src/api/read.c src/api/write.c src/api/async.c src/api/stats.c
 OBJ = $(SRC:src/%.c=$(OUT)/obj/%.o)
 ENGINE_HEADERS = include/ridstore.h $(wildcard src/*/*.h) Makefile
@@ -321,3 +321,11 @@ mapping-matrix: $(OUT)/mapping-matrix
 mapping-smoke: $(OUT)/mapping-matrix
 	@python3 tools/mapping_matrix.py "$(abspath $<)" --records 8192 --ops 4096 --threads 1 4 --cache 0 1 --write 0 10 50 100 >/dev/null
 check: mapping-smoke
+
+.PHONY: lifecycle
+check: lifecycle
+LIFECYCLE_FLAGS = -DRS_TESTING -DRIDSTORE_SEGMENT_SIZE=1024 -DRIDSTORE_MAX_RECORD_SIZE=256 -DRIDSTORE_MAX_BATCH_MUTATIONS=8 -DRIDSTORE_DELTA_LIMIT=16
+$(OUT)/lifecycle: tests/lifecycle.c $(SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LIFECYCLE_FLAGS) $(SRC) $< -o $@
+lifecycle: $(OUT)/lifecycle $(OUT)/ridstore-tool
+	@python3 -c 'import subprocess,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run(["./$(OUT)/lifecycle",d.name,"$(abspath $(OUT)/ridstore-tool)"],check=True)'

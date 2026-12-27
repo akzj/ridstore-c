@@ -1,5 +1,6 @@
 #include "storage/segment_cache.h"
 #include "engine/internal.h"
+#include "engine/publication.h"
 #include "transaction/batch.h"
 #include "mapping/mapping.h"
 rs_result rs_status(rs_store *s, rs_stats *out) {
@@ -10,9 +11,8 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
                    .covered_seq = s->index.base.covered,
                    .active_segment = s->log.seg,
                    .delta_entries = s->index.active.used,
-                   .log_bytes = s->log.end,
-                   .sync_groups = s->writer.sync_groups};
-    rs_result e = s->failed ? RS_IO : RS_OK;
+                   .log_bytes = s->log.end};
+    st.failure = atomic_load(&s->failure);
     st.sealed_segments = s->segments.count - 1;
     for (uint32_t i = 0; i < st.sealed_segments; i++) {
         segment_entry *entry = &s->segments.entries[i];
@@ -24,11 +24,9 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.frozen_entries = s->index.frozen.used;
     st.buffered_bytes = s->log.buffered;
     st.memory_bytes = atomic_load(&s->budget.bytes);
+    st.memory_reserve_bytes = s->budget.reserve;
     st.buffer_writes = s->log.writes;
-    st.synced_batches = s->writer.synced_batches;
-    st.idle_published_batches = s->writer.idle_published_batches;
-    st.group_sync_ns = s->writer.sync_ns;
-    st.group_sync_max_ns = s->writer.sync_max_ns;
+    rsi_publication_stats(s, &st);
     st.recovery_ns = s->recovery_ns;
     st.replayed_commits = s->replayed_commits;
     st.checkpoint_build_ns = s->maintenance.build_ns;
@@ -50,17 +48,16 @@ rs_result rs_status(rs_store *s, rs_stats *out) {
     st.queued_bytes = s->writer.queued_bytes;
     st.queue_waits = s->writer.waits;
     pthread_mutex_unlock(&s->control);
-    if (!e)
-        *out = st;
+    *out = st;
     pthread_rwlock_unlock(&s->lock);
-    return e;
+    return st.failure ? RS_IO : RS_OK;
 }
 
 rs_result rs_count_live(rs_store *s, uint64_t *out) {
     if (!s || !out)
         return RS_INVALID;
     pthread_rwlock_rdlock(&s->lock);
-    rs_result e = s->failed ? RS_IO : rsi_mapping_count(&s->index, out);
+    rs_result e = rsi_failed(s) ? RS_IO : rsi_mapping_count(&s->index, out);
     pthread_rwlock_unlock(&s->lock);
     return e;
 }

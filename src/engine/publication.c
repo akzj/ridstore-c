@@ -5,6 +5,15 @@
 #include "storage/log.h"
 #include <assert.h>
 
+void rsi_publication_stats(const rs_store *s, rs_stats *out) {
+    const publication_state *p = &s->publication;
+    out->sync_groups = p->sync_groups;
+    out->synced_batches = p->synced_batches;
+    out->idle_published_batches = p->idle_published_batches;
+    out->group_sync_ns = p->sync_ns;
+    out->group_sync_max_ns = p->sync_max_ns;
+}
+
 void rsi_publication_add(rs_store *s, reply *ack) {
     unsigned n = rsi_commit_count(s);
     assert(n && n <= COMMIT_GROUP_LIMIT);
@@ -20,21 +29,21 @@ void rsi_publication_add(rs_store *s, reply *ack) {
 
 reply *rsi_publication_collect(rs_store *s, flush_result f) {
     publication_state *p = &s->publication;
-    s->writer.sync_groups = f.groups;
-    s->writer.sync_ns = f.ns;
-    s->writer.sync_max_ns = f.max_ns;
+    p->sync_groups = f.groups;
+    p->sync_ns = f.ns;
+    p->sync_max_ns = f.max_ns;
     if (f.failed)
-        s->failed = true;
+        rsi_fail(s, RS_IO);
     unsigned n = rsi_commit_count(s), count = 0;
     while (count < n && p->entries[count].end <= f.durable)
         count++;
-    if (s->failed) {
+    if (rsi_failed(s)) {
         rsi_commit_release(s);
         count = n;
     } else if (count) {
         rs_test_point("after-commit-sync");
         rsi_commit_publish(s, count);
-        s->writer.synced_batches += count;
+        p->synced_batches += count;
     }
     if (!count)
         return NULL;
@@ -43,7 +52,7 @@ reply *rsi_publication_collect(rs_store *s, flush_result f) {
         reply *ack = p->entries[i].acks;
         while (ack) {
             reply *next = ack->next;
-            if (s->failed && !ack->rc)
+            if (rsi_failed(s) && !ack->rc)
                 ack->rc = RS_UNKNOWN;
             ack->next = replies;
             replies = ack;
@@ -68,14 +77,14 @@ void rsi_publication_submit(rs_store *s) {
     if (!n)
         return;
     uint64_t target = p->entries[n - 1].end;
-    if (!s->failed && target > p->requested) {
+    if (!rsi_failed(s) && target > p->requested) {
         rs_test_point("before-commit-sync");
         if (!rsi_write_tail(s)) {
             rsi_flusher_request(s, s->log.fd, target);
             p->requested = target;
         }
     }
-    if (s->failed)
+    if (rsi_failed(s))
         settle(s);
 }
 
@@ -94,9 +103,7 @@ void rsi_publication_fence(rs_store *s) {
 /* Under control. Leave a busy Writer in charge, especially if another
  * physical sync can start immediately. Errors always go through Writer. */
 static bool can_publish(const rs_store *s) {
-    const flusher_state *f = &s->flusher;
-    return s->writer.parked && !s->writer.queued && !s->writer.stop && f->completion &&
-           !f->failed && f->durable == f->requested;
+    return rsi_channel_idle_locked(s) && rsi_flusher_caught_up_locked(s);
 }
 
 /* The Writer may wake and take the completion while control is dropped.
@@ -117,9 +124,9 @@ static void try_publish(rs_store *s) {
     }
     flush_result result = rsi_flusher_collect_locked(s);
     pthread_mutex_unlock(&s->control);
-    uint64_t before = s->writer.synced_batches;
+    uint64_t before = s->publication.synced_batches;
     reply *ready = rsi_publication_collect(s, result);
-    s->writer.idle_published_batches += s->writer.synced_batches - before;
+    s->publication.idle_published_batches += s->publication.synced_batches - before;
     pthread_rwlock_unlock(&s->lock);
     rsi_channel_notify(ready);
     pthread_mutex_lock(&s->control);
@@ -131,8 +138,8 @@ void *rsi_sync_main(void *arg) {
     while (rsi_flusher_step_locked(s)) {
         if (can_publish(s))
             try_publish(s);
-        if (s->flusher.completion && s->writer.parked)
-            pthread_cond_signal(&s->writer.ready);
+        if (rsi_flusher_ready_locked(s))
+            rsi_channel_wake_locked(s);
     }
     pthread_mutex_unlock(&s->control);
     return NULL;

@@ -3,7 +3,7 @@
 #include "storage/segment.h"
 
 static rs_result lookup_locked(rs_store *s, uint64_t id, uint64_t *out, bool writer) {
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     if (rsi_mapping_overlay(&s->index, id, out))
         return RS_OK;
@@ -25,7 +25,7 @@ static rs_result lookup_locked(rs_store *s, uint64_t id, uint64_t *out, bool wri
             pthread_rwlock_unlock(&s->root);
         rs_test_point("mapping-wait");
         rsi_writer_io_end(s);
-        return s->failed ? RS_IO : e;
+        return rsi_failed(s) ? RS_IO : e;
     }
 
     /* A checkpoint may replace the root before we acquire it. Always
@@ -37,7 +37,7 @@ static rs_result lookup_locked(rs_store *s, uint64_t id, uint64_t *out, bool wri
     rs_result e = rsi_backend_lookup(&s->index.base, id, out);
     pthread_rwlock_rdlock(&s->lock);
     pthread_rwlock_unlock(&s->root);
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     if (!e)
         rsi_mapping_overlay(&s->index, id, out);

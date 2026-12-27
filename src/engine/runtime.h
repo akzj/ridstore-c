@@ -15,5 +15,8 @@ rs_result rsi_compact_locked(rs_store *s, uint32_t *retired, bool background);
 rs_result rsi_recovery_open(rs_store *s, bool create);
 /* Enter and leave with state write lock; both may temporarily release it. */
 void rsi_wait_for_snapshot_locked(rs_store *s);
-rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire);
+rs_result rsi_checkpoint_locked(rs_store *s);
+/* GC only, maintenance.serial held. Source must be sealed, unpinned and empty.
+ * Success proves replay and the durable Mapping no longer need this file. */
+rs_result rsi_checkpoint_exclude_locked(rs_store *s, uint32_t id);
 #endif

@@ -26,7 +26,7 @@ typedef struct {
 typedef struct {
     uint32_t id, end;
     uint64_t dense_seq;      /* Skip an unprofitable scan only at this sequence. */
-    bool dense, verified_empty;
+    bool dense, verified_empty; /* Empty proof includes a durable cut. */
     uint32_t pending;        /* Final Put addresses held by open and staged batches. */
     _Atomic uint32_t handle; /* 1-based slot index, zero when not cached */
 } segment_entry;
@@ -34,6 +34,7 @@ typedef struct {
     /* Sorted by id, active segment last. Protected by the state lock. */
     segment_entry *entries;
     uint32_t count;
+    uint32_t unlinked; /* Awaiting directory sync. Only one retirement at a time. */
     size_t capacity;
     struct segment_slot *slots;
     uint32_t hand, limit, open;

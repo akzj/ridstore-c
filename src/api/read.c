@@ -34,7 +34,7 @@ rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *len, rs_token *t) 
     e = rsi_log_read(&pin, &s->format, id, buf, len);
     rsi_segment_unpin(&s->segments, &pin);
     if (!e && t) {
-        memcpy(t->store, s->format.uuid, 16);
+        memcpy(t->instance, s->instance, 16);
         t->addr = a;
     }
     return e;

@@ -1,5 +1,4 @@
 #include "storage/admission.h"
-#include "storage/segment_cache.h"
 #include "engine/internal.h"
 #include "mapping/backend.h"
 #include "mapping/mapping.h"
@@ -8,13 +7,11 @@
 #include "storage/manifest.h"
 #include "storage/log.h"
 #include "base/io.h"
-#include "base/budget.h"
-#include <unistd.h>
 
 /* Enter and return holding the state write lock. Release the lock while waiting
  * so a builder can install its manifest or the writer can publish its group. */
 void rsi_wait_for_snapshot_locked(rs_store *s) {
-    while ((s->maintenance.building || s->writer.io_active || rsi_commit_count(s)) && !s->failed) {
+    while ((s->maintenance.building || s->writer.io_active || rsi_commit_count(s)) && !rsi_failed(s)) {
         s->maintenance.waiters++;
         pthread_mutex_lock(&s->control);
         pthread_rwlock_unlock(&s->lock);
@@ -26,35 +23,15 @@ void rsi_wait_for_snapshot_locked(rs_store *s) {
     }
 }
 
-static bool can_retire(rs_store *s, uint32_t id) {
-    segment_entry *entry = rsi_segment_find(&s->segments, id);
-    return entry && id < s->log.seg && entry->verified_empty && !entry->pending;
-}
-
-/* CURRENT is durable before either the directory or the file changes. */
-static rs_result remove_segment(rs_store *s, uint32_t retire) {
-    rsi_segment_retire(&s->segments, retire);
-    s->maintenance.reclaimed++;
-    char path[32];
-    rsi_segment_name(path, retire);
-    rs_test_point("before-unlink");
-    if (unlinkat(s->dir, path, 0) || rsi_flush(s->dir))
-        return RS_IO;
-    return RS_OK;
-}
-
-rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
+/* GC has verified that no live or pending address points to exclude.
+ * Build a durable root without that dependency. Never mutate the directory. */
+static rs_result checkpoint(rs_store *s, uint32_t exclude) {
     rsi_wait_for_snapshot_locked(s);
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
-    if (retire && !can_retire(s, retire))
-        return RS_BUSY;
-    /* A later Commit can reference a pre-cut Put even if another Commit
-     * superseded it. Only reuse the cut when replay has no Commits. */
-    if (retire && retire < (s->index.base.cut >> 32) && s->index.seq == s->index.base.covered) {
-        /* The installed cut already proves this file unnecessary. */
-        return remove_segment(s, retire);
-    }
+    /* Even a superseded post-cut Commit can replay a pre-cut PUT. */
+    if (exclude && exclude < (s->index.base.cut >> 32) && s->index.seq == s->index.base.covered)
+        return RS_OK;
     if (s->index.base.generation == UINT64_MAX)
         return RS_LIMIT;
     uint64_t bytes = rsi_backend_bytes(&s->index.base, s->index.active.used);
@@ -76,7 +53,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     pthread_rwlock_unlock(&s->lock);
     rs_test_point("frozen");
     uint64_t started = rsi_now_ns();
-    e = rsi_mapping_build(&s->index, &candidate, retire);
+    e = rsi_mapping_build(&s->index, &candidate, exclude);
     uint64_t build_ns = rsi_elapsed_ns(started);
     /* Drain old-root readers without blocking ordinary commits. Once we
      * hold both locks, no reader can race retirement of borrowed runs. */
@@ -88,13 +65,11 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     pthread_rwlock_wrlock(&s->lock);
     s->maintenance.building = false;
     rsi_snapshot_wake_locked(s);
-    if (s->failed)
+    if (rsi_failed(s))
         e = RS_IO;
 
     /* Only rebase the snapshot fields: segment rotation may have advanced
      * while the builder ran. Keep the old fd and directory until install. */
-    if (!e && retire && !can_retire(s, retire))
-        e = RS_BUSY;
     started = rsi_now_ns();
     if (!e)
         e = rsi_install(s, &candidate.next);
@@ -104,7 +79,7 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
         rsi_mapping_discard(&candidate);
         /* A frozen layer may still be needed for reads. Fail closed and
          * let replay reconstruct both layers from the last valid cut. */
-        s->failed = true;
+        rsi_fail(s, e);
         return e;
     }
 
@@ -114,7 +89,17 @@ rs_result rsi_checkpoint_locked(rs_store *s, uint32_t retire) {
     rsi_mapping_publish(&s->index, &candidate);
     pthread_rwlock_unlock(&s->root);
     s->maintenance.checkpoints++;
-    return retire ? remove_segment(s, retire) : RS_OK;
+    return RS_OK;
+}
+
+rs_result rsi_checkpoint_locked(rs_store *s) {
+    return checkpoint(s, 0);
+}
+
+rs_result rsi_checkpoint_exclude_locked(rs_store *s, uint32_t id) {
+    if (!id || id >= s->log.seg)
+        return RS_INVALID;
+    return checkpoint(s, id);
 }
 
 rs_result rs_checkpoint(rs_store *s) {
@@ -122,7 +107,7 @@ rs_result rs_checkpoint(rs_store *s) {
         return RS_INVALID;
     pthread_mutex_lock(&s->maintenance.serial);
     pthread_rwlock_wrlock(&s->lock);
-    rs_result e = rsi_checkpoint_locked(s, 0);
+    rs_result e = rsi_checkpoint_locked(s);
     pthread_rwlock_unlock(&s->lock);
     pthread_mutex_unlock(&s->maintenance.serial);
     return e;

@@ -44,7 +44,7 @@ rs_result rs_delete(rs_batch *b, uint64_t id) {
 }
 rs_result rs_expect(rs_batch *b, uint64_t id, const rs_token *t) {
     rs_store *s = rsi_batch_store(b);
-    if (!s || !id || (t && (!t->addr || memcmp(s->format.uuid, t->store, 16))))
+    if (!s || !id || (t && (!t->addr || memcmp(s->instance, t->instance, 16))))
         return RS_INVALID;
     return rsi_channel_send(
         s, (request){.op = EXPECT, .batch = b, .id = id, .arg = t ? t->addr : 0}, NULL);

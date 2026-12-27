@@ -16,15 +16,15 @@ static rs_result stage(rs_store *s, rs_batch *b, reply *ack) {
                                                                 : "commit-budget-full");
         rsi_publication_fence(s);
         rs_test_point("group-replied");
-        if (s->failed)
+        if (rsi_failed(s))
             return RS_IO;
     }
     if (n > s->format.delta_limit - s->index.active.used) {
         rsi_wait_for_snapshot_locked(s);
-        if (s->failed)
+        if (rsi_failed(s))
             return RS_IO;
         if (n > s->format.delta_limit - s->index.active.used) {
-            rs_result e = rsi_checkpoint_locked(s, 0);
+            rs_result e = rsi_checkpoint_locked(s);
             if (e)
                 return e;
         }
@@ -45,7 +45,7 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
         break;
     }
     rs_result e = rsi_batch_error(b);
-    if (!e && s->failed)
+    if (!e && rsi_failed(s))
         e = RS_IO;
     if (e)
         return e;
@@ -60,13 +60,14 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
     case WRITE:
     case MOVE: {
         bool crc = j->op == WRITE_CRC || j->op == WRITE_SUBMIT_CRC;
-        e = rsi_batch_put(b, j->id, (record_payload){data, crc ? &j->payload_crc : NULL},
-                          j->len, sample);
+        const relocation_input *move = j->op == MOVE ? j->move : NULL;
+        record_payload value = {move ? move->data : data, crc ? &j->payload_crc : NULL};
+        e = rsi_batch_put(b, j->id, value, move ? move->len : j->len, sample);
         /* The batch now owns the pending reference, even if transfer fails. */
         if (!e && s->log.buffered >= s->options.buffer_bytes)
             e = rsi_write_tail(s);
-        if (!e && j->op == MOVE)
-            e = rsi_batch_expect(b, j->id, j->arg);
+        if (!e && move)
+            e = rsi_batch_expect(b, j->id, move->expected);
         return e;
     }
     case DELETE_ID:
@@ -150,7 +151,7 @@ void *rsi_writer_main(void *arg) {
             rsi_write_tail(s);
         if (view.available)
             process(s, &view);
-        armed = s->log.buffered && !s->failed;
+        armed = s->log.buffered && !rsi_failed(s);
         deadline = s->log.deadline;
         rs_test_point("writer-lock-end");
         pthread_rwlock_unlock(&s->lock);

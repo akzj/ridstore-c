@@ -2,6 +2,7 @@
 #include "engine/channel.h"
 #include "base/codec.h"
 #include "transaction/allocator.h"
+#include "transaction/batch.h"
 #include "live_count.h"
 #include <assert.h>
 #include <pthread.h>
@@ -28,6 +29,7 @@ static atomic_bool gate, candidate, missed, hold_candidate;
 static atomic_uint permit;
 static atomic_uint writes, syncs, checks, drains;
 static atomic_bool pause_reclaim, reclaimed;
+static _Thread_local rs_store *waiting_store;
 static atomic_bool pause_return, return_loaded, return_done;
 static atomic_bool waiting, pause_sync, at_sync, checkpoint_waiting;
 static void tick(void) {
@@ -113,6 +115,11 @@ void rs_test_point(const char *where) {
         checkpoint_waiting = true;
     if (!strcmp(where, "space-start"))
         checks++;
+    if (waiting_store && !strcmp(where, "queue-resume")) {
+        /* The guard frees only a descriptor. A wake alone cannot mean
+         * that this producer acquired space for its large record. */
+        assert(atomic_load(&waiting_store->writer.blocked));
+    }
     if (!strcmp(where, "queue-wait"))
         waiting = true;
     if (!strcmp(where, "writer-drained"))
@@ -1268,6 +1275,7 @@ static void *seventh_put(void *arg) {
     job *j = arg;
     uint8_t value[LARGE];
     memset(value, 7, sizeof value);
+    waiting_store = rsi_batch_store(j->b);
     j->rc = rs_put(j->b, j->seq, value, sizeof value);
     return NULL;
 }
@@ -1669,11 +1677,13 @@ static void ring_test(void) {
     assert(!s.writer.queued_bytes);
     static uint8_t big[1u << 20];
     const uint64_t old = UINT64_C(0x12345678abcdef01);
-    assert(!rsi_channel_send(&s, (request){.op = MOVE, .arg = old, .len = LARGE}, big));
+    relocation_input move = {old, big, LARGE};
+    assert(rsi_channel_send(&s, (request){.op = MOVE, .move = &move}, NULL) == RS_INVALID);
+    assert(!rsi_channel_send(&s, (request){.op = MOVE, .ack = &ack, .move = &move}, NULL));
     assert(!rsi_channel_send(&s, (request){.op = WRITE, .len = LARGE - 1}, big));
     assert(rsi_channel_advance(&s, &v, NULL));
     q = rsi_channel_next(&v);
-    assert(q && q->op == MOVE && q->arg == old);
+    assert(q && q->op == MOVE && !q->len && q->move == &move && q->move->expected == old);
     q = rsi_channel_next(&v);
     assert(q && q->op == WRITE && q->len == LARGE - 1);
     assert(!rsi_channel_next(&v));

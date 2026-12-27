@@ -72,7 +72,7 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode) {
     pthread_mutex_lock(&reg->mutex);
     rs_test_point("batch-lock-end");
     rs_result e = RS_OK;
-    if (s->failed) {
+    if (rsi_failed(s)) {
         e = RS_IO;
         goto done;
     }
@@ -101,7 +101,8 @@ rs_result rsi_batch_begin(rs_store *s, rs_batch **out, begin_mode mode) {
     if (b) {
         reg->pool = b->next;
     } else {
-        b = rsi_alloc(&s->budget, 1, sizeof *b);
+        memory_class kind = mode == BEGIN_GC ? MEMORY_CORE : MEMORY_CLIENT;
+        b = rsi_alloc_class(&s->budget, kind, 1, sizeof *b);
         if (!b) {
             e = RS_NOMEM;
             goto done;
@@ -137,7 +138,7 @@ static size_t lookup(rs_store *s, batch_index *idx, const void *base, size_t wid
             size_t cap = 128;
             while (cap / 2 < n)
                 cap *= 2;
-            uint32_t *slots = rsi_alloc(&s->budget, cap, sizeof *slots);
+            uint32_t *slots = rsi_alloc_class(&s->budget, MEMORY_CLIENT, cap, sizeof *slots);
             if (!slots)
                 goto linear;
             rsi_free(idx->slots);
@@ -165,6 +166,11 @@ linear:
             return i;
     return n;
 }
+static void *grow_batch(rs_batch *b, void *old, size_t size) {
+    memory_class kind = b->relocation ? MEMORY_CORE : MEMORY_CLIENT;
+    return rsi_grow_class(&b->s->budget, kind, old, size);
+}
+
 static rs_result reserve_items(rs_batch *b, uint32_t count) {
     if (count > b->s->format.max_changes - b->count)
         return RS_LIMIT;
@@ -177,7 +183,7 @@ static rs_result reserve_items(rs_batch *b, uint32_t count) {
             n = b->s->format.max_changes;
         if (n > SIZE_MAX / sizeof(mutation))
             return RS_NOMEM;
-        mutation *p = rsi_grow(&b->s->budget, b->items, n * sizeof *p);
+        mutation *p = grow_batch(b, b->items, n * sizeof *p);
         if (!p)
             return RS_NOMEM;
         b->items = p;
@@ -200,7 +206,7 @@ static rs_result change(rs_batch *b, uint64_t id, record_payload data, size_t le
     if (!b || !id || (len && !data.bytes))
         return RS_INVALID;
     rs_store *s = b->s;
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     if (len > s->format.max_value)
         return RS_LIMIT;
@@ -255,7 +261,7 @@ rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
             n = limit;
         if (n > SIZE_MAX / sizeof(entry))
             return RS_NOMEM;
-        entry *p = rsi_grow(&b->s->budget, b->conditions, n * sizeof(entry));
+        entry *p = grow_batch(b, b->conditions, n * sizeof(entry));
         if (!p)
             return RS_NOMEM;
         b->conditions = p;
@@ -340,7 +346,7 @@ rs_result rs_batch_status(rs_store *s, uint64_t id, rs_batch_info *out) {
         return RS_INVALID;
     pthread_rwlock_rdlock(&s->lock);
     pthread_mutex_lock(&s->batches.mutex);
-    rs_result e = s->failed ? RS_IO : id > s->ids.bid ? RS_NOT_FOUND : RS_OK;
+    rs_result e = rsi_failed(s) ? RS_IO : id > s->ids.bid ? RS_NOT_FOUND : RS_OK;
     bool open = false;
     for (size_t i = 0; i < s->batches.allocated; i++)
         if (s->batches.all[i]->id == id) {

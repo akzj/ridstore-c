@@ -7,9 +7,16 @@ typedef struct {
 #ifdef RSI_MEASURE_HEAP
     atomic_size_t peak;
 #endif
-    size_t limit;
+    size_t limit, reserve; /* Fixed before worker startup. */
 } memory_budget;
-void *rsi_alloc(memory_budget *s, size_t count, size_t size);
-void *rsi_grow(memory_budget *s, void *old, size_t size);
+typedef enum { MEMORY_CORE, MEMORY_CLIENT } memory_class;
+void *rsi_alloc_class(memory_budget *s, memory_class kind, size_t count, size_t size);
+void *rsi_grow_class(memory_budget *s, memory_class kind, void *old, size_t size);
+static inline void *rsi_alloc(memory_budget *s, size_t count, size_t size) {
+    return rsi_alloc_class(s, MEMORY_CORE, count, size);
+}
+static inline void *rsi_grow(memory_budget *s, void *old, size_t size) {
+    return rsi_grow_class(s, MEMORY_CORE, old, size);
+}
 void rsi_free(void *p);
 #endif

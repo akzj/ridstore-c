@@ -41,7 +41,7 @@ rs_result rsi_rotate(rs_store *s) {
                 rs_test_point("after-seal");
         }
         rsi_writer_io_end(s);
-        if (s->failed)
+        if (rsi_failed(s))
             e = RS_IO;
     }
     if (e) {
@@ -74,7 +74,7 @@ static rs_result rsi_log_transfer(const log_state *log, bool sync) {
 
 static rs_result rsi_log_complete(rs_store *s, rs_result e) {
     if (e)
-        s->failed = true;
+        rsi_fail(s, e);
     else if (s->log.buffered) {
         s->log.buffered = 0;
         s->log.writes++;
@@ -83,7 +83,7 @@ static rs_result rsi_log_complete(rs_store *s, rs_result e) {
 }
 
 rs_result rsi_drain(rs_store *s, bool sync) {
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     if (sync && rsi_flusher_wait(s))
         return rsi_log_complete(s, RS_IO);
@@ -93,7 +93,7 @@ rs_result rsi_drain(rs_store *s, bool sync) {
 rs_result rsi_write_tail(rs_store *s) {
     if (s->maintenance.building)
         return rsi_drain(s, false);
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     if (!s->log.buffered)
         return RS_OK;
@@ -105,7 +105,7 @@ rs_result rsi_write_tail(rs_store *s) {
 }
 
 rs_result rsi_append(rs_store *s, record r, record_payload data, bool sync, uint64_t *addr) {
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     size_t n = rsi_span(r.type, r.len);
     if (n > s->log.buffer_size || n > s->format.capacity - SEG_HEADER)
@@ -115,7 +115,7 @@ rs_result rsi_append(rs_store *s, record r, record_payload data, bool sync, uint
         if (!e)
             e = rsi_rotate(s);
         if (e) {
-            s->failed = true;
+            rsi_fail(s, e);
             return e;
         }
     }

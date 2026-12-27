@@ -390,6 +390,11 @@ static void reclamation(void) {
     OK(rs_compact(s, &retired));
     assert(retired == 1);
     assert(access("gc/seg-00000001", F_OK) != 0);
+    /* Within one instance the token is valid but its address has moved. */
+    OK(rs_begin(s, &b));
+    OK(rs_expect(b, y, &old));
+    OK(rs_put(b, y, "stale", 5));
+    assert(rs_commit(b, NULL) == RS_CONFLICT);
     OK(rs_close(s));
     OK(rs_verify("gc"));
     OK(rs_open("gc", &s));
@@ -397,8 +402,8 @@ static void reclamation(void) {
     check(s, x, NULL);
     OK(rs_begin(s, &b));
     OK(rs_put(b, y, "stale", 5));
-    OK(rs_expect(b, y, &old));
-    assert(rs_commit(b, NULL) == RS_CONFLICT);
+    assert(rs_expect(b, y, &old) == RS_INVALID);
+    OK(rs_abort(b));
     OK(rs_close(s));
 }
 

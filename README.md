@@ -1,5 +1,7 @@
 # ridstore-c
 
+**本轮变更需要重新编译应用。** [实例生命周期与恢复边界](design/06-lifecycle.md)说明了令牌、提交水位、内存预留和故障重试。磁盘格式保持 04。每次重新打开或恢复备份后，请重新读取条件写所需的 Token。旧 Token 在 `rs_expect` 入口返回 `RS_INVALID`，调用方应中止该批次。
+
 [批量写入](docs/putv.md)支持同一 Batch 的多个 Put 一次入队，调用方可以在事务过程中多次使用 rs_putv。
 
 [单条写入与异步提交](docs/put-commit.md)可用 rs_put_commit_async 一次入队，按原有等待组收取结果。

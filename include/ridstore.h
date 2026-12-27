@@ -20,7 +20,7 @@
 typedef struct rs_store rs_store;
 typedef struct rs_batch rs_batch;
 typedef struct {
-    uint8_t store[16];
+    uint8_t instance[16]; /* Valid only on the same open handle. */
     uint64_t addr;
 } rs_token;
 
@@ -62,6 +62,7 @@ typedef struct {
     uint32_t gc_bytes_per_second; /* periodic copying, zero disables throttling */
     uint32_t gc_batch_bytes;      /* soft limit, a single larger record is allowed */
     uint64_t gc_reserve_bytes;    /* protect checkpoint headroom during relocation */
+    uint64_t minimum_commit_seq; /* Open rejects replay below this external floor. Zero disables. */
     size_t mapping_cache_bytes;   /* optional mapping page cache for point lookups */
 } rs_options;
 
@@ -119,6 +120,7 @@ typedef struct {
 rs_result rs_putv(rs_batch *b, const rs_put_item *items, size_t count);
 rs_result rs_delete(rs_batch *b, uint64_t id);
 /* Check any RID at commit, independently of write order or membership.
+ * A token from another Open returns RS_INVALID immediately.
  * NULL expects absence. Equal repeats are idempotent. A commit requires a write. */
 rs_result rs_expect(rs_batch *b, uint64_t id, const rs_token *token);
 /* Await earlier operations without committing or forcing a disk flush. */
@@ -155,8 +157,10 @@ typedef struct {
     uint64_t commit_seq, covered_seq, log_bytes, sync_groups;
     uint32_t active_segment, sealed_segments, pinned_segments;
     size_t open_batches, delta_entries, frozen_entries, buffered_bytes, memory_bytes;
+    size_t memory_reserve_bytes; /* Protected from client batches, groups and optional page cache. */
     size_t queued_bytes, queued_requests; /* Includes processing requests and their headers */
     uint64_t queue_waits, buffer_writes, checkpoints, reclaimed_segments;
+    rs_result failure; /* First terminal cause, RS_OK while usable. */
     rs_result maintenance_error;
     uint64_t space_available, space_rejections; /* last filesystem sample, denied admissions */
     uint64_t synced_batches, group_sync_ns, group_sync_max_ns;
@@ -167,6 +171,7 @@ typedef struct {
     uint32_t open_segments;
     uint64_t segment_hits, segment_misses, segment_evictions, segment_waits;
 } rs_stats;
+/* Also fills stats on RS_IO so callers can diagnose a failed instance. */
 rs_result rs_status(rs_store *s, rs_stats *stats);
 /* Exact published count. May scan the full Mapping under the state read lock. */
 rs_result rs_count_live(rs_store *s, uint64_t *out);

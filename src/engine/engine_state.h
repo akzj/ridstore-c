@@ -10,7 +10,8 @@ typedef struct {
 } pending_commit;
 typedef struct {
     pending_commit entries[COMMIT_GROUP_LIMIT];
-    uint64_t requested;
+    uint64_t requested; /* Last end submitted to Flusher, under state. */
+    uint64_t sync_groups, synced_batches, sync_ns, sync_max_ns, idle_published_batches;
 } publication_state;
 
 typedef struct {
@@ -22,8 +23,7 @@ typedef struct {
     size_t queued, queued_bytes, largest_wait;
     _Atomic size_t blocked;                      /* Updated under control, sampled by the Writer. */
     struct pending_copy *first_copy, *last_copy; /* Under control, in FIFO order. */
-    uint64_t waits, sync_groups, synced_batches, sync_ns, sync_max_ns;
-    uint64_t idle_published_batches;
+    uint64_t waits;
     bool stop, io_active, parked;
 } writer_state;
 typedef struct {

@@ -22,7 +22,8 @@ rs_result rs_commit_group_create(rs_store *s, size_t capacity, rs_commit_group *
         return RS_INVALID;
     if (capacity > (SIZE_MAX - sizeof(rs_commit_group)) / sizeof(commit_slot))
         return RS_LIMIT;
-    rs_commit_group *g = rsi_alloc(&s->budget, 1, sizeof *g + capacity * sizeof(commit_slot));
+    rs_commit_group *g = rsi_alloc_class(&s->budget, MEMORY_CLIENT, 1,
+                                         sizeof *g + capacity * sizeof(commit_slot));
     if (!g)
         return RS_NOMEM;
     if (pthread_mutex_init(&g->gate.mutex, NULL)) {

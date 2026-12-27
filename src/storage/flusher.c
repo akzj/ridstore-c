@@ -2,6 +2,15 @@
 #include "base/io.h"
 #include <assert.h>
 
+bool rsi_flusher_ready_locked(const rs_store *s) {
+    return s->flusher.completion;
+}
+
+bool rsi_flusher_caught_up_locked(const rs_store *s) {
+    const flusher_state *f = &s->flusher;
+    return f->completion && !f->failed && f->durable == f->requested;
+}
+
 /* All cross-thread state is under control. Never take the state lock here. */
 bool rsi_flusher_step_locked(rs_store *s) {
     flusher_state *f = &s->flusher;

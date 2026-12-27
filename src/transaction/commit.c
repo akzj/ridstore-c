@@ -47,7 +47,7 @@ static rs_result lookup_condition(rs_store *s, uint64_t id, uint64_t *addr) {
     }
     rs_result e = rsi_index_writer_locked(s, id, addr);
     if (e)
-        s->failed = true;
+        rsi_fail(s, e);
     return e;
 }
 static int compare(const void *a, const void *b) {
@@ -80,7 +80,7 @@ static void sort_mutations(mutation *items, size_t count) {
 }
 
 rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
-    if (s->failed)
+    if (rsi_failed(s))
         return RS_IO;
     if (UINT64_MAX - s->index.seq <= s->commits.staged)
         return RS_LIMIT;

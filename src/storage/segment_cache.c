@@ -216,9 +216,8 @@ void rsi_segment_unpin(segment_directory *d, record_pin *pin) {
     pthread_mutex_unlock(&d->mutex);
 }
 
-void rsi_segment_retire(segment_directory *d, uint32_t id) {
+void rsi_segment_detach(segment_directory *d, segment_entry *entry) {
     pthread_mutex_lock(&d->mutex);
-    segment_entry *entry = rsi_segment_find(d, id);
     uint32_t handle = atomic_exchange(&entry->handle, 0);
     if (handle) {
         segment_slot *slot = &d->slots[handle - 1];

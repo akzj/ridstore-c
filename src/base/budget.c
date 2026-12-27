@@ -9,13 +9,19 @@ typedef union {
 } block;
 
 /* Charge the peak while resizing, not only the net difference. */
-void *rsi_alloc(memory_budget *s, size_t count, size_t width) {
+void *rsi_alloc_class(memory_budget *s, memory_class kind, size_t count, size_t width) {
     if (!width || count > (SIZE_MAX - sizeof(block)) / width)
         return NULL;
     size_t n = sizeof(block) + count * width;
+    size_t limit = s->limit;
+    if (kind == MEMORY_CLIENT) {
+        if (s->reserve >= limit)
+            return NULL;
+        limit -= s->reserve;
+    }
     size_t used = atomic_load(&s->bytes);
     do {
-        if (used > s->limit || n > s->limit - used)
+        if (used > limit || n > limit - used)
             return NULL;
     } while (!atomic_compare_exchange_weak(&s->bytes, &used, used + n));
 #ifdef RSI_MEASURE_HEAP
@@ -39,8 +45,8 @@ void rsi_free(void *p) {
     atomic_fetch_sub(&b->allocation.owner->bytes, b->allocation.bytes);
     free(b);
 }
-void *rsi_grow(memory_budget *s, void *old, size_t n) {
-    void *p = rsi_alloc(s, 1, n);
+void *rsi_grow_class(memory_budget *s, memory_class kind, void *old, size_t n) {
+    void *p = rsi_alloc_class(s, kind, 1, n);
     if (p && old) {
         size_t prior = (((block *)old) - 1)->allocation.bytes - sizeof(block);
         memcpy(p, old, prior < n ? prior : n);
