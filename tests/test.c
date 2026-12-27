@@ -3,7 +3,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "base/codec.h"
-#include "base/io.h"
+#include "base/deadline.h"
 #include "engine/channel.h"
 #include "live_count.h"
 #include <assert.h>
@@ -552,7 +552,7 @@ static void failpoints(void) {
 
 #ifdef RS_TESTING
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t event;
 static const char *pause_at;
 static bool paused;
 static void pause_on(const char *where) {
@@ -565,7 +565,7 @@ static void wait_pause(void) {
     pthread_mutex_lock(&gate);
     struct timespec until = rsi_after_ms(10000);
     while (!paused)
-        assert(!pthread_cond_timedwait(&event, &gate, &until));
+        assert(!rsi_wait_until(&event, &gate, &until));
     pthread_mutex_unlock(&gate);
 }
 static void resume(void) {
@@ -650,7 +650,9 @@ static void races(void) {
             if (i == 3) {
                 /* A retired pin still counts against the one-slot limit. */
                 size_t len = 0;
+                struct timespec earliest = rsi_after_ms(90);
                 assert(rs_get(s, 1, NULL, &len, NULL) == RS_BUSY);
+                assert(rsi_expired(earliest));
                 rs_stats st;
                 OK(rs_status(s, &st));
                 assert(st.open_segments == 1 && st.segment_waits == 1);
@@ -1473,6 +1475,14 @@ int main(void) {
     char path[] = "/tmp/ridstore-test-XXXXXX";
     assert(mkdtemp(path) && !chdir(path));
 #ifdef RS_TESTING
+    /* A realtime deadline paired with a monotonic condition would wait
+     * decades. Check the clock domain before using any timed wait. */
+    struct timespec start, finish;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    struct timespec end = rsi_after_ms(1000);
+    assert(!clock_gettime(CLOCK_MONOTONIC, &finish));
+    assert(end.tv_sec >= start.tv_sec + 1 && end.tv_sec <= finish.tv_sec + 1);
+    assert(!rsi_cond_init(&event));
     failpoints();
     io_faults();
     reservation_failure();
@@ -1513,5 +1523,8 @@ int main(void) {
     cleanup("bad");
     cleanup("limits");
     assert(!chdir("/") && !rmdir(path));
+#ifdef RS_TESTING
+    assert(!pthread_cond_destroy(&event));
+#endif
     printf("PASS (segment=%u)\n", (unsigned)RIDSTORE_SEGMENT_SIZE);
 }

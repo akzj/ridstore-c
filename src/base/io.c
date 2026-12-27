@@ -60,18 +60,6 @@ rs_result rsi_flush(int fd) {
             return RS_IO;
     return RS_OK;
 }
-struct timespec rsi_after_ms(uint32_t ms) {
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
-    t.tv_sec += ms / 1000;
-    t.tv_nsec += (ms % 1000) * 1000000L;
-    if (t.tv_nsec >= 1000000000L) {
-        t.tv_nsec -= 1000000000L;
-        t.tv_sec++;
-    }
-    return t;
-}
-
 /* A clone must have its own inode. Never substitute a hard link. */
 rs_result rsi_create_output(int dir, const char *path, int source, int *fd, bool *cloned) {
     *cloned = false;

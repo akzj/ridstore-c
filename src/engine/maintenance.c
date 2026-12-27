@@ -1,3 +1,4 @@
+#include "base/deadline.h"
 #include "engine/internal.h"
 #include "engine/runtime.h"
 #include "base/io.h"
@@ -58,7 +59,7 @@ void *rsi_maintenance_main(void *arg) {
     while (!s->maintenance.stop) {
         struct timespec until = rsi_after_ms(s->options.maintenance_ms);
         while (!s->maintenance.stop &&
-               pthread_cond_timedwait(&s->maintenance.tick, &s->control, &until) != ETIMEDOUT) {
+               rsi_wait_until(&s->maintenance.tick, &s->control, &until) != ETIMEDOUT) {
         }
         if (s->maintenance.stop)
             break;

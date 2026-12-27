@@ -938,7 +938,18 @@ static void handoff_test(rs_store *s, uint64_t id, enum handoff mode) {
     assert(read_id(s, id, NULL) == value);
 }
 
+enum { LARGE = 65536 };
+static void *stalled_put(void *arg) {
+    job *j = arg;
+    unsigned char bytes[LARGE] = {1};
+    copy_id = 1;
+    j->rc = rs_put(j->b, j->seq, bytes, sizeof bytes);
+    return NULL;
+}
+
 static void failure(rs_store *s, uint64_t id) {
+    job copy = {.seq = id};
+    assert(!rs_begin(s, &copy.b));
     job jobs[2] = {0};
     for (int i = 0; i < 2; i++)
         assert(!rs_begin(s, &jobs[i].b));
@@ -953,6 +964,18 @@ static void failure(rs_store *s, uint64_t id) {
     while (!at_sync)
         tick();
     assert(read_id(s, id, NULL) == old);
+    /* A full ring with an unfinished head cannot deliver any requests.
+     * A sync failure must still wake Writer and settle the checkpoint. */
+    copying[1] = false;
+    hold_copy[1] = true;
+    assert(!pthread_create(&copy.thread, NULL, stalled_put, &copy));
+    while (!copying[1])
+        tick();
+    job blocked = {.b = guard};
+    waiting = false;
+    assert(!pthread_create(&blocked.thread, NULL, commit, &blocked));
+    while (!waiting)
+        tick();
     checkpoint_waiting = false;
     pthread_t t;
     assert(!pthread_create(&t, NULL, checkpoint, s));
@@ -965,7 +988,14 @@ static void failure(rs_store *s, uint64_t id) {
         done(jobs + i, RS_UNKNOWN);
     size_t n = 0;
     assert(rs_get(s, id, NULL, &n, NULL) == RS_IO);
-    assert(rs_abort(guard) == RS_IO);
+    rs_stats st;
+    assert(rs_status(s, &st) == RS_IO && st.queued_requests == 1 && st.open_batches == 2);
+    hold_copy[1] = false;
+    done(&copy, RS_OK); /* Put only confirms the copy. */
+    done(&blocked, RS_IO);
+    assert(rs_batch_wait(copy.b) == RS_IO);
+    assert(rs_abort(copy.b) == RS_IO);
+    assert(rs_status(s, &st) == RS_IO && !st.open_batches && !st.queued_requests);
     assert(rs_close(s) == RS_IO);
 }
 typedef struct {
@@ -1176,7 +1206,6 @@ static void independent_begin(rs_store *s) {
     assert(!rs_abort(guard));
     assert(stats(s).open_batches == 0);
 }
-enum { LARGE = 65536 };
 typedef struct {
     rs_store *s;
     unsigned id;
@@ -2035,11 +2064,12 @@ int main(int argc, char **argv) {
     assert(read_id(s, id, NULL) == id + 1);
     visibility(s, id);
     assert(!rs_close(s));
-    /* The failure case queues a guard and two Put/Commit pairs together. */
-    o.queue_bytes = 512;
+    /* A single large Put must occupy the full ring during failure. */
+    o.queue_bytes = rsi_request_bytes(LARGE);
     assert(!rs_open_ex(argv[1], &o, &s));
     assert(read_id(s, id, NULL) == id + 2);
     failure(s, id);
+    o.queue_bytes = 512;
     assert(!rs_verify(argv[1]));
     return_race(argv[1], o);
     begin_window(argv[1], &o);

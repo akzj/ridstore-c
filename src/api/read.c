@@ -1,7 +1,7 @@
 #include "engine/internal.h"
 #include "storage/log.h"
 #include "storage/index.h"
-#include "base/io.h"
+#include "base/deadline.h"
 
 rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *len, rs_token *t) {
     if (!s || !id || !len || (!buf && *len))
@@ -9,6 +9,7 @@ rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *len, rs_token *t) 
     record_pin pin;
     uint64_t a = 0, epoch = 0;
     struct timespec deadline = {0};
+    bool waiting = false;
     rs_result e;
     for (;;) {
         pthread_rwlock_rdlock(&s->lock);
@@ -18,11 +19,10 @@ rs_result rs_get(rs_store *s, uint64_t id, void *buf, size_t *len, rs_token *t) 
         pthread_rwlock_unlock(&s->lock);
         if (e != RS_BUSY)
             break;
-        struct timespec now = rsi_after_ms(0);
-        if (!deadline.tv_sec)
+        if (!waiting) {
             deadline = rsi_after_ms(100);
-        else if (now.tv_sec > deadline.tv_sec ||
-                 (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
+            waiting = true;
+        } else if (rsi_expired(deadline))
             return RS_BUSY;
         e = rsi_segment_wait(&s->segments, epoch, &deadline);
         if (e)

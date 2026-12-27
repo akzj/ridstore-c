@@ -4,7 +4,7 @@
 #include "engine/channel.h"
 #include "transaction/commit.h"
 #include "transaction/batch.h"
-#include "base/io.h"
+#include "base/deadline.h"
 #include "storage/log.h"
 #include "engine/publication.h"
 #include <assert.h>
@@ -123,11 +123,6 @@ static void process(rs_store *s, channel_view *view) {
     rs_test_point("round-end-finish");
 }
 
-static bool expired(struct timespec end) {
-    struct timespec t = rsi_after_ms(0);
-    return t.tv_sec > end.tv_sec || (t.tv_sec == end.tv_sec && t.tv_nsec >= end.tv_nsec);
-}
-
 void *rsi_writer_main(void *arg) {
     rs_store *s = arg;
     bool armed = false;
@@ -150,7 +145,7 @@ void *rsi_writer_main(void *arg) {
             } else
                 view.acks = ready;
         }
-        if (s->log.buffered && expired(s->log.deadline))
+        if (s->log.buffered && rsi_expired(s->log.deadline))
             rsi_write_tail(s);
         if (view.available)
             process(s, &view);

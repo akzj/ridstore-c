@@ -1,3 +1,4 @@
+#include "base/deadline.h"
 #include "engine/channel.h"
 #include "base/codec.h"
 #include "base/budget.h"
@@ -317,7 +318,7 @@ bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec 
         w->parked = true;
         if (!deadline)
             pthread_cond_wait(&w->ready, &s->control);
-        else if (pthread_cond_timedwait(&w->ready, &s->control, deadline) == ETIMEDOUT)
+        else if (rsi_wait_until(&w->ready, &s->control, deadline) == ETIMEDOUT)
             break;
     }
     w->parked = false;

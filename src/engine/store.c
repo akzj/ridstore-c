@@ -1,3 +1,4 @@
+#include "base/deadline.h"
 #include "storage/segment_cache.h"
 #include "storage/retirement.h"
 #include "engine/internal.h"
@@ -71,7 +72,7 @@ static rs_result init_locks(rs_store *s) {
     pthread_cond_t *conds[] = {&s->flusher.kick, &s->flusher.done,     &s->writer.ready,
                                &s->writer.space, &s->maintenance.tick, &s->maintenance.thaw};
     for (size_t i = 0; i < sizeof conds / sizeof *conds; i++) {
-        if (pthread_cond_init(conds[i], NULL)) {
+        if (rsi_cond_init(conds[i])) {
             while (i)
                 pthread_cond_destroy(conds[--i]);
             pthread_rwlock_destroy(&s->root);

@@ -1,3 +1,4 @@
+#include "base/deadline.h"
 #include "storage/segment_cache.h"
 #include "storage/segment.h"
 #include "base/budget.h"
@@ -25,7 +26,7 @@ rs_result rsi_segments_init(segment_directory *d, const store_format *format,
     d->format = format;
     if (pthread_mutex_init(&d->mutex, NULL))
         return RS_IO;
-    if (pthread_cond_init(&d->available, NULL)) {
+    if (rsi_cond_init(&d->available)) {
         pthread_mutex_destroy(&d->mutex);
         return RS_IO;
     }
@@ -188,7 +189,7 @@ rs_result rsi_segment_wait(segment_directory *d, uint64_t epoch, const struct ti
     d->waits++;
     int rc = 0;
     while (epoch == d->epoch && !rc)
-        rc = pthread_cond_timedwait(&d->available, &d->mutex, deadline);
+        rc = rsi_wait_until(&d->available, &d->mutex, deadline);
     pthread_mutex_unlock(&d->mutex);
     return rc == ETIMEDOUT ? RS_BUSY : rc ? RS_IO : RS_OK;
 }
