@@ -62,7 +62,7 @@ B+ 树的节点和独立存放的变长值都可以是普通记录，共用一�
 
 v0.2.5 支持[按页复用快照](docs/incremental.md)，保留公共 API 和磁盘格式。另见[规模测试](docs/scale.md)、[读取基准](docs/v0.2.md#读取基准)和[批量搬迁](docs/v0.2.md#批量搬迁)。
 
-使用 `make mapping-test` 单独验证 Mapping，或用 `make MAPPING=radix mapping-only` 运行[百万条独立查询基准](docs/mapping-only.md)。
+使用 `make mapping-test` 单独验证 Mapping，或用 `make MAPPING=radix mapping-only` 运行[百万条独立查询基准](docs/mapping-only.md)。使用 `make mapping-matrix` 对比[不同访问分布、并发度和缓存预算](docs/mapping-matrix.md)。
 
 修改引擎前先读[模块边界与状态发布](design/05-modules.md)，了解每个模块负责的状态、提交何时可见、旧段何时能删除。
 

@@ -33,13 +33,16 @@ bool rsi_cache_get(mapping *s, uint64_t gen, uint32_t i, uint8_t *buf) {
             atomic_fetch_add(&s->mapping_hits, 1);
             return true;
         }
-    }
+    } else
+        rs_test_point("cache-busy");
     atomic_fetch_add(&s->mapping_misses, 1);
     return false;
 }
 void rsi_cache_put(mapping *s, uint64_t gen, uint32_t i, const uint8_t *buf) {
     cache_page *p = slot(s, gen, i);
     if (!atomic_exchange(&p->busy, true)) {
+        if (p->gen && (p->gen != gen || p->number != i))
+            rs_test_point("cache-evict");
         p->gen = gen;
         p->number = i;
         memcpy(p->data, buf, PAGE);

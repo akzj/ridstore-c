@@ -308,3 +308,12 @@ writer-smoke: $(OUT)/writer-matrix $(OUT)/writer-profile
 	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work insert overwrite mixed --bytes 64 --threads 4 --batch 10 --commits 32 --queue-bytes 512 0 >/dev/null || exit 1; done
 	@echo "PASS Writer matrix and profile"
 check: writer-smoke
+
+.PHONY: mapping-matrix mapping-smoke
+$(OUT)/mapping-matrix: tests/mapping_matrix.c $(MAP_SRC) $(HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(MAP_SRC) $< -o $@
+mapping-matrix: $(OUT)/mapping-matrix
+	@python3 tools/mapping_matrix.py ./$< $(MAP_ARGS)
+mapping-smoke: $(OUT)/mapping-matrix
+	@python3 tools/mapping_matrix.py ./$< --records 8192 --ops 4096 --threads 1 4 --cache 0 1 --write 0 10 50 100 >/dev/null
+check: mapping-smoke
