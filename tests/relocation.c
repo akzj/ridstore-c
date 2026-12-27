@@ -3,9 +3,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #define OK(x) assert((x) == RS_OK)
@@ -16,8 +18,17 @@ static unsigned groups;
 static enum { NORMAL, RACE, CRASH, FAIL } scenario;
 static bool fail_read;
 static unsigned scans;
+static atomic_bool fail_sync;
+typedef enum { NO_FAULT, LOST_COMMIT, KEPT_COMMIT, OLD_ROOT, NEW_ROOT } cut_case;
+static _Thread_local cut_case cut_fault;
+static _Thread_local char active[128];
+static _Thread_local off_t cut_end;
+static _Thread_local uint64_t cut_rid;
+static _Thread_local bool wrote, renamed;
 
 bool rs_test_fail(const char *where) {
+    if (!strcmp(where, "sync") && atomic_exchange(&fail_sync, false))
+        return true;
     if (fail_read && !strcmp(where, "read")) {
         fail_read = false;
         return true;
@@ -26,6 +37,27 @@ bool rs_test_fail(const char *where) {
 }
 
 void rs_test_point(const char *where) {
+    if (cut_fault && !strcmp(where, "frozen")) {
+        /* The compactor has dropped state. Let Writer and Flusher complete
+         * an overwrite of the relocated RID before resuming the build. */
+        assert(!wrote);
+        struct stat st;
+        assert(!stat(active, &st));
+        cut_end = st.st_size;
+        rs_batch *b;
+        OK(rs_begin(store, &b));
+        OK(rs_put(b, cut_rid, "new", 3));
+        bool fail = cut_fault == LOST_COMMIT || cut_fault == KEPT_COMMIT;
+        fail_sync = fail;
+        assert(rs_commit(b, NULL) == (fail ? RS_UNKNOWN : RS_OK));
+        assert(!fail_sync);
+        wrote = true;
+    }
+    if (cut_fault && !strcmp(where, "after-rename")) {
+        assert(wrote && (cut_fault == OLD_ROOT || cut_fault == NEW_ROOT));
+        renamed = true;
+        fail_sync = true;
+    }
     if (!strcmp(where, "gc-source-scan"))
         scans++;
     if (!strcmp(where, "relocation-staged") && scenario == FAIL)
@@ -131,6 +163,66 @@ static void checkpoint_only(void) {
     OK(rs_verify("checkpoint-only"));
 }
 
+/* A failed directory sync leaves either CURRENT possible after a crash.
+ * Preserve the previous name to exercise both outcomes on a live filesystem. */
+static void failed_cut(const char *path, cut_case outcome) {
+    bool directory = outcome == OLD_ROOT || outcome == NEW_ROOT;
+    rs_options o = options();
+    OK(rs_create_ex(path, &o, &store));
+    rs_batch *b;
+    OK(rs_begin(store, &b));
+    OK(rs_allocate(b, &cut_rid));
+    OK(rs_put(b, cut_rid, "old", 3));
+    OK(rs_commit(b, NULL));
+    char pad[4096] = {0};
+    OK(rs_begin(store, &b));
+    for (unsigned i = 0; i < 32; i++)
+        OK(rs_put(b, cut_rid, pad, sizeof pad));
+    OK(rs_abort(b));
+    OK(rs_checkpoint(store));
+    char current[128], source[128];
+    snprintf(current, sizeof current, "%s/CURRENT", path);
+    snprintf(source, sizeof source, "%s/seg-00000001", path);
+    if (outcome == OLD_ROOT)
+        assert(!link(current, "previous"));
+    wrote = renamed = false;
+    snprintf(active, sizeof active, "%s/seg-00000002", path);
+    cut_fault = outcome;
+    uint32_t retired = 0;
+    assert(rs_compact(store, &retired) == RS_IO);
+    cut_fault = NO_FAULT;
+    assert(wrote && renamed == directory && !fail_sync);
+    assert(!retired && !access(source, F_OK));
+    rs_stats st;
+    assert(rs_status(store, &st) == RS_IO && st.failure == RS_IO);
+    assert(st.covered_seq == 1 && st.commit_seq == 2u + directory);
+    assert(!st.reclaimed_segments && !st.open_batches && !st.pinned_segments);
+    assert(rs_close(store) == RS_IO);
+    if (outcome == OLD_ROOT)
+        assert(!rename("previous", current));
+    /* Model loss of the unsynced suffix, or leave it intact in the page cache. */
+    if (outcome == LOST_COMMIT) {
+        struct stat st;
+        assert(!stat(active, &st) && st.st_size > cut_end);
+        assert(!truncate(active, cut_end));
+    }
+    OK(rs_verify(path));
+    OK(rs_open_ex(path, &o, &store));
+    OK(rs_status(store, &st));
+    assert(st.commit_seq == (outcome == LOST_COMMIT ? 2u : 3u));
+    assert(st.covered_seq == (outcome == NEW_ROOT ? 2u : 1u));
+    OK(rs_compact(store, &retired));
+    assert(retired == 1);
+    OK(rs_close(store));
+    OK(rs_verify(path));
+    OK(rs_open_ex(path, &o, &store));
+    char value[3];
+    size_t n = sizeof value;
+    OK(rs_get(store, cut_rid, value, &n, NULL));
+    assert(n == 3 && !memcmp(value, outcome == LOST_COMMIT ? "old" : "new", 3));
+    OK(rs_close(store));
+}
+
 static void measure_once(void) {
     rs_options o = options();
     OK(rs_create_ex("measure", &o, &store));
@@ -198,6 +290,10 @@ int main(int argc, char **argv) {
     bool bench = argc == 3 && !strcmp(argv[2], "--bench");
     assert((argc == 2 || bench) && !chdir(argv[1]));
     if (!bench) {
+        failed_cut("commit-lost", LOST_COMMIT);
+        failed_cut("commit-kept", KEPT_COMMIT);
+        failed_cut("directory-old", OLD_ROOT);
+        failed_cut("directory-new", NEW_ROOT);
         checkpoint_only();
         measure_once();
     }
