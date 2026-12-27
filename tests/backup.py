@@ -2,6 +2,7 @@
 import fcntl
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,23 @@ with tempfile.TemporaryDirectory() as directory:
     path = Path(directory)
     db, bak, restored = (path / n for n in ("db", "bak", "restored"))
     subprocess.run([root / "backend-test", "run", db], check=True, stdout=subprocess.DEVNULL)
+    # Check the marker encoding against an independent, single-segment image.
+    empty, tiny = path / "empty", path / "tiny"
+    subprocess.run([root / "backend-test", "empty", empty], check=True)
+    run("backup", empty, tiny)
+    data = image(empty)
+    digest = 14695981039346656037
+    for name in ("CURRENT", "seg-00000001"):
+        content = data[name]
+        for byte in name.encode() + b"\0" + struct.pack("<Q", len(content)) + content:
+            digest = ((digest ^ byte) * 1099511628211) % (1 << 64)
+    marker = struct.pack("<8sQQQ16s", b"RIDBAK02", 2, sum(map(len, data.values())),
+                         digest, data["CURRENT"][8:24])
+    assert (tiny / "BACKUP").read_bytes() == marker
+    (tiny / "BACKUP").write_bytes(b"RIDBAK01" + bytes(24))
+    run("verify", tiny, ok=False)
+    run("restore", tiny, path / "obsolete", ok=False)
+    assert not (path / "obsolete").exists()
     expected = image(db)
     report = run("inspect", db)
     (db / "unrelated").write_bytes(b"leave me")
@@ -39,6 +57,14 @@ with tempfile.TemporaryDirectory() as directory:
     assert image(db) == {**expected, "unrelated": b"leave me"}
     assert image(bak).keys() == expected.keys() | {"BACKUP"}
     before = image(bak)
+    # Identical transactions, different store UUIDs. A marker must not transfer.
+    other = path / "other"
+    subprocess.run([root / "backend-test", "run", other], check=True, stdout=subprocess.DEVNULL)
+    assert image(other)["CURRENT"][8:24] != expected["CURRENT"][8:24]
+    (other / "BACKUP").write_bytes(before["BACKUP"])
+    run("verify", other, ok=False)
+    run("restore", other, path / "mixed", ok=False)
+    assert not (path / "mixed").exists() and not list(path.glob("mixed.tmp.*"))
     run("backup", db, bak, ok=False)
     run("restore", db, restored, ok=False)
     assert run("restore", bak, restored) == report

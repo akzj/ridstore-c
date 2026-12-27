@@ -1,3 +1,4 @@
+#include "base/codec.h"
 #include "engine/channel.h"
 #include <assert.h>
 #include <stdio.h>
@@ -121,7 +122,7 @@ static void reclaim(const char *path, const char *failure, bool removed) {
     OK(rs_close(s));
 }
 
-static void run_tool(const char *tool, const char *op, const char *from, const char *to) {
+static int run_tool(const char *tool, const char *op, const char *from, const char *to) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
@@ -129,7 +130,8 @@ static void run_tool(const char *tool, const char *op, const char *from, const c
         _exit(127);
     }
     int status;
-    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    return WEXITSTATUS(status);
 }
 
 static void restore_branch(const char *tool) {
@@ -137,13 +139,15 @@ static void restore_branch(const char *tool) {
     rs_store *s;
     OK(rs_create_ex("source", &o, &s));
     uint64_t id = put(s, 0, 1, 'A');
+    assert(run_tool(tool, "backup", "source", "backup") == 1);
+    assert(access("backup", F_OK) != 0);
     OK(rs_close(s));
-    run_tool(tool, "backup", "source", "backup");
+    assert(!run_tool(tool, "backup", "source", "backup"));
     OK(rs_open_ex("source", &o, &s));
     put(s, id, 1, 'B');
     rs_token old = read_value(s, id, 1, 'B');
     OK(rs_close(s));
-    run_tool(tool, "restore", "backup", "restored");
+    assert(!run_tool(tool, "restore", "backup", "restored"));
     OK(rs_open_ex("restored", &o, &s));
     put(s, id, 1, 'C');
     rs_token now = read_value(s, id, 1, 'C');
@@ -154,6 +158,31 @@ static void restore_branch(const char *tool) {
     OK(rs_abort(b));
     read_value(s, id, 1, 'C');
     OK(rs_close(s));
+}
+
+/* A caller can store pages ending in their own CRC32C. Such pages have
+ * the same outer CRC even when their contents differ. */
+static void backup_branch(const char *tool) {
+    rs_options o = options();
+    for (unsigned i = 0; i < 2; i++) {
+        const char *branch = i ? "right" : "left";
+        assert(!run_tool(tool, "restore", "backup", branch));
+        rs_store *s;
+        OK(rs_open_ex(branch, &o, &s));
+        uint8_t page[8];
+        rsi_set32(page, i);
+        rsi_set32(page + 4, rsi_crc(page, 4));
+        rs_batch *b;
+        OK(rs_begin(s, &b));
+        OK(rs_put(b, 1, page, sizeof page));
+        OK(rs_commit(b, NULL));
+        OK(rs_close(s));
+        assert(!run_tool(tool, "backup", branch, i ? "right-bak" : "left-bak"));
+    }
+    assert(!rename("left-bak/seg-00000001", "right-bak/seg-00000001"));
+    OK(rs_verify("right-bak"));
+    assert(run_tool(tool, "restore", "right-bak", "mixed") == 1);
+    assert(access("mixed", F_OK) != 0);
 }
 
 static void watermark(void) {
@@ -402,6 +431,7 @@ int main(int argc, char **argv) {
     assert(argc == 3 && !chdir(argv[1]));
     reopen();
     restore_branch(argv[2]);
+    backup_branch(argv[2]);
     watermark();
     foreign_segment();
     low_space_gc();

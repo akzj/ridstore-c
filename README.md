@@ -1,5 +1,7 @@
 # ridstore-c
 
+**离线备份标记已升级到 RIDBAK02。** 新工具拒绝 RIDBAK01，请从可信源库重新[创建备份](docs/offline.md)。库文件格式保持不变。
+
 **本轮变更需要重新编译应用。** [实例生命周期与恢复边界](design/06-lifecycle.md)说明了令牌、提交水位、内存预留和故障重试。磁盘格式保持 04。每次重新打开或恢复备份后，请重新读取条件写所需的 Token。旧 Token 在 `rs_expect` 入口返回 `RS_INVALID`，调用方应中止该批次。
 
 [批量写入](docs/putv.md)支持同一 Batch 的多个 Put 一次入队，调用方可以在事务过程中多次使用 rs_putv。

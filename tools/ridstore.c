@@ -23,14 +23,23 @@
  * The marker binds the exact ordered byte stream, including active log length. */
 typedef struct {
     uint64_t bytes, files;
-    uint32_t crc;
+    uint64_t hash;
 } image;
+
+/* FNV-1a avoids the fixed CRC32C residue of checksummed headers and
+ * application pages. This detects accidental mixups, not forgery. */
+static void digest(image *info, const void *data, size_t n) {
+    const uint8_t *p = data;
+    while (n--)
+        info->hash = (info->hash ^ *p++) * UINT64_C(1099511628211);
+}
+
 static rs_result one(int src, int dest, const char *name, image *info) {
     if (!info) {
         unlinkat(dest, name, 0);
         return RS_OK;
     }
-    int in = openat(src, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int in = openat(src, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (in < 0)
         return RS_IO;
     struct stat st;
@@ -41,7 +50,12 @@ static rs_result one(int src, int dest, const char *name, image *info) {
         if (out < 0)
             e = RS_IO;
     }
-    uint8_t buf[65536], pair[16];
+    uint8_t buf[65536];
+    if (!e) {
+        digest(info, name, strlen(name) + 1);
+        rsi_set64(buf, (uint64_t)st.st_size);
+        digest(info, buf, 8);
+    }
     for (off_t off = 0; !e && off < st.st_size;) {
         size_t n = st.st_size - off > (off_t)sizeof buf ? sizeof buf : (size_t)(st.st_size - off);
         e = rsi_transfer(in, buf, n, off, false);
@@ -49,10 +63,7 @@ static rs_result one(int src, int dest, const char *name, image *info) {
             e = rsi_transfer(out, buf, n, off, true);
         if (e)
             break;
-        rsi_set32(pair, info->crc);
-        rsi_set32(pair + 4, rsi_crc(buf, n));
-        rsi_set64(pair + 8, (uint64_t)(st.st_size - off));
-        info->crc = rsi_crc(pair, sizeof pair);
+        digest(info, buf, n);
         info->bytes += n;
         off += n;
     }
@@ -67,6 +78,8 @@ static rs_result one(int src, int dest, const char *name, image *info) {
     return e;
 }
 static rs_result files(rs_store *s, int dest, image *info) {
+    if (info)
+        *info = (image){.hash = UINT64_C(14695981039346656037)};
     rs_result e = one(s->dir, dest, "CURRENT", info);
     char name[32];
     for (uint32_t i = 0; !e && i < s->segments.count; i++) {
@@ -86,23 +99,35 @@ static rs_result files(rs_store *s, int dest, image *info) {
 #endif
     return e;
 }
-static rs_result marker(int dir, const image *info, bool write_mode) {
-    uint8_t want[32] = "RIDBAK01", got[32];
+static rs_result marker(int dir, const uint8_t uuid[16], const image *info, bool write_mode) {
+    uint8_t want[48] = "RIDBAK02", got[48];
     rsi_set64(want + 8, info->files);
     rsi_set64(want + 16, info->bytes);
-    rsi_set32(want + 24, info->crc);
-    rsi_set32(want + 28, rsi_crc(want, 28));
-    int fd = openat(dir, "BACKUP",
-                    O_NOFOLLOW | O_CLOEXEC | (write_mode ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY),
-                    0600);
+    rsi_set64(want + 24, info->hash);
+    memcpy(want + 32, uuid, 16);
+    int mode = write_mode ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY;
+    int fd = openat(dir, "BACKUP", O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | mode, 0600);
     if (fd < 0)
         return RS_IO;
-    rs_result e = rsi_transfer(fd, write_mode ? want : got, sizeof want, 0, write_mode);
     struct stat st;
+    rs_result e = RS_OK;
+    if (!write_mode) {
+        if (fstat(fd, &st))
+            e = RS_IO;
+        else if (!S_ISREG(st.st_mode))
+            e = RS_CORRUPT;
+        else if (st.st_size == 32) {
+            e = rsi_transfer(fd, got, 8, 0, false);
+            if (!e)
+                e = !memcmp(got, "RIDBAK01", 8) ? RS_INCOMPATIBLE : RS_CORRUPT;
+        } else if (st.st_size != sizeof want)
+            e = RS_CORRUPT;
+    }
+    if (!e)
+        e = rsi_transfer(fd, write_mode ? want : got, sizeof want, 0, write_mode);
     if (!e && write_mode)
         e = rsi_flush(fd);
-    if (!e && !write_mode &&
-        (fstat(fd, &st) || st.st_size != sizeof want || memcmp(want, got, sizeof want)))
+    if (!e && !write_mode && memcmp(want, got, sizeof want))
         e = RS_CORRUPT;
     if (close(fd) && !e)
         e = RS_IO;
@@ -151,9 +176,9 @@ static rs_result copy_db(rs_store *s, const char *src, const char *dest, bool re
     }
     rs_result e = files(s, dir, info);
     if (!e && restore)
-        e = marker(s->dir, info, false);
+        e = marker(s->dir, s->format.uuid, info, false);
     if (!e && !restore)
-        e = marker(dir, info, true);
+        e = marker(dir, s->format.uuid, info, true);
     if (!e)
         e = rsi_flush(dir);
     rs_store *check = NULL;
@@ -163,10 +188,10 @@ static rs_result copy_db(rs_store *s, const char *src, const char *dest, bool re
     if (!e)
         e = files(check, -1, &actual);
     if (!e &&
-        (actual.bytes != info->bytes || actual.files != info->files || actual.crc != info->crc))
+        (actual.bytes != info->bytes || actual.files != info->files || actual.hash != info->hash))
         e = RS_CORRUPT;
     if (!e && !restore)
-        e = marker(dir, &actual, false);
+        e = marker(dir, check->format.uuid, &actual, false);
     int up = openat(dir, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (up < 0 && !e)
         e = RS_IO;
@@ -212,13 +237,13 @@ int main(int argc, char **argv) {
         else {
             e = files(s, -1, &info);
             if (!e && artifact)
-                e = marker(s->dir, &info, false);
+                e = marker(s->dir, s->format.uuid, &info, false);
         }
         if (!e)
             printf("backend=%s generation=%" PRIu64 " commit_seq=%" PRIu64 " covered_seq=%" PRIu64
-                   " segments=%u pages=%u files=%" PRIu64 " bytes=%" PRIu64 " crc=%08x\n",
+                   " segments=%u pages=%u files=%" PRIu64 " bytes=%" PRIu64 " fnv1a64=%016" PRIx64 "\n",
                    RSI_FORMAT_TAG, s->index.base.generation, s->index.seq, s->index.base.covered,
-                   s->segments.count, s->index.base.pages, info.files, info.bytes, info.crc);
+                   s->segments.count, s->index.base.pages, info.files, info.bytes, info.hash);
         rsi_audit_close(s);
     }
     if (e)
