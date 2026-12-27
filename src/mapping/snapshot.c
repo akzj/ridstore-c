@@ -38,8 +38,8 @@ static rs_result read_page(const backend_state *base, uint32_t i, uint8_t *p) {
     rs_result e = rsi_transfer(base->fd, p, PAGE, PREFIX + (off_t)i * PAGE, false);
     return e ? e : validate_page(base, i, p, true);
 }
-static entry at(uint8_t *page, uint32_t i) {
-    uint8_t *p = page + 16 + i * 16;
+static entry at(const uint8_t *page, uint32_t i) {
+    const uint8_t *p = page + 16 + i * 16;
     return (entry){rsi_u64(p), rsi_u64(p + 8)};
 }
 
@@ -96,6 +96,31 @@ rs_result rsi_backend_open(mapping *s, visit_ref visit, void *ctx) {
     return s->base.live == rsi_u64(h + 40) ? RS_OK : RS_CORRUPT;
 }
 
+static rs_result lookup_page(const uint8_t *p, bool dense, uint64_t offset, uint64_t id,
+                             uint64_t *addr) {
+    if (dense) {
+        entry v = at(p, offset % ITEMS);
+        if (v.id != id)
+            return RS_CORRUPT;
+        *addr = v.addr;
+        return RS_OK;
+    }
+    uint32_t lo = 0, hi = rsi_u32(p + 8);
+    while (lo < hi) {
+        uint32_t m = (lo + hi) / 2;
+        entry v = at(p, m);
+        if (v.id == id) {
+            *addr = v.addr;
+            break;
+        }
+        if (v.id < id)
+            lo = m + 1;
+        else
+            hi = m;
+    }
+    return RS_OK;
+}
+
 rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *addr) {
     *addr = 0;
     if (!base->pages || id > base->last_id || id < base->first[0])
@@ -121,35 +146,19 @@ rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *a
      * retry. Only a published root may populate or consult the cache. */
     mapping *owner = base->owner;
     bool cached = owner && base == &owner->base && owner->cache;
-    if (!cached || !rsi_cache_get(owner, base->generation, page, p)) {
-        rs_test_point("snapshot-lookup-page");
-        rs_result e = read_page(base, page, p);
-        if (e)
-            return e;
-        if (cached)
-            rsi_cache_put(owner, base->generation, page, p);
+    page_view view;
+    if (cached && rsi_cache_acquire(owner, base->generation, page, &view)) {
+        rs_result e = lookup_page(view.data, dense, offset, id, addr);
+        rsi_cache_release(owner, view);
+        return e;
     }
-    if (dense) {
-        entry v = at(p, offset % ITEMS);
-        if (v.id != id)
-            return RS_CORRUPT;
-        *addr = v.addr;
-        return RS_OK;
-    }
-    uint32_t lo = 0, hi = rsi_u32(p + 8);
-    while (lo < hi) {
-        uint32_t m = (lo + hi) / 2;
-        entry v = at(p, m);
-        if (v.id == id) {
-            *addr = v.addr;
-            break;
-        }
-        if (v.id < id)
-            lo = m + 1;
-        else
-            hi = m;
-    }
-    return RS_OK;
+    rs_test_point("snapshot-lookup-page");
+    rs_result e = read_page(base, page, p);
+    if (e)
+        return e;
+    if (cached)
+        rsi_cache_put(owner, base->generation, page, p);
+    return lookup_page(p, dense, offset, id, addr);
 }
 
 typedef struct {

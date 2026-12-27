@@ -50,7 +50,7 @@ static uint32_t locate(const run *r, uint64_t key) {
     }
     return lower(r, key);
 }
-static rs_result leaf(const run_set *set, uint64_t key, uint8_t *p, bool point) {
+static const run *find_leaf(const run_set *set, uint64_t key, uint32_t *page) {
     for (unsigned i = 0; set && i < set->n + set->partial; i++) {
         const run *r = &set->files[i];
         uint32_t j = locate(r, key);
@@ -58,10 +58,20 @@ static rs_result leaf(const run_set *set, uint64_t key, uint8_t *p, bool point) 
             j--;
         if (j >= r->pages || key - r->index[j].key > r->index[j].extra)
             continue;
+        *page = j;
+        return r;
+    }
+    return NULL;
+}
+/* Builders need an entire writable leaf, even when its source is packed. */
+static rs_result leaf(const run_set *set, uint64_t key, uint8_t *p) {
+    uint32_t j;
+    const run *r = find_leaf(set, key, &j);
+    if (r) {
         if (!r->index[j].extra)
-            return point ? point_block(r, j, p) : read_block(r, j, p);
+            return read_block(r, j, p);
         uint8_t packed[PAGE];
-        rs_result e = point ? point_block(r, j, packed) : read_block(r, j, packed);
+        rs_result e = read_block(r, j, packed);
         if (e)
             return e;
         memset(p, 0, PAGE);
@@ -79,16 +89,41 @@ static rs_result leaf(const run_set *set, uint64_t key, uint8_t *p, bool point) 
     rsi_set32(p + 8, FANOUT);
     return RS_OK;
 }
-rs_result rsi_backend_lookup(const backend_state *b, uint64_t id, uint64_t *addr) {
-    if (!b->set || id > b->reserved_rid) {
-        *addr = 0;
-        return RS_OK;
+static uint64_t lookup_page(const uint8_t *p, uint64_t id, bool packed) {
+    if (!packed)
+        return rsi_u64(p + 16 + 8 * slot(id));
+    uint32_t lo = 0, hi = rsi_u32(p + 8) & 65535;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const uint8_t *pair = p + 16 + 16 * mid;
+        uint64_t key = rsi_u64(pair);
+        if (key == id)
+            return rsi_u64(pair + 8);
+        if (key < id)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
-    uint8_t p[PAGE];
-    rs_result e = leaf(b->set, prefix(id), p, true);
-    if (!e)
-        *addr = rsi_u64(address(p, slot(id)));
-    return e;
+    /* Even an empty prefix in this leaf masks all older versions. */
+    return 0;
+}
+rs_result rsi_backend_lookup(const backend_state *b, uint64_t id, uint64_t *addr) {
+    *addr = 0;
+    if (!b->set || id > b->reserved_rid)
+        return RS_OK;
+    uint32_t j;
+    const run *r = find_leaf(b->set, prefix(id), &j);
+    if (!r)
+        return RS_OK;
+    uint8_t buf[PAGE];
+    page_view view;
+    rs_result e = point_block(r, j, buf, &view);
+    if (e)
+        return e;
+    *addr = lookup_page(view.data, id, r->index[j].extra != 0);
+    if (view.slot)
+        rsi_cache_release(r->owner, view);
+    return RS_OK;
 }
 /* Pack only consecutive complete sparse leaves. Even empty prefixes
  * explicitly shadow older generations within the covered interval. */
@@ -157,7 +192,7 @@ static rs_result walk(const run_set *set, const entry *delta, size_t n, run_writ
         if (key == UINT64_MAX)
             return flush_sparse(w, &a);
         uint8_t p[PAGE];
-        rs_result e = leaf(set, key, p, false);
+        rs_result e = leaf(set, key, p);
         if (e)
             return e;
         for (unsigned i = 0; set && i < set->n; i++) {
@@ -198,7 +233,7 @@ rs_result rsi_run_build(const backend_input *in, const entry *delta, run_writer 
     for (size_t i = 0; i < n;) {
         uint64_t key = prefix(delta[i].id);
         uint8_t p[PAGE];
-        rs_result e = leaf(in->base->set, key, p, false);
+        rs_result e = leaf(in->base->set, key, p);
         if (e)
             return e;
         do {

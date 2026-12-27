@@ -54,6 +54,32 @@ void rsi_filter_add(run *r, uint32_t page, const uint8_t *p) {
         bloom(r->filters + page * WORDS, at(p, i).id, true);
 }
 
+/* Return true for a tombstone as well. Only a missing key can fall
+ * through to older runs. */
+static bool lookup_page(const uint8_t *p, uint64_t id, uint64_t *addr) {
+    uint32_t lo = 0, hi = count(p);
+    if (rsi_u32(p + 8) & DENSE) {
+        uint64_t off = id - rsi_u64(p);
+        if (off >= hi)
+            return false;
+        *addr = at(p, (uint32_t)off).addr;
+        return true;
+    }
+    while (lo < hi) {
+        uint32_t m = lo + (hi - lo) / 2;
+        entry v = at(p, m);
+        if (v.id == id) {
+            *addr = v.addr;
+            return true;
+        }
+        if (v.id < id)
+            lo = m + 1;
+        else
+            hi = m;
+    }
+    return false;
+}
+
 rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *addr) {
     const run_set *set = base->set;
     *addr = 0;
@@ -66,30 +92,16 @@ rs_result rsi_backend_lookup(const backend_state *base, uint64_t id, uint64_t *a
             i--;
         if (r->filters && !bloom(r->filters + i * WORDS, id, false))
             continue;
-        uint8_t p[PAGE];
-        rs_result e = point_block(r, i, p);
+        uint8_t buf[PAGE];
+        page_view view;
+        rs_result e = point_block(r, i, buf, &view);
         if (e)
             return e;
-        uint32_t lo = 0, hi = count(p);
-        if (rsi_u32(p + 8) & DENSE) {
-            uint64_t off = id - rsi_u64(p);
-            if (off >= hi)
-                continue;
-            *addr = at(p, (uint32_t)off).addr;
+        bool found = lookup_page(view.data, id, addr);
+        if (view.slot)
+            rsi_cache_release(r->owner, view);
+        if (found)
             return RS_OK;
-        }
-        while (lo < hi) {
-            uint32_t m = lo + (hi - lo) / 2;
-            entry v = at(p, m);
-            if (v.id == id) {
-                *addr = v.addr;
-                return RS_OK;
-            }
-            if (v.id < id)
-                lo = m + 1;
-            else
-                hi = m;
-        }
     }
     return RS_OK;
 }

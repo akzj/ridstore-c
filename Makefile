@@ -313,7 +313,7 @@ check: writer-smoke
 $(OUT)/mapping-matrix: tests/mapping_matrix.c $(MAP_SRC) $(HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DRS_TESTING $(MAP_SRC) $< -o $@
 mapping-matrix: $(OUT)/mapping-matrix
-	@python3 tools/mapping_matrix.py ./$< $(MAP_ARGS)
+	@python3 tools/mapping_matrix.py "$(abspath $<)" $(MAP_ARGS)
 mapping-smoke: $(OUT)/mapping-matrix
-	@python3 tools/mapping_matrix.py ./$< --records 8192 --ops 4096 --threads 1 4 --cache 0 1 --write 0 10 50 100 >/dev/null
+	@python3 tools/mapping_matrix.py "$(abspath $<)" --records 8192 --ops 4096 --threads 1 4 --cache 0 1 --write 0 10 50 100 >/dev/null
 check: mapping-smoke

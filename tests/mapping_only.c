@@ -67,6 +67,34 @@ static rs_result audit(void *ctx, uint64_t id, uint64_t addr) {
     (*seen)++;
     return RS_OK;
 }
+/* One slot forces collisions. No fill may overwrite a borrowed page,
+ * even if a competing point lookup bypasses the busy slot. */
+static void borrowed_page(int dir) {
+    memory_budget budget = {.limit = 16384};
+    mapping m;
+    rsi_mapping_init(&m, dir, uuid, &budget);
+    rsi_cache_init(&m, 2 * PAGE);
+    CHECK(m.cache_slots == 1);
+    uint8_t data[PAGE] = {1};
+    rsi_cache_put(&m, 1, 0, data);
+    page_view held, other;
+    CHECK(rsi_cache_acquire(&m, 1, 0, &held));
+    CHECK(!rsi_cache_acquire(&m, 1, 0, &other));
+    data[0] = 2;
+    rsi_cache_put(&m, 2, 0, data);
+    CHECK(held.data[0] == 1);
+    rsi_cache_release(&m, held);
+    CHECK(!rsi_cache_acquire(&m, 2, 0, &other));
+    rsi_cache_put(&m, 2, 0, data);
+    CHECK(!rsi_cache_acquire(&m, 1, 0, &other));
+    CHECK(rsi_cache_acquire(&m, 2, 0, &other));
+    CHECK(other.data[0] == 2);
+    rsi_cache_release(&m, other);
+    CHECK(atomic_load(&m.mapping_hits) == 2 && atomic_load(&m.mapping_misses) == 3);
+    rsi_mapping_destroy(&m);
+    CHECK(!atomic_load(&budget.bytes));
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 3);
     char *end;
@@ -74,6 +102,7 @@ int main(int argc, char **argv) {
     CHECK(!*end && count >= 4096 && count <= 100000000);
     int dir = open(argv[1], O_RDONLY | O_DIRECTORY);
     CHECK(dir >= 0);
+    borrowed_page(dir);
     memory_budget budget = {.limit = 1};
     mapping m;
     rsi_mapping_init(&m, dir, uuid, &budget);

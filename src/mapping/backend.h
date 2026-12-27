@@ -24,7 +24,14 @@ static inline uint64_t rsi_backend_bytes(const backend_state *base, uint64_t cha
 }
 void rsi_cache_init(mapping *s, size_t bytes);
 /* Only immutable, validated pages may enter the point lookup cache. */
-bool rsi_cache_get(mapping *s, uint64_t gen, uint32_t page, uint8_t *buf);
+/* A hit borrows an exclusive slot for one bounded in-memory lookup.
+ * Consume it before releasing the pinned root or performing other I/O. */
+typedef struct {
+    const uint8_t *data;
+    struct cache_page *slot;
+} page_view;
+bool rsi_cache_acquire(mapping *s, uint64_t gen, uint32_t page, page_view *view);
+void rsi_cache_release(mapping *s, page_view view);
 void rsi_cache_put(mapping *s, uint64_t gen, uint32_t page, const uint8_t *buf);
 void rsi_backend_name(char path[32], uint64_t generation);
 rs_result rsi_backend_open(mapping *s, visit_ref visit, void *ctx);

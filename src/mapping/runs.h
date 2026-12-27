@@ -50,10 +50,11 @@ static inline rs_result read_block(const run *r, uint32_t i, uint8_t *buf) {
         return RS_CORRUPT;
     return RS_OK;
 }
-static inline rs_result point_block(const run *r, uint32_t i, uint8_t *buf) {
+static inline rs_result point_block(const run *r, uint32_t i, uint8_t *buf, page_view *view) {
+    *view = (page_view){.data = buf};
     if (!r->owner->cache)
         return read_block(r, i, buf);
-    if (rsi_cache_get(r->owner, r->gen, i, buf))
+    if (rsi_cache_acquire(r->owner, r->gen, i, view))
         return RS_OK;
     rs_result e = read_block(r, i, buf);
     if (!e)
