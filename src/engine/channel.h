@@ -21,12 +21,14 @@ typedef enum {
  * possibly across many drains. All other input lives inside the ring. */
 typedef struct reply {
     struct reply *next;
+    pthread_mutex_t mutex;
     pthread_cond_t ready;
     bool done;
     rs_result rc;
     rs_batch *batch;
     uint64_t value;
 } reply;
+#define REPLY_INIT {.mutex = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER}
 
 typedef struct {
     rs_batch *batch;
@@ -66,9 +68,8 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload);
 /* Start with a zeroed view. Each advance returns the previous range and
  * replies before waiting for and taking the next snapshot under one lock. */
 bool rsi_channel_advance(rs_store *s, channel_view *view, const struct timespec *deadline);
-/* The locked variant requires control. Both consume the entire chain. */
-void rsi_channel_notify_locked(reply *acks);
-void rsi_channel_notify(rs_store *s, reply *acks);
+/* Consumes the entire chain. Each caller may return immediately. */
+void rsi_channel_notify(reply *acks);
 /* Invalidate the consumed prefix, retaining all replies and the unread suffix. */
 void rsi_channel_reclaim(rs_store *s, channel_view *view);
 /* The hint only controls early reuse. A missed waiter is always notified

@@ -59,7 +59,7 @@ reply *rsi_publication_collect(rs_store *s, flush_result f) {
 /* Fences and errors have to settle replies inside the current drain. */
 static void settle(rs_store *s) {
     flush_result result = rsi_flusher_collect(s);
-    rsi_channel_notify(s, rsi_publication_collect(s, result));
+    rsi_channel_notify(rsi_publication_collect(s, result));
 }
 
 void rsi_publication_submit(rs_store *s) {
@@ -121,8 +121,8 @@ static void try_publish(rs_store *s) {
     reply *ready = rsi_publication_collect(s, result);
     s->writer.idle_published_batches += s->writer.synced_batches - before;
     pthread_rwlock_unlock(&s->lock);
+    rsi_channel_notify(ready);
     pthread_mutex_lock(&s->control);
-    rsi_channel_notify_locked(ready);
 }
 
 void *rsi_sync_main(void *arg) {

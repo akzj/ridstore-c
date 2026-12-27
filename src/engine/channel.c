@@ -127,14 +127,17 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
         if (w->queued == 1)
             pthread_cond_signal(&w->ready);
     }
-    rs_result rc = RS_OK;
-    if (req.ack) {
-        while (!req.ack->done)
-            pthread_cond_wait(&req.ack->ready, &s->control);
-        rc = req.ack->rc;
-    }
     pthread_mutex_unlock(&s->control);
-    return rc;
+    reply *ack = req.ack;
+    if (!ack)
+        return RS_OK;
+    rs_test_point("reply-before-wait");
+    /* The notifier may already have completed before this lock. */
+    pthread_mutex_lock(&ack->mutex);
+    while (!ack->done)
+        pthread_cond_wait(&ack->ready, &ack->mutex);
+    pthread_mutex_unlock(&ack->mutex);
+    return ack->rc;
 }
 
 /* Walk the frozen extent without reading a moving producer tail. */
@@ -151,19 +154,18 @@ const request *rsi_channel_next(channel_view *v) {
     return j;
 }
 
-/* Each reply lives on a caller's stack. Forget the list before any
- * caller can regain control and destroy its condition variable. */
-void rsi_channel_notify_locked(reply *acks) {
-    for (reply *ack = acks; ack; ack = ack->next) {
+/* A reply lives on its caller's stack. Read next before handing it
+ * back. After unlock even the storage for the mutex may be gone. */
+void rsi_channel_notify(reply *acks) {
+    while (acks) {
+        reply *ack = acks;
+        acks = ack->next;
+        pthread_mutex_lock(&ack->mutex);
         ack->done = true;
         pthread_cond_signal(&ack->ready);
+        pthread_mutex_unlock(&ack->mutex);
+        rs_test_point("reply-released");
     }
-}
-
-void rsi_channel_notify(rs_store *s, reply *acks) {
-    pthread_mutex_lock(&s->control);
-    rsi_channel_notify_locked(acks);
-    pthread_mutex_unlock(&s->control);
 }
 
 /* Return only bytes whose last use is complete. The view keeps its
@@ -208,11 +210,12 @@ void rsi_channel_reclaim(rs_store *s, channel_view *view) {
 }
 
 static void release_locked(writer_state *w, channel_view *view) {
-    rsi_channel_notify_locked(view->acks);
+    reply *acks = view->acks;
     view->acks = NULL;
     assert(view->used == view->available);
     if (view->used)
         retire_locked(w, view);
+    rsi_channel_notify(acks);
 }
 
 /* False means shutdown. An empty view means the append timer expired or a sync completed. */
@@ -254,10 +257,11 @@ void rsi_channel_release(rs_store *s, channel_view *view) {
  * No pointer into a caller's stack is retained by an asynchronous request. */
 rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch **out,
                            uint64_t *value) {
-    reply ack = {.ready = PTHREAD_COND_INITIALIZER};
+    reply ack = REPLY_INIT;
     req.ack = &ack;
     rs_result e = rsi_channel_send(s, req, data);
     pthread_cond_destroy(&ack.ready);
+    pthread_mutex_destroy(&ack.mutex);
     if (out)
         *out = ack.batch;
     if (!e && value)

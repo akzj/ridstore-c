@@ -127,7 +127,7 @@ void *rsi_writer_main(void *arg) {
             /* With more work, reply before it can delay the prior commits.
              * Otherwise unlock state and notify while returning to sleep. */
             if (view.available || s->log.buffered)
-                rsi_channel_notify(s, ready);
+                rsi_channel_notify(ready);
             else
                 view.acks = ready;
         }

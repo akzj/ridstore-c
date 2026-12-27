@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 static _Thread_local unsigned copy_id;
+static atomic_bool test_replies;
+static atomic_uint before_wait, released, returned;
 static atomic_bool copying[10], hold_copy[10];
 static _Thread_local bool cold_reader, writer_thread;
 static atomic_bool pause_lookup, in_lookup, fail_lookup, stop_build, frozen;
@@ -30,6 +32,16 @@ static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (test_replies && !strcmp(where, "reply-before-wait")) {
+        unsigned turn = ++before_wait;
+        while (released < turn)
+            tick();
+    }
+    if (test_replies && !strcmp(where, "reply-released")) {
+        unsigned turn = ++released;
+        while (returned < turn)
+            tick();
+    }
     if (pause_reclaim && !strcmp(where, "channel-reclaimed")) {
         reclaimed = true;
         while (pause_reclaim)
@@ -1225,7 +1237,7 @@ static void retire_wrapped(rs_store *s, bool cross) {
     for (unsigned i = 7; i <= 9; i++)
         send_large(s, i);
     assert(rsi_channel_advance(s, &v, NULL));
-    reply ack = {.ready = PTHREAD_COND_INITIALIZER};
+    reply ack = REPLY_INIT;
     v.acks = &ack;
     check_large(&v, 4);
     rsi_channel_reclaim(s, &v);
@@ -1250,11 +1262,47 @@ static void retire_wrapped(rs_store *s, bool cross) {
     assert(!rsi_channel_next(&v));
     assert(rsi_channel_advance(s, &v, NULL));
     assert(ack.done && !v.acks && !pthread_cond_destroy(&ack.ready));
+    assert(!pthread_mutex_destroy(&ack.mutex));
     for (unsigned i = 10; i <= 13; i++)
         check_large(&v, i);
     rsi_channel_release(s, &v);
     assert(!s->writer.queued && !s->writer.queued_bytes);
     rsi_channel_destroy(s);
+}
+
+/* Force notification before either caller starts waiting. The notifier
+ * keeps control while each caller returns and destroys its stack reply,
+ * including the head of the chain before notification of its successor. */
+static void *early_reply_caller(void *arg) {
+    uint64_t value;
+    assert(!rsi_channel_call(arg, (request){.op = SUBMIT}, NULL, NULL, &value));
+    assert(value == returned + 1);
+    returned++;
+    return NULL;
+}
+
+static void early_replies(rs_store *s) {
+    test_replies = true;
+    pthread_t callers[2];
+    for (unsigned i = 0; i < 2; i++) {
+        assert(!pthread_create(&callers[i], NULL, early_reply_caller, s));
+        while (before_wait < i + 1)
+            tick();
+    }
+    channel_view view = {0};
+    assert(rsi_channel_advance(s, &view, NULL));
+    reply *first = rsi_channel_next(&view)->ack;
+    reply *second = rsi_channel_next(&view)->ack;
+    first->value = 1;
+    second->value = 2;
+    first->next = second;
+    view.acks = first;
+    assert(!rsi_channel_next(&view));
+    rsi_channel_release(s, &view);
+    for (unsigned i = 0; i < 2; i++)
+        assert(!pthread_join(callers[i], NULL));
+    assert(returned == 2 && !s->writer.queued);
+    test_replies = false;
 }
 
 /* Drive the single consumer manually. Hold a view while producers append
@@ -1273,6 +1321,7 @@ static void ring_test(void) {
     const size_t slot = (size_t)rsi_request_bytes(1);
     s.options.queue_bytes = slot * 4 + 3;
     assert(!rsi_channel_init(&s));
+    early_replies(&s);
     /* A completion alone must make progress. A second completion racing
      * a queued request must survive retirement of the first view. */
     channel_view v = {0};
@@ -1280,7 +1329,7 @@ static void ring_test(void) {
     s.flusher.completion = true;
     assert(rsi_channel_advance(&s, &v, NULL));
     assert(!v.available && v.completion && v.result.durable == 10 && !s.flusher.completion);
-    reply ack = {.ready = PTHREAD_COND_INITIALIZER};
+    reply ack = REPLY_INIT;
     v.acks = &ack;
     s.flusher.durable = 20;
     s.flusher.completion = true;
@@ -1289,6 +1338,7 @@ static void ring_test(void) {
     assert(rsi_channel_advance(&s, &v, NULL));
     assert(ack.done && !v.acks && v.completion && v.result.durable == 20);
     assert(!pthread_cond_destroy(&ack.ready));
+    assert(!pthread_mutex_destroy(&ack.mutex));
     assert(!rsi_channel_send(&s, (request){.id = 4, .op = WRITE, .len = 1}, "y"));
     assert(s.writer.queued_bytes == slot * 4);
     for (unsigned i = 1; i <= 3; i++) {
