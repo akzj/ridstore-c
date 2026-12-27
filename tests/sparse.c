@@ -125,6 +125,74 @@ static void exercise(const char *path, uint32_t high, bool dense) {
     OK(rs_close(s));
     assert(!chdir(".."));
 }
+static void reject_image(const char *file, uint8_t *image, size_t size) {
+    raw(file, image, size);
+    rs_store *s;
+    assert(rs_verify(".") == RS_CORRUPT);
+    assert(rs_open(".", &s) == RS_CORRUPT && !s);
+    uint8_t after[512];
+    assert(load(file, after, sizeof after) == size && !memcmp(image, after, size));
+}
+
+/* Full headers here have valid CRCs. Their semantics contradict the
+ * recovered state even though the write stops before the frame ends. */
+static void short_tails(void) {
+    rs_store *s;
+    rs_batch *b;
+    uint64_t rid;
+    OK(rs_create("short", &s));
+    OK(rs_begin(s, &b));
+    OK(rs_allocate(b, &rid));
+    uint64_t bid = rs_batch_id(b);
+    OK(rs_abort(b));
+    uint64_t high = s->ids.bid_high, rid_high = s->ids.rid_high;
+    OK(rs_close(s));
+    assert(!chdir("short"));
+    uint8_t image[512], data[16] = {1};
+    const char *file = "seg-00000001";
+    size_t end = load(file, image, sizeof image);
+    /* Each prefix of the two actual reservations and the Abort must
+     * recover exactly up to the preceding complete record. */
+    assert(end == SEG_HEADER + 2 * HEADER + rsi_header_size(ABORT));
+    for (size_t cut = SEG_HEADER + 1; cut < end; cut++) {
+        raw(file, image, cut);
+        OK(rs_open(".", &s));
+        OK(rs_close(s));
+        size_t expected = SEG_HEADER + (cut - SEG_HEADER) / HEADER * HEADER;
+        uint8_t after[512];
+        assert(load(file, after, sizeof after) == expected && !memcmp(image, after, expected));
+    }
+    uint8_t *p = image + end;
+    uint64_t addr = rsi_address(1, (uint32_t)end);
+    rsi_set32(p, UINT32_MAX);
+    reject_image(file, image, end + 4);
+    rsi_set32(p, 16);
+    rsi_set32(p + 4, 99);
+    reject_image(file, image, end + 5);
+    rsi_set32(p + 4, ABORT);
+    reject_image(file, image, end + 8);
+    rsi_set32(p, 17);
+    rsi_set32(p + 4, COMMIT);
+    reject_image(file, image, end + 20);
+    record_payload payload = {.bytes = data};
+    rsi_encode(p, addr, (record){COMMIT, 16, bid + 1, 2}, payload);
+    reject_image(file, image, end + 25);
+    reject_image(file, image, end + HEADER);
+    rsi_encode(p, addr, (record){PUT, 1, high + 1, rid}, payload);
+    reject_image(file, image, end + 24);
+    rsi_encode(p, addr, (record){PUT, 1, bid + 1, rid_high + 1}, payload);
+    reject_image(file, image, end + HEADER);
+    rsi_encode(p, addr, (record){PUT, 1, bid + 1, rid}, payload);
+    p[HEADER] = 2; /* Complete corrupt value with missing alignment padding. */
+    reject_image(file, image, end + HEADER + 1);
+    p[HEADER] = 1;
+    raw(file, image, end + HEADER + 1);
+    OK(rs_open(".", &s));
+    OK(rs_close(s));
+    assert(load(file, image, sizeof image) == end);
+    assert(!chdir(".."));
+}
+
 static void seals(void) {
     rs_store *s;
     rs_batch *b;
@@ -144,7 +212,28 @@ static void seals(void) {
     const char *second = "seg-00000002", *third = "seg-00000003";
     uint8_t full[512], tail[512], buf[512];
     size_t n = load(second, full, sizeof full), m = load(third, tail, sizeof tail);
-    assert(n == 368 && m > 64);
+    assert(n == 368 && m == SEG_HEADER + HEADER + CHANGE_BYTES);
+    /* The Commit lives in segment 3, its Put in segment 2. Recompute
+     * both CRCs so these exercise replay's semantic checks. */
+    uint64_t addr = rsi_address(3, SEG_HEADER);
+    record commit;
+    OK(rsi_decode(tail + SEG_HEADER, addr, &commit));
+    assert(commit.type == COMMIT && commit.arg == 1);
+    for (unsigned i = 0; i < 5; i++) {
+        memcpy(buf, tail, m);
+        uint8_t *pair = buf + SEG_HEADER + HEADER;
+        record bad = commit;
+        switch (i) {
+        case 0: bad.arg++; break;
+        case 1: bad.batch++; break;
+        case 2: rsi_set64(pair, rid + 1); break;
+        case 3: rsi_set64(pair + 8, addr); break;
+        case 4: rsi_set64(pair + 8, rsi_address(2, 352)); break;
+        }
+        rsi_encode(buf + SEG_HEADER, addr, bad, (record_payload){.bytes = pair});
+        reject_image(third, buf, m);
+    }
+    raw(third, tail, m);
     for (size_t i = 352; i < n; i++) {
         full[i] ^= 1;
         raw(second, full, n);
@@ -155,6 +244,13 @@ static void seals(void) {
     raw(second, full, 352);
     assert(rs_open(".", &s) == RS_CORRUPT && !s);
     assert(load(third, buf, sizeof buf) == m && !memcmp(tail, buf, m));
+    /* A full segment cannot start another record. Even a short
+     * suffix must match the exact seal prefix before removing the orphan. */
+    raw(third, tail, SEG_HEADER);
+    full[360] ^= 1;
+    reject_image(second, full, 361);
+    full[360] ^= 1;
+    assert(load(third, buf, sizeof buf) == SEG_HEADER && !memcmp(tail, buf, SEG_HEADER));
     for (size_t i = 0; i < 16; i++) {
         raw(second, full, 352 + i);
         raw(third, tail, i == 0 ? 0 : 64);
@@ -182,8 +278,9 @@ static void seals(void) {
 int main(int argc, char **argv) {
     assert(argc == 2 && !chdir(argv[1]));
     alarm(20);
+    short_tails();
     seals();
     exercise("dense", 100, true);
     exercise("sparse", UINT32_MAX - 2, false);
-    puts("sparse PASS: migration, high IDs, malformed manifests and retirement");
+    puts("sparse PASS: short tails, cross-segment replay, migration, high IDs and retirement");
 }

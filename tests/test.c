@@ -261,7 +261,9 @@ static void integrity(void) {
     int fd = open("bad/seg-00000001", O_RDWR);
     assert(fd >= 0);
     off_t end = lseek(fd, 0, SEEK_END);
-    assert(end > 0 && pwrite(fd, "tail", 4, end) == 4);
+    uint8_t prefix[4];
+    rsi_set32(prefix, 1); /* First four bytes of a possible Put. */
+    assert(end > 0 && pwrite(fd, prefix, 4, end) == 4);
     close(fd);
     OK(rs_open("bad", &s));
     check(s, id, "X");

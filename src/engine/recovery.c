@@ -126,6 +126,63 @@ static rs_result check_orphan(rs_store *s, uint32_t id) {
     return e;
 }
 
+/* A short write may omit bytes, but cannot contradict fields already
+ * present. Only the final, unsealed segment can reach this check. */
+static rs_result check_short_tail(rs_store *s, uint64_t size) {
+    uint32_t off = s->log.end, id = s->log.seg;
+    uint64_t left = size - off;
+    uint8_t h[HEADER] = {0};
+    size_t n = left < sizeof h ? (size_t)left : sizeof h;
+    rs_result e = rsi_transfer(s->log.fd, h, n, off, false);
+    if (e)
+        return e;
+    if (n < SEAL_BYTES && !s->format.legacy_manifest && id != UINT32_MAX) {
+        uint8_t seal[SEAL_BYTES];
+        rsi_segment_seal(&s->format, id, off, seal);
+        if (!memcmp(h, seal, n))
+            return RS_OK;
+    }
+    /* Missing high bytes are zero for the smallest possible LE length.
+     * Until a type byte arrives any legal record may match. */
+    uint32_t len = rsi_u32(h);
+    if (n <= 4) {
+        for (uint32_t type = PUT; type <= RESERVE; type++)
+            if (rsi_log_fits(&s->format, off, type, len))
+                return RS_OK;
+        return RS_CORRUPT;
+    }
+    uint32_t type = rsi_u32(h + 4);
+    if (!rsi_log_fits(&s->format, off, type, len))
+        return RS_CORRUPT;
+    if (!len && rsi_u32(h + 8))
+        return RS_CORRUPT;
+    uint64_t batch = rsi_u64(h + 16);
+    if (type == RESERVE) {
+        if (n >= 24 && batch < s->ids.rid_high)
+            return RS_CORRUPT;
+    } else if (batch > s->ids.bid_high || (n >= 24 && !batch))
+        return RS_CORRUPT;
+    if (type == COMMIT && n > 24) {
+        uint8_t next[8];
+        rsi_set64(next, s->index.seq + 1);
+        if (s->index.seq == UINT64_MAX || memcmp(h + 24, next, n - 24))
+            return RS_CORRUPT;
+    }
+    if (type == PUT && rsi_u64(h + 24) > s->ids.rid_high)
+        return RS_CORRUPT;
+    /* scan already checked the CRC of any complete header. */
+    if (left < HEADER + (uint64_t)len)
+        return RS_OK;
+    /* Only alignment padding is missing. The complete payload must verify. */
+    log_frame frame = {.rec = {.type = type, .len = len}, .checksum = rsi_u32(h + 8)};
+    void *data = rsi_alloc(&s->budget, 1, len);
+    if (!data)
+        return RS_NOMEM;
+    e = rsi_log_payload(s->log.fd, rsi_address(id, off), &frame, data);
+    rsi_free(data);
+    return e;
+}
+
 static rs_result finish_tail(rs_store *s, uint32_t remaining, uint64_t size) {
     /* A complete suffix can disappear without leaving a malformed frame.
      * Check an independent caller watermark before any tail repair or cleanup. */
@@ -143,6 +200,9 @@ static rs_result finish_tail(rs_store *s, uint32_t remaining, uint64_t size) {
         return RS_OK;
     if (s->verify || (size > s->format.capacity && size - s->log.end >= SEAL_BYTES))
         return RS_CORRUPT;
+    rs_result e = check_short_tail(s, size);
+    if (e)
+        return e;
     return ftruncate(s->log.fd, s->log.end) ? RS_IO : RS_OK;
 }
 

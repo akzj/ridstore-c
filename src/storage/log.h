@@ -9,6 +9,8 @@ typedef struct {
     record rec;
     uint32_t span, checksum;
 } log_frame;
+/* Check the fields available before the full header and its CRC arrive. */
+bool rsi_log_fits(const store_format *fmt, uint32_t off, uint32_t type, uint32_t len);
 /* span=0 means physical short tail. Only active recovery may repair one. */
 rs_result rsi_log_frame(const store_format *format, int fd, uint64_t addr, uint32_t end,
                         log_frame *frame);

@@ -167,6 +167,17 @@ rs_result rsi_append(rs_store *s, record r, record_payload data, bool sync, uint
     return RS_OK;
 }
 
+bool rsi_log_fits(const store_format *fmt, uint32_t off, uint32_t type, uint32_t len) {
+    if (type < PUT || type > RESERVE || off > fmt->capacity ||
+        rsi_span(type, len) > fmt->capacity - off)
+        return false;
+    if (type == PUT)
+        return len <= fmt->max_value;
+    if (type == COMMIT)
+        return len && !(len % CHANGE_BYTES) && len / CHANGE_BYTES <= fmt->max_changes;
+    return !len;
+}
+
 /* Get may fetch a bounded payload prefix alongside the header. Scanners
  * request just the header and retain the same framing and CRC checks. */
 static rs_result read_frame(const store_format *fmt, int fd, uint64_t addr, uint32_t end,
@@ -191,8 +202,7 @@ static rs_result read_frame(const store_format *fmt, int fd, uint64_t addr, uint
         return e;
     uint32_t len = out->rec.len;
     uint64_t bytes = rsi_span(type, len);
-    if ((type == PUT && len > fmt->max_value) || (type == COMMIT && len / 16 > fmt->max_changes) ||
-        bytes > fmt->capacity - off)
+    if (!rsi_log_fits(fmt, off, type, len))
         return RS_CORRUPT;
     if (bytes <= left)
         out->span = (uint32_t)bytes;
