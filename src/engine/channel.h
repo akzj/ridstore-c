@@ -8,6 +8,7 @@ typedef enum {
     BEGIN_RELOCATION,
     ALLOCATE,
     WRITE,
+    WRITE_CRC, /* Internal ready form of WRITE. */
     DELETE_ID,
     EXPECT,
     MOVE,
@@ -30,7 +31,11 @@ typedef struct reply {
 typedef struct {
     rs_batch *batch;
     reply *ack;
-    uint64_t id, arg;
+    uint64_t id;
+    union {
+        uint64_t arg;
+        uint32_t payload_crc;
+    };
     uint32_t len;
     operation op;
 } request;

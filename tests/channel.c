@@ -1,5 +1,6 @@
 #include "ridstore.h"
 #include "engine/channel.h"
+#include "base/codec.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -1015,6 +1016,7 @@ static void check_large(channel_view *v, unsigned id) {
     const request *q = rsi_channel_next(v);
     assert(q && q->id == id && q->len == LARGE);
     const unsigned char *bytes = (const unsigned char *)(q + 1);
+    assert(q->op == WRITE_CRC && q->payload_crc == rsi_crc(bytes, LARGE));
     for (unsigned i = 0; i < LARGE; i++)
         assert(bytes[i] == id);
 }
@@ -1269,6 +1271,16 @@ static void ring_test(void) {
     rsi_channel_release(&s, &v);
     assert(!s.writer.queued_bytes);
     static uint8_t big[1u << 20];
+    const uint64_t old = UINT64_C(0x12345678abcdef01);
+    assert(!rsi_channel_send(&s, (request){.op = MOVE, .arg = old, .len = LARGE}, big));
+    assert(!rsi_channel_send(&s, (request){.op = WRITE, .len = LARGE - 1}, big));
+    assert(rsi_channel_advance(&s, &v, NULL));
+    q = rsi_channel_next(&v);
+    assert(q && q->op == MOVE && q->arg == old);
+    q = rsi_channel_next(&v);
+    assert(q && q->op == WRITE && q->len == LARGE - 1);
+    assert(!rsi_channel_next(&v));
+    rsi_channel_release(&s, &v);
     assert(!rsi_channel_send(&s, (request){.op = DELETE_ID, .id = 1}, NULL));
     assert(!rsi_channel_send(&s, (request){.op = WRITE, .len = sizeof big}, big));
     assert(!rsi_channel_send(&s, (request){.op = EXPECT}, NULL));
@@ -1276,7 +1288,7 @@ static void ring_test(void) {
     assert(rsi_channel_advance(&s, &v, NULL));
     for (unsigned i = 0; i < 3; i++) {
         q = rsi_channel_next(&v);
-        assert(q && q->op == (i == 0 ? DELETE_ID : i == 1 ? WRITE : EXPECT));
+        assert(q && q->op == (i == 0 ? DELETE_ID : i == 1 ? WRITE_CRC : EXPECT));
     }
     assert(!rsi_channel_next(&v));
     rsi_channel_release(&s, &v);

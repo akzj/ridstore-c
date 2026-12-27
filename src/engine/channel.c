@@ -1,4 +1,5 @@
 #include "engine/channel.h"
+#include "base/codec.h"
 #include "base/budget.h"
 #include <errno.h>
 #include <assert.h>
@@ -65,6 +66,14 @@ static void copy_unlocked(rs_store *s, request *slot, const void *payload, size_
     pthread_mutex_unlock(&s->control);
 
     copy_payload(slot, payload, len);
+    /* Only WRITE has a free argument. MOVE still needs the old address.
+     * Publish the checksum and bytes together when unlinking the marker. */
+    if (slot->op == WRITE) {
+        rs_test_point("enqueue-crc-start");
+        slot->payload_crc = rsi_crc(slot + 1, len);
+        rs_test_point("enqueue-crc-end");
+        slot->op = WRITE_CRC;
+    }
 
     rs_test_point("put-lock-start");
     pthread_mutex_lock(&s->control);

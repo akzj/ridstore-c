@@ -54,10 +54,10 @@ static uint32_t head_crc(const uint8_t *p, uint64_t addr) {
     return rsi_crc(tmp, 20 + n);
 }
 
-void rsi_encode(uint8_t *p, uint64_t addr, record r, const void *data) {
+void rsi_encode(uint8_t *p, uint64_t addr, record r, record_payload data) {
     rsi_set32(p, r.len);
     rsi_set32(p + 4, r.type);
-    rsi_set32(p + 8, rsi_crc(data, r.len));
+    rsi_set32(p + 8, data.crc ? *data.crc : rsi_crc(data.bytes, r.len));
     rsi_set64(p + 16, r.batch);
     if (r.type != ABORT)
         rsi_set64(p + 24, r.arg);

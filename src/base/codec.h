@@ -8,6 +8,11 @@ typedef struct {
     uint32_t type, len;
     uint64_t batch, arg;
 } record;
+/* Borrowed until append returns. A NULL checksum requests local CRC32C. */
+typedef struct {
+    const void *bytes;
+    const uint32_t *crc;
+} record_payload;
 static inline uint64_t rsi_address(uint32_t segment, uint32_t offset) {
     return ((uint64_t)segment << 32) | offset;
 }
@@ -22,6 +27,6 @@ uint64_t rsi_u64(const uint8_t *p);
 void rsi_set32(uint8_t *p, uint32_t v);
 void rsi_set64(uint8_t *p, uint64_t v);
 uint32_t rsi_crc(const void *data, size_t n);
-void rsi_encode(uint8_t *p, uint64_t addr, record r, const void *data);
+void rsi_encode(uint8_t *p, uint64_t addr, record r, record_payload data);
 rs_result rsi_decode(const uint8_t *p, uint64_t addr, record *r);
 #endif

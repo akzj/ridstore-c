@@ -200,9 +200,9 @@ rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first) {
         b->items[b->count++] = (mutation){.allocated = true, .change.id = *first + i};
     return RS_OK;
 }
-static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, bool del,
+static rs_result change(rs_batch *b, uint64_t id, record_payload data, size_t len, bool del,
                         space_sample *sample) {
-    if (!b || !id || (len && !data))
+    if (!b || !id || (len && !data.bytes))
         return RS_INVALID;
     rs_store *s = b->s;
     if (s->failed)
@@ -249,12 +249,12 @@ static rs_result change(rs_batch *b, uint64_t id, const void *data, size_t len, 
     m->change.addr = a;
     return RS_OK;
 }
-rs_result rsi_batch_put(rs_batch *b, uint64_t id, const void *p, size_t n,
+rs_result rsi_batch_put(rs_batch *b, uint64_t id, record_payload p, size_t n,
                         struct space_sample *sample) {
     return change(b, id, p, n, false, sample);
 }
 rs_result rsi_batch_delete(rs_batch *b, uint64_t id) {
-    return change(b, id, NULL, 0, true, NULL);
+    return change(b, id, (record_payload){0}, 0, true, NULL);
 }
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t a) {
     size_t k = lookup(b->s, &b->guards, b->conditions, sizeof(entry), b->checks, id);
@@ -318,7 +318,7 @@ void rsi_batch_finish(rs_batch *b, rs_result result) {
 rs_result rsi_batch_abort(rs_batch *b) {
     if (!b)
         return RS_INVALID;
-    rs_result e = rsi_append(b->s, (record){ABORT, 0, b->id, 0}, NULL, false, NULL);
+    rs_result e = rsi_append(b->s, (record){ABORT, 0, b->id, 0}, (record_payload){0}, false, NULL);
     rsi_remember(b->s, b->id, 0);
     recycle(b);
     return e;

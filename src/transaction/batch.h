@@ -1,6 +1,6 @@
 #ifndef RIDSTORE_PRIVATE_BATCH_H
 #define RIDSTORE_PRIVATE_BATCH_H
-#include "ridstore.h"
+#include "base/codec.h"
 #include <stdbool.h>
 
 struct space_sample;
@@ -17,7 +17,7 @@ void rsi_batch_dispose(rs_store *s);
 bool rsi_batch_try_begin(rs_store *s, rs_batch **out);
 rs_result rsi_batch_begin(rs_store *s, rs_batch **out, bool relocation);
 rs_result rsi_batch_allocate(rs_batch *b, uint32_t count, uint64_t *first);
-rs_result rsi_batch_put(rs_batch *b, uint64_t id, const void *p, size_t n,
+rs_result rsi_batch_put(rs_batch *b, uint64_t id, record_payload p, size_t n,
                         struct space_sample *sample);
 rs_result rsi_batch_delete(rs_batch *b, uint64_t id);
 rs_result rsi_batch_expect(rs_batch *b, uint64_t id, uint64_t expected);

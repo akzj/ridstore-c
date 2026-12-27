@@ -129,7 +129,7 @@ rs_result rsi_commit_stage(rs_store *s, const commit_input *b, uint64_t *seq) {
     if (e)
         return e;
     uint64_t next = visible + 1;
-    e = rsi_append(s, (record){COMMIT, n, b->id, next}, p, false, NULL);
+    e = rsi_append(s, (record){COMMIT, n, b->id, next}, (record_payload){.bytes = p}, false, NULL);
     if (!e) {
         /* Transfer pins to the encoded group until publication or failed sync.
          * Skipped relocation copies remain owned by the batch. */

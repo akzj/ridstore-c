@@ -17,7 +17,7 @@ rs_result rsi_issue(rs_store *s, bool batch, uint32_t count, uint64_t *out) {
             r.arg += extend;
         else
             r.batch += extend;
-        rs_result e = rsi_append(s, r, NULL, true, NULL);
+        rs_result e = rsi_append(s, r, (record_payload){0}, true, NULL);
         if (e)
             return e;
         *high += extend;

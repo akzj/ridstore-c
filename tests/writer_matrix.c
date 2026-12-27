@@ -28,7 +28,7 @@ static uint64_t now(clockid_t clock) {
 /* Producers keep private counters. With maintenance disabled all measured
  * Writer and Flusher may both perform syncs. Collect only after join. */
 typedef struct {
-    uint64_t lock, space, copy, reads, copies;
+    uint64_t lock, space, copy, crc, reads, copies;
 } producer_stats;
 static _Thread_local producer_stats *local;
 static _Thread_local uint64_t started;
@@ -43,12 +43,14 @@ void rs_test_point(const char *p) {
         return;
     if (local) {
         if (!strcmp(p, "put-lock-start") || !strcmp(p, "queue-wait") ||
-            !strcmp(p, "enqueue-copy-start"))
+            !strcmp(p, "enqueue-copy-start") || !strcmp(p, "enqueue-crc-start"))
             started = NS();
         else if (!strcmp(p, "put-lock-end"))
             local->lock += NS() - started;
         else if (!strcmp(p, "queue-resume"))
             local->space += NS() - started;
+        else if (!strcmp(p, "enqueue-crc-end"))
+            local->crc += NS() - started;
         else if (!strcmp(p, "enqueue-copy-end")) {
             local->copy += NS() - started;
             local->copies++;
@@ -290,6 +292,7 @@ int main(int argc, char **argv) {
 #ifdef RS_TESTING
         total.lock += w->stats.lock;
         total.copy += w->stats.copy;
+        total.crc += w->stats.crc;
         total.copies += w->stats.copies;
         total.space += w->stats.space;
         total.reads += w->stats.reads;
@@ -324,6 +327,7 @@ int main(int argc, char **argv) {
            writer.admission / n, writer.write_ns / n, writer.sync_ns / n, n / writer.drains,
            1000000. * (writer.reads + total.reads) / n, 1000000. * writer.writes / n,
            1000000. * writer.syncs / n, writer.bytes / (n * bytes));
+    printf(",%.1f", total.crc / n);
 #endif
     putchar('\n');
     free(workers);

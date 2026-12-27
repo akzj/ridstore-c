@@ -31,7 +31,7 @@ allowed = {
     "commit": "budget codec mapping index log segment history",
     "batch": "allocator admission budget commit log segment history",
     "checkpoint": "commit mapping segment segment_cache io log manifest admission",
-    "channel": "budget flusher",
+    "channel": "budget flusher codec",
     "publication": "commit channel log flusher",
     "writer": "batch channel checkpoint publication commit io log",
     "read": "segment_cache log index io",
@@ -154,6 +154,8 @@ for name, symbols in imports.items():
             sys.exit(f"{name}: unresolved internal dependency {symbol}")
     for symbol in symbols & owners.keys():
         provider = owners[symbol]
+        if name == "channel" and provider == "codec" and symbol != "rsi_crc":
+            sys.exit("channel may checksum payloads but cannot interpret log records")
         if provider != name and provider not in allowed[name].split():
             sys.exit(f"{name} -> {provider} via {symbol} violates module boundary")
 

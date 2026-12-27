@@ -56,9 +56,12 @@ static rs_result execute(rs_store *s, space_sample *sample, const request *j, co
     switch (j->op) {
     case ALLOCATE:
         return rsi_batch_allocate(b, (uint32_t)j->arg, &j->ack->value);
+    case WRITE_CRC:
     case WRITE:
     case MOVE:
-        e = rsi_batch_put(b, j->id, data, j->len, sample);
+        e = rsi_batch_put(b, j->id,
+                          (record_payload){data, j->op == WRITE_CRC ? &j->payload_crc : NULL},
+                          j->len, sample);
         /* The batch now owns the pending reference, even if transfer fails. */
         if (!e && s->log.buffered >= s->options.buffer_bytes)
             e = rsi_write_tail(s);

@@ -104,7 +104,7 @@ rs_result rsi_write_tail(rs_store *s) {
     return rsi_log_complete(s, e);
 }
 
-rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_t *addr) {
+rs_result rsi_append(rs_store *s, record r, record_payload data, bool sync, uint64_t *addr) {
     if (s->failed)
         return RS_IO;
     size_t n = rsi_span(r.type, r.len);
@@ -133,7 +133,7 @@ rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_
     size_t h = rsi_header_size(r.type);
     if (r.len) {
         rs_test_point("append-copy-start");
-        memcpy(p + h, data, r.len);
+        memcpy(p + h, data.bytes, r.len);
         rs_test_point("append-copy-end");
     }
     memset(p + h + r.len, 0, n - h - r.len);

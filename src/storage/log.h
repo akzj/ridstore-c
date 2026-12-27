@@ -14,7 +14,7 @@ rs_result rsi_log_frame(const store_format *format, int fd, uint64_t addr, uint3
                         log_frame *frame);
 rs_result rsi_log_payload(int fd, uint64_t addr, const log_frame *frame, void *data);
 rs_result rsi_rotate(rs_store *s);
-rs_result rsi_append(rs_store *s, record r, const void *data, bool sync, uint64_t *addr);
+rs_result rsi_append(rs_store *s, record r, record_payload data, bool sync, uint64_t *addr);
 /* Writer only. May drop state while transferring the immutable tail. */
 rs_result rsi_write_tail(rs_store *s);
 rs_result rsi_drain(rs_store *s, bool sync);
