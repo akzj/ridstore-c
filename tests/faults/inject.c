@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <string.h>
 
 static atomic_int files, blocks;
@@ -128,7 +129,21 @@ ssize_t fi_pwrite(int fd, const void *p, size_t n, off_t off) {
 bool rs_test_fail(const char *point) {
     return !strcmp(point, "clone-unavailable");
 }
+static atomic_bool hold, paused;
+void hold_writer(bool enabled) {
+    hold = enabled;
+}
+void wait_writer(void) {
+    while (!paused)
+        nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
+}
 void rs_test_point(const char *point) {
+    if (hold && !strcmp(point, "writer-drained")) {
+        paused = true;
+        while (hold)
+            nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
+        paused = false;
+    }
     if (!strcmp(point, "after-relocation-commit"))
         moved = true;
     if (!strcmp(point, "frozen"))

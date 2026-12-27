@@ -145,7 +145,7 @@ static bool rotate(enum fault kind, unsigned nth) {
     rs_result rc = rs_batch_wait(b);
     bool fired = disarm();
     assert(rc == (fired ? expected(kind) : RS_OK));
-    if (fired) {
+    if (fired && kind != ALLOC) {
         assert(rs_abort(b) == RS_IO);
         stopped();
         reopen();
@@ -154,6 +154,79 @@ static bool rotate(enum fault kind, unsigned nth) {
     resume_store('c', false, 2);
     return fired;
 }
+/* The fixture leaves 240 bytes in segment 2. Fill it exactly, then
+ * deny the directory growth needed for the terminal record. */
+static void terminal_rotation(bool commit) {
+    fixture();
+    rs_batch *b = begin();
+    uint64_t id = rs_batch_id(b), seq = 999;
+    char data[208] = {0};
+    OK(rs_put(b, 1, data, sizeof data));
+    OK(rs_batch_wait(b));
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(st.active_segment == 2 && st.log_bytes == 312 + 352);
+    arm(ALLOC, 1);
+    rs_result e = commit ? rs_commit(b, &seq) : rs_abort(b);
+    assert(disarm() && e == RS_NOMEM && seq == 999);
+    injections++;
+    OK(rs_status(s, &st));
+    assert(!st.failure && st.active_segment == 2 && st.commit_seq == 2);
+    rs_batch_info info;
+    OK(rs_batch_status(s, id, &info));
+    assert(info.state == RS_BATCH_ABORTED && !info.commit_seq);
+    audit('c', false, 2);
+    update('z', 3);
+    close_store(RS_OK);
+    verify();
+    reopen();
+    OK(rs_batch_status(s, id, &info));
+    assert(info.state == RS_BATCH_EXPIRED && !info.commit_seq);
+    audit('z', false, 3);
+    close_store(RS_OK);
+}
+
+/* Only the second Commit needs a new segment. Its allocation failure
+ * must not force the already staged first Commit to return UNKNOWN. */
+static void grouped_rotation(void) {
+    fixture();
+    rs_batch *a = begin(), *b = begin();
+    uint64_t first = rs_batch_id(a), second = rs_batch_id(b);
+    rs_commit_group *g;
+    OK(rs_commit_group_create(s, 2, &g));
+    char pad[80] = {0};
+    OK(rs_delete(a, 1)); /* Allocate both mutation arrays before arming ALLOC. */
+    OK(rs_put(b, 1, pad, sizeof pad));
+    OK(rs_batch_wait(b));
+    hold_writer(true);
+    OK(rs_put(a, 1, "d", 1));
+    wait_writer();
+    /* Both commits will be in the next drain. */
+    OK(rs_commit_async(a, g));
+    OK(rs_commit_async(b, g));
+    arm(ALLOC, 1);
+    hold_writer(false);
+    rs_commit_result results[2];
+    size_t n;
+    OK(rs_commit_wait(g, results, 2, &n));
+    assert(disarm() && n == 2);
+    injections++;
+    assert(results[0].batch_id == first && results[0].result == RS_OK &&
+           results[0].commit_seq == 3);
+    assert(results[1].batch_id == second && results[1].result == RS_NOMEM &&
+           !results[1].commit_seq);
+    OK(rs_commit_group_destroy(g));
+    audit('d', false, 3);
+    close_store(RS_OK);
+    reopen();
+    rs_batch_info info;
+    OK(rs_batch_status(s, first, &info));
+    assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == 3);
+    OK(rs_batch_status(s, second, &info));
+    assert(info.state == RS_BATCH_EXPIRED && !info.commit_seq);
+    resume_store('d', false, 3);
+}
+
 static bool compact(enum fault kind, unsigned nth, bool empty) {
     fixture();
     if (empty) {
@@ -332,6 +405,9 @@ int main(int argc, char **argv) {
     options.flush_ms = 60000;
     options.buffer_bytes = 4096;
     options.max_open_segments = 1;
+    grouped_rotation();
+    terminal_rotation(true);
+    terminal_rotation(false);
     metadata_pressure();
     retryable();
     close_failure(SYNC);

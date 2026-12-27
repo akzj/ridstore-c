@@ -21,6 +21,8 @@ size_t rsi_log_buffer_size(const rs_store *s) {
 }
 
 rs_result rsi_rotate(rs_store *s) {
+    /* No topology or I/O changes until the successor fits in memory.
+     * A rejected append must not poison earlier, still pending commits. */
     if (s->log.seg == UINT32_MAX)
         return RS_LIMIT;
     uint32_t id = s->log.seg + 1;
@@ -31,8 +33,12 @@ rs_result rsi_rotate(rs_store *s) {
     bool rotate = s->log.seg != 0;
     /* The successor must be durable before a link to it can survive.
      * Do not expose intermediate topology to readers or new checkpoints. */
-    if (rotate)
+    if (rotate) {
+        rs_result e = rsi_drain(s, false);
+        if (e)
+            return e;
         rsi_writer_io_begin(s);
+    }
     rs_result e = rotate ? rsi_flusher_wait(s) : RS_OK;
     if (!e)
         e = rsi_segment_create(s->dir, &s->format, id, &fd);
@@ -50,6 +56,9 @@ rs_result rsi_rotate(rs_store *s) {
         rsi_writer_io_end(s);
         if (rsi_failed(s))
             e = RS_IO;
+        /* The successor name or a partial seal may now be on disk. */
+        if (e)
+            rsi_fail(s, e);
     }
     if (e) {
         if (fd >= 0)
@@ -118,13 +127,9 @@ rs_result rsi_append(rs_store *s, record r, record_payload data, bool sync, uint
     if (n > s->log.buffer_size || n > s->format.capacity - SEG_HEADER)
         return RS_LIMIT;
     if (n > s->format.capacity - s->log.end) {
-        rs_result e = rsi_drain(s, false);
-        if (!e)
-            e = rsi_rotate(s);
-        if (e) {
-            rsi_fail(s, e);
+        rs_result e = rsi_rotate(s);
+        if (e)
             return e;
-        }
     }
     if (n > s->log.buffer_size - s->log.buffered && rsi_drain(s, false))
         return RS_IO;

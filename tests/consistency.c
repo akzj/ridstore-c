@@ -133,6 +133,7 @@ static void prefix(int cut) {
     job j[2] = {0};
     for (int i = 0; i < 2; i++)
         OK(rs_begin(s, &j[i].b));
+    uint64_t bids[] = {rs_batch_id(j[0].b), rs_batch_id(j[1].b)};
     uint64_t id;
     OK(rs_allocate(j[1].b, &id));
     assert(id == 3);
@@ -155,6 +156,8 @@ static void prefix(int cut) {
     }
     assert(!remaining);
     remaining = -1;
+    rs_batch_info info;
+    assert(rs_batch_status(s, bids[0], &info) == RS_IO);
     assert(rs_abort(b) == RS_IO);
     assert(rs_close(s) == RS_IO);
     struct stat st;
@@ -168,6 +171,12 @@ static void prefix(int cut) {
         value(s, 2, cut < 104 ? 2 : 0);
         value(s, 3, cut == 248 ? 5 : 0);
         assert(stats(s).commit_seq == (uint64_t)(1 + (cut >= 104) + (cut == 248)));
+        for (unsigned i = 0; i < 2; i++) {
+            bool replayed = !round && cut >= (i ? 248 : 104);
+            OK(rs_batch_status(s, bids[i], &info));
+            assert(info.state == (replayed ? RS_BATCH_COMMITTED : RS_BATCH_EXPIRED));
+            assert(info.commit_seq == (replayed ? 2 + i : 0));
+        }
         if (!round)
             OK(rs_checkpoint(s));
         OK(rs_close(s));
