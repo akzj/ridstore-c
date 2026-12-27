@@ -7,7 +7,7 @@
 1. [Batch](../src/transaction/batch.c) 持有句柄、写集合、条件集合及临时索引。Put 追加后通过 Segment 取得未提交引用，覆盖或删除时归还前一个引用。
 2. [Writer](../src/engine/writer.c) 通过 `rsi_commit_fits` 检查整组容量，必要时先同步或推进检查点。[Publication](../src/engine/publication.c) 跨轮持有提交位置和应答，向 [Flusher](../src/storage/flusher.c) 请求同步。Publication 还负责调度刷盘线程。Writer 空闲时，刷盘线程可[认领完成通知并发布](../docs/publication.md#空闲时由刷盘线程发布)。
 3. Batch 把可变数组借给 [Commit](../src/transaction/commit.c)。Commit 在本次调用内排序、按提交顺序校验、预留容量并编码。成功追加后，编码缓冲接管入组的 Put 引用。Batch 回池时只释放仍归它所有的引用，包括搬迁中跳过的副本。Commit 不保留 Batch 指针。
-4. 同步期间，状态查询通过 Commit 中的批次号识别仍待发布的提交。同步成功后，Publication 在状态写锁下按序更新 Mapping 和 History，只释放已发布前缀的引用。同步失败时只释放引用，调用方收到 RS_UNKNOWN，不能登记为已取消。
+4. 同步期间，状态查询通过 Commit 中的批次号识别仍待发布的提交。同步成功后，Publication 在状态写锁下按序更新 Mapping 和 History，只释放已发布前缀的引用。即使同时收到后续同步失败的通知，也先发布 durable 覆盖的前缀。对剩下的暂存提交只释放引用，返回 RS_UNKNOWN，不能登记为已取消。
 5. [History](../src/transaction/history.c) 管理有界终态记录。明确取消和提交前失败由 Batch 记录，发布由 Commit 记录，启动时由 Recovery 根据有效日志重建。离线校验不分配历史表。
 
 ## 六个目录与状态所有权
@@ -29,7 +29,7 @@ base 和 mapping 可以[单独构建与测试](../docs/mapping-only.md)。storag
 
 1. Put 可以提前追加。即使字节已经落盘，没有 Commit 的 Put 也不会成为可见版本。BatchID 关联同一批的记录，CommitSeq 表示提交次序。
 2. Writer 按整组检查增量表和 Commit 编码缓冲余量。Commit 模块逐个验证条件、预留 Mapping 容量并追加 Commit。[普通写入](../docs/blind-writes.md)不查询旧地址。同组后续条件写能查到前面暂存的有序 Commit，外部读者只查询已发布的 Mapping。
-3. v0.4.3 起，正常组提交在[写出尾部和同步期间释放状态锁](../docs/publication.md)。重新持有写锁后按顺序调用 [rsi_mapping_apply](../src/mapping/mapping.c) 应用映射，发布成功再应答。若同步失败，已暂存的提交返回 `RS_UNKNOWN`，实例停止正常读写。调用方需重开并核对业务结果，不能把未知当成回滚。
+3. v0.4.3 起，正常组提交在[写出尾部和同步期间释放状态锁](../docs/publication.md)。重新持有写锁后按顺序调用 [rsi_mapping_apply](../src/mapping/mapping.c) 应用映射，发布成功再应答。若同步失败，超出最后成功同步位置的暂存提交返回 `RS_UNKNOWN`，实例停止正常读写。调用方需重开并核对业务结果，不能把未知当成回滚。
 4. Get 按活动表、冻结表、快照的次序查询。命中地址零表示删除，不能继续向旧层查找。查询错误原样返回。读者固定地址、段末及[共享读描述符](../docs/segments.md)后解锁，读取后归还引用。槽位不足时先释放状态锁，等待后重新解析 RID。即使这时旧段已被移除，先前固定的文件仍可读。
 5. 恢复从快照切点开始，验证序号、ID 顺序、地址范围及所引用 Put 的 ID 和 BatchID，再复用同一套预留和应用函数。Get、恢复和回收共用 `rsi_log_frame`。成功且 `span == 0` 表示物理短尾，只有正常打开时的活动段允许截短。封段和离线检查遇到短尾都报告损坏。
 

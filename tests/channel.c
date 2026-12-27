@@ -1835,13 +1835,14 @@ static void async_results(rs_store *s, uint64_t id) {
     assert(!rs_commit_group_destroy(g));
 }
 
-/* One wait covers two durable prefixes. Only the second sync fails. */
-static void async_failure(const char *path, rs_options o, uint64_t id, bool combined) {
+/* The second sync fails either before or after collection of the first. */
+static void async_failure(const char *path, rs_options o, uint64_t id, bool combined,
+                          bool delayed) {
     rs_store *s;
     assert(!rs_open_ex(path, &o, &s));
     rs_commit_group *g;
-    rs_commit_result results[2];
-    assert(!rs_commit_group_create(s, 2, &g));
+    rs_commit_result results[3];
+    assert(!rs_commit_group_create(s, 3, &g));
     rs_batch *a, *b;
     assert(!rs_begin(s, &a) && !rs_begin(s, &b));
     uint64_t old = read_id(s, id, NULL), v = old + 1, seq = stats(s).commit_seq;
@@ -1861,15 +1862,49 @@ static void async_failure(const char *path, rs_options o, uint64_t id, bool comb
     while (writes < 2 || stats(s).queued_bytes)
         tick();
     assert(read_id(s, id, NULL) == old);
+    if (delayed) {
+        /* Keep Writer out of collect until Flusher has both outcomes.
+         * A rejection chained to the uncertain tail must stay a rejection. */
+        rs_batch *c;
+        assert(!rs_begin(s, &c));
+        assert(!rs_expect(c, id, NULL));
+        assert(!rs_batch_wait(c));
+        hold = true;
+        uint64_t rejected = v + 1;
+        assert(!rs_put_commit_async(c, id, &rejected, sizeof rejected, g));
+        while (!paused)
+            tick();
+    }
     permit = 1;
-    while (syncs < 2 || stats(s).commit_seq != seq + 1)
+    while (syncs < 2 || (!delayed && stats(s).commit_seq != seq + 1))
         tick();
     fail_sync = true;
     gate = false;
+    if (delayed) {
+        for (;;) {
+            pthread_mutex_lock(&s->control);
+            bool failed = s->flusher.failed;
+            pthread_mutex_unlock(&s->control);
+            if (failed)
+                break;
+            tick();
+        }
+        assert(stats(s).commit_seq == seq);
+        hold = false;
+    }
     size_t n;
-    assert(!rs_commit_wait(g, results, 2, &n) && n == 2);
+    assert(!rs_commit_wait(g, results, 3, &n) && n == (delayed ? 3u : 2u));
     assert(!results[0].result && results[0].commit_seq == seq + 1);
     assert(results[1].result == RS_UNKNOWN && !results[1].commit_seq);
+    if (delayed)
+        assert(results[2].result == RS_CONFLICT && !results[2].commit_seq);
+    rs_stats after;
+    assert(rs_status(s, &after) == RS_IO && after.failure == RS_IO);
+    assert(after.commit_seq == seq + 1 && after.synced_batches == 1 && after.sync_groups == 1);
+    assert(!after.open_batches && !after.pinned_segments);
+    pthread_rwlock_rdlock(&s->lock);
+    assert(!s->commits.staged && !s->segments.entries[s->segments.count - 1].pending);
+    pthread_rwlock_unlock(&s->lock);
     assert(!rs_commit_group_destroy(g));
     assert(rs_close(s) == RS_IO);
     assert(!rs_open_ex(path, &o, &s));
@@ -1958,8 +1993,10 @@ int main(int argc, char **argv) {
     assert(!rs_close(s));
     pipeline(argv[1], o, id, false);
     pipeline(argv[1], o, id, true);
-    async_failure(argv[1], o, id, false);
-    async_failure(argv[1], o, id, true);
+    async_failure(argv[1], o, id, false, false);
+    async_failure(argv[1], o, id, true, false);
+    async_failure(argv[1], o, id, false, true);
+    async_failure(argv[1], o, id, true, true);
     early_reuse(argv[1], o);
     last_window(argv[1], &o);
     assert(!rs_verify(argv[1]));

@@ -34,16 +34,21 @@ reply *rsi_publication_collect(rs_store *s, flush_result f) {
     p->sync_max_ns = f.max_ns;
     if (f.failed)
         rsi_fail(s, RS_IO);
-    unsigned n = rsi_commit_count(s), count = 0;
-    while (count < n && p->entries[count].end <= f.durable)
-        count++;
-    if (rsi_failed(s)) {
+    /* A completion can contain both a successful watermark and a later
+     * failure. Publishing the reserved prefix needs no I/O or allocation.
+     * The terminal error affects only the still-unproven suffix. */
+    unsigned n = rsi_commit_count(s), durable = 0;
+    while (durable < n && p->entries[durable].end <= f.durable)
+        durable++;
+    if (durable) {
+        rs_test_point("after-commit-sync");
+        rsi_commit_publish(s, durable);
+        p->synced_batches += durable;
+    }
+    unsigned count = durable;
+    if (rsi_failed(s) && durable < n) {
         rsi_commit_release(s);
         count = n;
-    } else if (count) {
-        rs_test_point("after-commit-sync");
-        rsi_commit_publish(s, count);
-        p->synced_batches += count;
     }
     if (!count)
         return NULL;
@@ -52,7 +57,7 @@ reply *rsi_publication_collect(rs_store *s, flush_result f) {
         reply *ack = p->entries[i].acks;
         while (ack) {
             reply *next = ack->next;
-            if (rsi_failed(s) && !ack->rc)
+            if (i >= durable && !ack->rc)
                 ack->rc = RS_UNKNOWN;
             ack->next = replies;
             replies = ack;

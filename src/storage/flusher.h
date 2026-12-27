@@ -2,7 +2,8 @@
 #define RSI_FLUSHER_H
 #include "engine/internal.h"
 
-/* One borrowed descriptor. The owner must wait before rotating it. */
+/* One borrowed descriptor. The owner must wait before rotating it.
+ * A later failure never invalidates the last successful durable offset. */
 typedef struct {
     uint64_t durable, groups, ns, max_ns;
     bool failed;

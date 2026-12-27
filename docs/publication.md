@@ -10,7 +10,9 @@
 4. [Flusher](../src/storage/flusher.c) 在 control 锁内取得描述符和 requested，解锁执行 fsync。成功只把 durable 推进到调用前取到的位置。同步期间的请求只更新同一个最高位置。存储层 Flusher 只返回同步结果。引擎层根据 Writer 的状态选择发布线程。
 5. Publication 在状态写锁内发布末尾位置不超过 durable 的连续前缀，更新 Mapping、CommitSeq 和 History，归还对应的段引用，再应答。剩余编码和旧段号一起前移，后续提交保留原序号。发布阶段无需分配或 I/O。
 
-例如 A 已开始同步，B 和 C 分两轮完成写入。A 同步结束时只确认 A。下一次同步取 C 的末尾，一起覆盖 B 和 C。如果第二次同步失败，已确认的 A 保持成功。所有尚未确认的已暂存提交返回 RS_UNKNOWN，实例停止正常读写。即使没有收到确认，重开时也可能重放出完整 Commit。
+例如 A 已开始同步，B 和 C 分两轮完成写入。A 同步结束时只确认 A。下一次同步取 C 的末尾，一起覆盖 B 和 C。如果第二次同步失败，A 返回 RS_OK 和提交序号，B 和 C 返回 RS_UNKNOWN。即使 Writer 此时才第一次领取同步结果，处理方式也相同。重开时仍可能重放出 B 和 C 的完整 Commit。
+
+Flusher 的 durable 和 failed 可以同时有效。durable 决定哪些提交已经持久化，failed 使实例停止正常读写。Publication 先发布已持久化的前缀，再释放其余引用。挂在应答链上的条件冲突保留 RS_CONFLICT。故障后 rs_status 返回 RS_IO，填入的 commit_seq 和 synced_batches 包含此次发布的前缀。
 
 ## 空闲时由刷盘线程发布
 
@@ -101,7 +103,7 @@ Apple M5 Pro，macOS，Snapshot，16 MiB 队列，开启 fsync，关闭周期维
 
 ## 历史对照 · 首版异步刷盘（55e3053）
 
-`make channel-test` 暂停第一次同步，让同一 RID 的三次覆盖分别写出并归还队列。逐次放行后核对旧值、首个可见版本、待发布状态、最终版本和检查点覆盖序号。再注入第二次同步失败，验证应答与重开。注入失败保留页缓存，不能模拟真实断电。
+`make channel-test` 暂停第一次同步，让同一 RID 的三次覆盖分别写出并归还队列。逐次放行后核对旧值、首个可见版本、待发布状态、最终版本和检查点覆盖序号。再注入第二次同步失败，分别在 Writer 领取第一轮结果之前和之后触发。两种入队方式都核对应答、提交序号、统计、引用释放和重开读回。注入失败保留页缓存，不能模拟真实断电。
 
 macOS arm64，Snapshot，64 B 覆盖写，每组配置合计 1024 次提交，和 9673e57 交替跑三轮取中位数。命令为 `make -s writer-matrix WRITER_ARGS="--bytes 64 --threads 1 8 32 --batch 1 100 --commits 1024"`。第二组在两版临时构建的 rsi_flush 入口都用 nanosleep 额外等待 500 μs，保留真实 fsync。调度会让实际延迟更长。
 
