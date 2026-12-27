@@ -186,6 +186,48 @@ static void watermark(void) {
     OK(rs_close(s));
 }
 
+/* Both databases have valid frames at the same RID and offset. Only
+ * the segment header distinguishes the two payloads on a fresh open. */
+static void foreign_segment(void) {
+    rs_options o = options();
+    o.max_open_segments = 1;
+    rs_store *s;
+    for (unsigned i = 0; i < 2; ++i) {
+        OK(rs_create_ex(i ? "local" : "foreign", &o, &s));
+        assert(put(s, 0, 100, i ? 'A' : 'X') == 1);
+        uint64_t other = put(s, 0, 200, 'B');
+        for (int j = 0; j < 3; j++)
+            put(s, other, 200, 'C');
+        OK(rs_checkpoint(s));
+        OK(rs_close(s));
+    }
+    OK(rs_open_ex("local", &o, &s));
+    read_value(s, 1, 100, 'A');
+    read_value(s, 2, 200, 'C'); /* Evict the sealed segment. */
+    const char *local = "local/seg-00000001", *foreign = "foreign/seg-00000001";
+    assert(!rename(local, "original") && !rename(foreign, local));
+    char data[100] = {0};
+    size_t len = sizeof data;
+    assert(rs_get(s, 1, data, &len, NULL) == RS_CORRUPT && !data[0]);
+    uint32_t retired;
+    assert(rs_compact(s, &retired) == RS_CORRUPT && !retired);
+    rs_stats st;
+    OK(rs_status(s, &st));
+    assert(!st.open_segments && !st.gc_copy_bytes && !st.reclaimed_segments);
+    assert(!rename(local, foreign));
+    /* Non-regular files must not block a reader holding the state lock. */
+    assert(!mkfifo(local, 0600));
+    assert(rs_get(s, 1, data, &len, NULL) == RS_CORRUPT);
+    assert(!unlink(local) && !rename("original", local));
+    read_value(s, 1, 100, 'A');
+    OK(rs_compact(s, &retired));
+    assert(retired == 1);
+    read_value(s, 1, 100, 'A');
+    OK(rs_close(s));
+    OK(rs_verify("local"));
+    OK(rs_verify("foreign"));
+}
+
 /* Segment 1 needs relocation. Later segments are empty and already
  * excluded by the checkpoint. No new log record can be admitted. */
 static void low_space_gc(void) {
@@ -361,6 +403,7 @@ int main(int argc, char **argv) {
     reopen();
     restore_branch(argv[2]);
     watermark();
+    foreign_segment();
     low_space_gc();
     mapping_cleanup("retry-root", NEXT_CHECKPOINT);
     mapping_cleanup("retry-close", CLEAN_CLOSE);

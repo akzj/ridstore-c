@@ -14,6 +14,10 @@ rs_result rsi_segments_cleanup_legacy(segment_directory *segments, int directory
 void rsi_segment_name(char path[32], uint32_t id);
 enum { SEAL_BYTES = 16 };
 void rsi_segment_seal(const store_format *format, uint32_t id, uint32_t end, uint8_t *out);
+/* Open an existing segment. Validate the descriptor before handing it to
+ * any reader. On failure no descriptor is transferred. */
+rs_result rsi_segment_open_file(int dir, const store_format *format, uint32_t id, bool writable,
+                                int *out, uint64_t *size);
 void rsi_segment_header(const store_format *format, uint32_t id, uint8_t *h);
 rs_result rsi_segment_create(int dir, const store_format *format, uint32_t id, int *out);
 segment_entry *rsi_segment_find(segment_directory *d, uint32_t id);

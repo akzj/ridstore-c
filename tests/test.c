@@ -679,6 +679,50 @@ static void *waiting_reader(void *arg) {
     check(arg, 2, "latest");
     return NULL;
 }
+static void *replacement_reader(void *arg) {
+    check(arg, 1, "new");
+    return NULL;
+}
+
+/* With only one slot, readers of the replacement must wait for the last
+ * retired pin. All waiters can then share the new descriptor. */
+static void retired_waiters(void) {
+    rs_options o = rs_defaults();
+    o.maintenance_ms = 0;
+    o.max_open_segments = 1;
+    rs_store *s;
+    OK(rs_create_ex("retired-waiters", &o, &s));
+    write_value(s, "old", true);
+    pthread_t held, waiting[3];
+    pause_on("reader-pinned");
+    assert(!pthread_create(&held, NULL, reader, s));
+    wait_pause();
+    rs_batch *b;
+    char pad[256] = {0};
+    OK(rs_begin(s, &b));
+    OK(rs_put(b, 1, pad, sizeof pad));
+    OK(rs_abort(b));
+    write_value(s, "new", false);
+    uint32_t retired;
+    OK(rs_compact(s, &retired));
+    assert(retired == 1 && access("retired-waiters/seg-00000001", F_OK) != 0);
+    for (unsigned i = 0; i < 3; i++)
+        assert(!pthread_create(&waiting[i], NULL, replacement_reader, s));
+    rs_stats st;
+    do {
+        OK(rs_status(s, &st));
+    } while (st.segment_waits < 3);
+    resume();
+    assert(!pthread_join(held, NULL));
+    for (unsigned i = 0; i < 3; i++)
+        assert(!pthread_join(waiting[i], NULL));
+    OK(rs_status(s, &st));
+    assert(st.open_segments == 1 && st.segment_misses == 2 && st.segment_hits == 2);
+    OK(rs_close(s));
+    OK(rs_verify("retired-waiters"));
+    cleanup("retired-waiters");
+}
+
 static void segment_cache(void) {
     rs_store *s;
     rs_options o = rs_defaults();
@@ -1210,6 +1254,12 @@ static void read_prefix(void) {
         OK(rs_get(s, id, buf, &cap, NULL));
         assert(cap == n && !memcmp(buf, data, n) && buf[n] == 0xa5);
 #ifdef RS_TESTING
+        /* Nonempty values warmed the slot with the RS_SMALL probe.
+         * The first, empty value also reads the segment header once. */
+        assert(reads == (n <= 256 ? 1u : 2u) + (k == 0));
+        reads = 0;
+        cap = sizeof buf;
+        OK(rs_get(s, id, buf, &cap, NULL));
         assert(reads == (n <= 256 ? 1u : 2u));
 #endif
     }
@@ -1427,6 +1477,7 @@ int main(void) {
     frozen_crash();
     races();
     segment_cache();
+    retired_waiters();
     staged_outcome();
     backpressure();
     background();

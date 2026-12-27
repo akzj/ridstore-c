@@ -4,7 +4,7 @@
 #include "storage/index.h"
 #include "storage/retirement.h"
 #include "storage/log.h"
-#include <fcntl.h>
+#include "storage/segment.h"
 #include <unistd.h>
 
 /* The maintenance mutex serializes retirement; the file stays open while
@@ -12,14 +12,12 @@
 static rs_result walk_source(rs_store *s, uint32_t seg, uint32_t end, bool copy, bool background,
                              uint64_t *live, uint32_t *refs) {
     rs_test_point("gc-source-scan");
-    char path[32];
-    rsi_segment_name(path, seg);
-    int fd = openat(s->dir, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
-        return RS_IO;
+    int fd;
+    rs_result e = rsi_segment_open_file(s->dir, &s->format, seg, false, &fd, NULL);
+    if (e)
+        return e;
     *live = 0;
     *refs = 0;
-    rs_result e = RS_OK;
     relocation moves = {.background = background};
     uint64_t scanned = 0;
     maintenance_state *m = &s->maintenance;

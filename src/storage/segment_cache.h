@@ -8,7 +8,8 @@ typedef struct {
     struct segment_slot *slot;
 } record_pin;
 
-rs_result rsi_segments_init(segment_directory *d, memory_budget *budget, uint32_t limit);
+rs_result rsi_segments_init(segment_directory *d, const store_format *format,
+                            memory_budget *budget, uint32_t limit);
 void rsi_segments_destroy(segment_directory *d);
 /* Acquire with state lock. On BUSY drop it, wait and repeat the mapping lookup.
  * A pin holds a stable slot, never a pointer into the resizable directory. */

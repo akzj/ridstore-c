@@ -160,32 +160,19 @@ static rs_result recover_segments(rs_store *s) {
             if (e)
                 return e;
         }
-        char path[32];
-        rsi_segment_name(path, id);
-        int mode = id >= witness && s->segments.count - pos <= 2 && !s->verify ? O_RDWR : O_RDONLY;
-        s->log.fd = openat(s->dir, path, mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-        if (s->log.fd < 0)
-            return errno == ENOENT ? RS_CORRUPT : RS_IO;
-        struct stat st;
-        if (fstat(s->log.fd, &st))
-            return RS_IO;
-        if (!S_ISREG(st.st_mode) || st.st_size < SEG_HEADER)
-            return RS_CORRUPT;
-        uint64_t size = st.st_size;
-        if (size > (uint64_t)s->format.capacity + (links ? SEAL_BYTES : 0) ||
-            (s->format.legacy_manifest && id < witness && size != entry->end))
-            return RS_CORRUPT;
-        uint8_t h[SEG_HEADER], want[SEG_HEADER];
-        rsi_segment_header(&s->format, id, want);
-        rs_result e = rsi_transfer(s->log.fd, h, sizeof h, 0, false);
+        bool writable = id >= witness && s->segments.count - pos <= 2 && !s->verify;
+        uint64_t size;
+        rs_result e = rsi_segment_open_file(s->dir, &s->format, id, writable, &s->log.fd, &size);
         if (e)
             return e;
-        if (memcmp(h, want, sizeof h))
+        if (size > (uint64_t)s->format.capacity + (links ? SEAL_BYTES : 0) ||
+            (s->format.legacy_manifest && id < witness && size != entry->end))
             return RS_CORRUPT;
         bool sealed = id <= s->format.legacy_last;
         if (history && links) {
             if (size < SEG_HEADER + SEAL_BYTES)
                 return RS_CORRUPT;
+            uint8_t h[SEAL_BYTES], want[SEAL_BYTES];
             size -= SEAL_BYTES;
             rsi_segment_seal(&s->format, id, (uint32_t)size, want);
             e = rsi_transfer(s->log.fd, h, SEAL_BYTES, size, false);

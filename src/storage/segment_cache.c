@@ -4,7 +4,6 @@
 #include "base/io.h"
 #include "base/codec.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <unistd.h>
 
 /* High 32 bits identify the segment, low 32 bits count readers. A hit
@@ -21,7 +20,9 @@ static uint64_t tag(uint32_t id) {
     return (uint64_t)id << 32;
 }
 
-rs_result rsi_segments_init(segment_directory *d, memory_budget *budget, uint32_t limit) {
+rs_result rsi_segments_init(segment_directory *d, const store_format *format,
+                            memory_budget *budget, uint32_t limit) {
+    d->format = format;
     if (pthread_mutex_init(&d->mutex, NULL))
         return RS_IO;
     if (pthread_cond_init(&d->available, NULL)) {
@@ -74,18 +75,12 @@ static rs_result describe(segment_directory *d, const log_state *log, uint64_t a
     return RS_OK;
 }
 
-static int open_segment(int dir, uint32_t id) {
-    char path[32];
-    rsi_segment_name(path, id);
-    return openat(dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-}
 rs_result rsi_segment_open(segment_directory *d, int dir, const log_state *log, uint64_t addr,
                            record_pin *out) {
     rs_result e = describe(d, log, addr, out, NULL);
     if (e)
         return e;
-    out->fd = open_segment(dir, addr >> 32);
-    return out->fd < 0 ? RS_IO : RS_OK;
+    return rsi_segment_open_file(dir, d->format, addr >> 32, false, &out->fd, NULL);
 }
 
 /* Only the mutex owner can change fd or id. First invalidate the tag
@@ -156,9 +151,10 @@ static rs_result fill_slot(segment_directory *d, int dir, segment_entry *entry, 
         *epoch = d->epoch;
         return RS_BUSY;
     }
-    int fd = open_segment(dir, id);
-    if (fd < 0)
-        return RS_IO;
+    int fd;
+    rs_result e = rsi_segment_open_file(dir, d->format, id, false, &fd, NULL);
+    if (e)
+        return e;
     slot->fd = fd;
     slot->id = id;
     atomic_store(&slot->recent, true);

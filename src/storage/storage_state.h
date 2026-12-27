@@ -32,6 +32,7 @@ typedef struct {
 } segment_entry;
 typedef struct {
     /* Sorted by id, active segment last. Protected by the state lock. */
+    const store_format *format; /* Borrowed for descriptor validation. */
     segment_entry *entries;
     uint32_t count;
     uint32_t unlinked; /* Awaiting directory sync. Only one retirement at a time. */

@@ -181,8 +181,8 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     s->options = options;
     s->budget.limit = options.memory_limit;
     s->space.reserve = options.reserve_bytes;
-    rs_result e =
-        rsi_segments_init(&s->segments, &s->budget, verify ? 0 : options.max_open_segments);
+    rs_result e = rsi_segments_init(&s->segments, &s->format, &s->budget,
+                                    verify ? 0 : options.max_open_segments);
     if (e) {
         free(s);
         return e;
