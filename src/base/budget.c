@@ -8,6 +8,14 @@ typedef union {
     } allocation;
 } block;
 
+bool rsi_budget_reserve_buffer(memory_budget *s, size_t bytes) {
+    size_t free_bytes = s->limit - atomic_load(&s->bytes);
+    if (free_bytes < sizeof(block) || bytes > free_bytes - sizeof(block))
+        return false;
+    s->reserve = bytes + sizeof(block);
+    return true;
+}
+
 /* Charge the peak while resizing, not only the net difference. */
 void *rsi_alloc_class(memory_budget *s, memory_class kind, size_t count, size_t width) {
     if (!width || count > (SIZE_MAX - sizeof(block)) / width)

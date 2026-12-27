@@ -91,9 +91,17 @@ state:
     return RS_IO;
 }
 
-/* Before worker startup only. Required buffers and recovery precede
- * admission policy and all optional caches. */
-static rs_result prepare_runtime(rs_store *s) {
+/* No worker can use the buffers until startup completes. */
+static rs_result prepare_runtime(rs_store *s, bool create) {
+    /* Replay can combine two deltas. Fold them before allocating the
+     * idle Writer's buffers. No pending commits or buffered log exist. */
+    if (s->index.active.used > s->format.delta_limit) {
+        pthread_rwlock_wrlock(&s->lock);
+        rs_result e = rsi_checkpoint_locked(s);
+        pthread_rwlock_unlock(&s->lock);
+        if (e)
+            return e;
+    }
     size_t put = rsi_span(PUT, s->format.max_value);
     size_t commit = rsi_span(COMMIT, 16 * s->format.max_changes);
     s->log.buffer_size = put > commit ? put : commit;
@@ -103,15 +111,10 @@ static rs_result prepare_runtime(rs_store *s) {
     if (!s->log.buffer)
         return RS_NOMEM;
     rs_result e = rsi_commit_init(s);
+    if (!e && !create)
+        e = rsi_channel_init(s);
     if (e)
         return e;
-    if (s->index.active.used > s->format.delta_limit) {
-        pthread_rwlock_wrlock(&s->lock);
-        e = rsi_checkpoint_locked(s);
-        pthread_rwlock_unlock(&s->lock);
-        if (e)
-            return e;
-    }
     size_t free_bytes = s->budget.limit - atomic_load(&s->budget.bytes);
     uint64_t target = (uint64_t)s->format.max_value +
                       (uint64_t)s->format.delta_limit * sizeof(entry) + (64u << 10);
@@ -193,9 +196,15 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     if (!verify)
         e = rsi_random_id(s->instance);
     if (!verify && !e)
-        e = rsi_channel_init(s);
-    if (!verify && !e)
         e = rsi_history_init(s);
+    /* Create must reject an impossible queue before mkdir. On reopen
+     * only optional allocations are kept out of the future ring space. */
+    if (!verify && !e) {
+        if (create)
+            e = rsi_channel_init(s);
+        else if (!rsi_budget_reserve_buffer(&s->budget, options.queue_bytes))
+            e = RS_NOMEM;
+    }
     if (!e && create && mkdir(path, 0700))
         e = errno == EEXIST ? RS_BUSY : RS_IO;
     if (!e) {
@@ -233,7 +242,7 @@ static rs_result start(const char *path, rs_store **out, bool create, bool verif
     }
 
     if (!e && !verify)
-        e = prepare_runtime(s);
+        e = prepare_runtime(s, create);
     if (!e && !verify)
         e = start_workers(s);
     if (e)

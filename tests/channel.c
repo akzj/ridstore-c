@@ -19,6 +19,7 @@ static atomic_bool test_replies;
 static atomic_uint before_wait, released, returned, signals;
 static atomic_bool copying[10], hold_copy[10];
 static _Thread_local bool cold_reader, writer_thread;
+static atomic_bool fail_install;
 static atomic_bool pause_lookup, in_lookup, fail_lookup, stop_build, frozen;
 static atomic_uint paused_pages;
 static atomic_bool release_pages, installing, pause_before_root, before_root;
@@ -132,6 +133,8 @@ void rs_test_point(const char *where) {
     }
 }
 bool rs_test_fail(const char *where) {
+    if (!strcmp(where, "rename"))
+        return atomic_exchange(&fail_install, false);
     if (writer_thread && !strcmp(where, "read") && atomic_exchange(&fail_lookup, false))
         return true;
     if (!strcmp(where, "write")) {
@@ -1912,6 +1915,65 @@ static void async_failure(const char *path, rs_options o, uint64_t id, bool comb
     assert(!rs_close(s));
 }
 
+/* A failed install leaves both layers in the log. Replaying one extra
+ * RID doubles the full delta table while the old allocation is live. */
+static void replay_budget(const char *base, rs_options o) {
+    char path[1024];
+    assert(snprintf(path, sizeof path, "%s-replay", base) < (int)sizeof path);
+    o.queue_bytes = 4u << 20;
+    o.memory_limit = 8u << 20;
+    rs_store *s;
+    assert(!rs_create_ex(path, &o, &s));
+    rs_batch *b;
+    uint64_t first, last, seq;
+    for (unsigned i = 0; i < RIDSTORE_DELTA_LIMIT; i += RIDSTORE_MAX_BATCH_MUTATIONS) {
+        assert(!rs_begin(s, &b));
+        assert(!rs_allocate_range(b, RIDSTORE_MAX_BATCH_MUTATIONS, &first));
+        for (unsigned j = 0; j < RIDSTORE_MAX_BATCH_MUTATIONS; j++) {
+            uint64_t id = first + j;
+            assert(!rs_put(b, id, &id, sizeof id));
+        }
+        assert(!rs_commit(b, NULL));
+    }
+    pthread_t builder;
+    frozen = false;
+    stop_build = true;
+    assert(!pthread_create(&builder, NULL, checkpoint, s));
+    while (!frozen)
+        tick();
+    assert(!rs_begin(s, &b));
+    assert(!rs_allocate(b, &last));
+    assert(!rs_put(b, last, &last, sizeof last));
+    assert(!rs_commit(b, &seq));
+    rs_stats st = stats(s);
+    assert(st.frozen_entries == RIDSTORE_DELTA_LIMIT && st.delta_entries == 1);
+    fail_install = true;
+    stop_build = false;
+    assert(!pthread_join(builder, NULL) && checkpoint_result == RS_IO && !fail_install);
+    assert(rs_close(s) == RS_IO);
+    assert(!rs_verify(path));
+    o.minimum_commit_seq = seq;
+    /* A second failure during the startup checkpoint must still leave
+     * the old root and both layers available for another attempt. */
+    fail_install = true;
+    assert(rs_open_ex(path, &o, &s) == RS_IO && !s && !fail_install);
+    assert(!rs_verify(path));
+    assert(!rs_open_ex(path, &o, &s));
+    st = stats(s);
+    assert(st.commit_seq == seq && st.covered_seq == seq && st.replayed_commits == seq);
+    assert(!st.delta_entries && !st.frozen_entries && st.memory_bytes <= o.memory_limit);
+    assert(count_live(s) == last && read_id(s, 1, NULL) == 1 && read_id(s, last, NULL) == last);
+    assert(!rs_begin(s, &b));
+    assert(!rs_put(b, 1, &last, sizeof last));
+    uint64_t next;
+    assert(!rs_commit(b, &next) && next == seq + 1);
+    assert(!rs_close(s));
+    assert(!rs_open_ex(path, &o, &s));
+    assert(read_id(s, 1, NULL) == last && stats(s).commit_seq == next);
+    assert(!rs_close(s));
+    assert(!rs_verify(path));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     alarm(30);
@@ -1998,6 +2060,7 @@ int main(int argc, char **argv) {
     async_failure(argv[1], o, id, false, true);
     async_failure(argv[1], o, id, true, true);
     early_reuse(argv[1], o);
+    replay_budget(argv[1], o);
     last_window(argv[1], &o);
     assert(!rs_verify(argv[1]));
     puts("PASS channel (90 puts + 10 commits, 1 write, 1 sync)");

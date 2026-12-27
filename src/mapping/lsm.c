@@ -30,7 +30,7 @@ rs_result rsi_run_validate(const uint8_t *p, uint64_t *last, uint64_t high) {
 enum { WORDS = 32 };
 void rsi_filter_init(mapping *s, run *r, uint32_t pages) {
     if (pages >= 2 && pages <= 256)
-        r->filters = rsi_alloc(s->budget, pages, WORDS * sizeof(uint64_t));
+        r->filters = rsi_alloc_class(s->budget, MEMORY_CLIENT, pages, WORDS * sizeof(uint64_t));
 }
 static bool bloom(uint64_t *bits, uint64_t id, bool insert) {
     uint64_t h = id * UINT64_C(11400714819323198485);
