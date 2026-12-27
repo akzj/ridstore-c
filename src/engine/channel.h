@@ -17,18 +17,25 @@ typedef enum {
     SUBMIT
 } operation;
 
-/* Only synchronous calls borrow a reply, kept alive until acknowledgement,
- * possibly across many drains. All other input lives inside the ring. */
-typedef struct reply {
-    struct reply *next;
+/* One owner waits for all replies. target is zero while an async group
+ * accepts submissions. A synchronous call starts with a target of one. */
+typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t ready;
-    bool done;
+    size_t completed, target;
+} reply_gate;
+#define REPLY_GATE_INIT \
+    {.mutex = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER, .target = 1}
+
+typedef struct reply {
+    struct reply *next;
+    reply_gate *gate;
     rs_result rc;
     rs_batch *batch;
     uint64_t value;
 } reply;
-#define REPLY_INIT {.mutex = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER}
+
+void rsi_channel_wait(reply_gate *gate, size_t count);
 
 typedef struct {
     rs_batch *batch;
@@ -64,6 +71,7 @@ void rsi_channel_destroy(rs_store *s);
 /* Synchronous FIFO call. The Writer must detach replies before waking callers. */
 rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch **out,
                            uint64_t *value);
+/* Admission only. A supplied reply must live through rsi_channel_wait. */
 rs_result rsi_channel_send(rs_store *s, request req, const void *payload);
 /* Start with a zeroed view. Each advance returns the previous range and
  * replies before waiting for and taking the next snapshot under one lock. */

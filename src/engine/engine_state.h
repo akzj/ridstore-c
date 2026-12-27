@@ -14,6 +14,7 @@ typedef struct {
 } publication_state;
 
 typedef struct {
+    _Atomic size_t commit_groups;
     uint8_t *ring;
     size_t head, tail, wrap; /* Under control, includes the Writer-owned prefix. */
     pthread_t thread;

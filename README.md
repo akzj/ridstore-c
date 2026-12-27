@@ -1,5 +1,7 @@
 # ridstore-c
 
+[异步提交和批量等待](docs/async-commit.md) 支持连续提交多个独立 Batch，按提交顺序一次收取结果。同步 rs_commit 仍可直接使用。
+
 [普通写入与实测](docs/blind-writes.md) 已改为按提交顺序覆盖。删除后可再次 Put，需要防止并发覆盖时使用 rs_expect。后台 GC 可[独立启停](docs/gc-policy.md)。rs_stats.live_records 已移除，精确计数改用 rs_count_live，请重新编译应用。
 
 **开发版已变更磁盘格式。首次用新版打开旧库前，请先做一致的整库备份。** 普通打开会将同后端的 02、03 升级到 04，旧程序无法直接打开升级后的库。只读校验和离线备份保留原格式。回退须恢复升级前的整库备份。

@@ -12,7 +12,7 @@ layers = {
     "storage": "flusher segment segment_cache manifest log admission index",
     "transaction": "allocator history commit batch",
     "engine": "publication channel checkpoint writer recovery gc maintenance store",
-    "api": "read write stats",
+    "api": "read write async stats",
 }
 locations = {name: layer for layer, names in layers.items() for name in names.split()}
 allowed = {
@@ -37,6 +37,7 @@ allowed = {
     "writer": "batch channel checkpoint publication commit io log",
     "read": "segment_cache log index io",
     "write": "batch channel",
+    "async": "batch budget channel",
     "stats": "segment_cache batch mapping",
     "recovery": "history segment budget codec io log manifest mapping index snapshot",
     "gc": "segment batch budget checkpoint io log index channel",
@@ -113,6 +114,7 @@ api = {
     "store": "defaults create create_ex open open_ex close verify",
     "read": "get",
     "write": "begin allocate allocate_range put delete expect batch_wait commit abort",
+    "async": "commit_group_create commit_async commit_wait commit_group_destroy",
     "stats": "status count_live",
     "maintenance": "set_background_gc",
     "batch": "batch_id batch_status",

@@ -220,7 +220,7 @@ rs_result rs_close(rs_store *s) {
     if (!s)
         return RS_INVALID;
     pthread_mutex_lock(&s->maintenance.serial);
-    if (rsi_batch_count(s)) {
+    if (atomic_load(&s->writer.commit_groups) || rsi_batch_count(s)) {
         pthread_mutex_unlock(&s->maintenance.serial);
         return RS_BUSY;
     }

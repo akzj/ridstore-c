@@ -71,7 +71,7 @@ rs_result rs_open_ex(const char *path, const rs_options *options, rs_store **out
 
 /* Store calls may overlap. A batch belongs to one caller at a time.
  * Quiesce all callers before close. Do not share handles across fork.
- * Create requires a new directory. Close rejects outstanding batches. */
+ * Create requires a new directory. Close rejects outstanding batches or commit groups. */
 rs_result rs_create(const char *path, rs_store **out);
 rs_result rs_open(const char *path, rs_store **out);
 rs_result rs_close(rs_store *s);
@@ -116,6 +116,25 @@ rs_result rs_batch_wait(rs_batch *b);
 /* Both consume the batch even on error. UNKNOWN requires reopening the store. */
 rs_result rs_commit(rs_batch *b, uint64_t *seq);
 rs_result rs_abort(rs_batch *b);
+
+/* Single-owner, reusable wait group. Each commit is independent. */
+typedef struct rs_commit_group rs_commit_group;
+typedef struct {
+    uint64_t batch_id;
+    uint64_t commit_seq; /* zero on failure */
+    rs_result result;
+} rs_commit_result;
+rs_result rs_commit_group_create(rs_store *s, size_t capacity, rs_commit_group **out);
+/* May wait for queue space. Only RS_OK consumes b. RS_BUSY means group full.
+ * Success here is admission only. Do not use b again after admission. */
+rs_result rs_commit_async(rs_batch *b, rs_commit_group *group);
+/* Returns submitted results in order and resets the group. Check each result,
+ * including RS_UNKNOWN. On RS_SMALL, *count is required size and nothing is
+ * consumed. An empty group returns RS_OK and a count of zero. */
+rs_result rs_commit_wait(rs_commit_group *group, rs_commit_result *results, size_t capacity,
+                         size_t *count);
+/* RS_BUSY until all accepted submissions have been collected. */
+rs_result rs_commit_group_destroy(rs_commit_group *group);
 
 typedef struct {
     uint64_t commit_seq, covered_seq, log_bytes, sync_groups;

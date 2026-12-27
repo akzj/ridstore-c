@@ -23,7 +23,7 @@ STORAGE_SRC = src/storage/flusher.c src/storage/segment.c src/storage/segment_ca
 TXN_SRC = src/transaction/allocator.c src/transaction/batch.c src/transaction/commit.c src/transaction/history.c
 ENGINE_SRC = src/engine/publication.c src/engine/channel.c src/engine/writer.c src/engine/store.c src/engine/recovery.c \
              src/engine/checkpoint.c src/engine/gc.c src/engine/maintenance.c
-SRC = $(MAP_SRC) $(STORAGE_SRC) $(TXN_SRC) $(ENGINE_SRC) src/api/read.c src/api/write.c src/api/stats.c
+SRC = $(MAP_SRC) $(STORAGE_SRC) $(TXN_SRC) $(ENGINE_SRC) src/api/read.c src/api/write.c src/api/async.c src/api/stats.c
 OBJ = $(SRC:src/%.c=$(OUT)/obj/%.o)
 ENGINE_HEADERS = include/ridstore.h $(wildcard src/*/*.h) Makefile
 HEADERS = $(ENGINE_HEADERS) tests/live_count.h
@@ -306,6 +306,7 @@ writer-matrix writer-profile:
 
 .PHONY: writer-smoke
 writer-smoke: $(OUT)/writer-matrix $(OUT)/writer-profile
+	@python3 tools/writer_matrix.py ./$(OUT)/writer-matrix $(MAPPING) --work overwrite insert --bytes 64 --threads 4 --batch 1 --commits 76 --depth 1 8 --queue-bytes 512 >/dev/null
 	@for mode in matrix profile; do python3 tools/writer_matrix.py ./$(OUT)/writer-$$mode $(MAPPING) --work insert overwrite striped mixed --bytes 64 --threads 4 --batch 10 --commits 32 --queue-bytes 512 0 >/dev/null || exit 1; done
 	@echo "PASS Writer matrix and profile"
 check: writer-smoke

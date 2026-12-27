@@ -133,7 +133,7 @@ int probe_sync(int fd) {
 #endif
 
 static rs_store *store;
-static unsigned bytes, batch, rounds, threads, keys;
+static unsigned bytes, batch, rounds, threads, keys, depth;
 static bool insert, mixed;
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
@@ -193,6 +193,15 @@ static void *run(void *arg) {
 #ifdef RS_TESTING
     local = &w->stats;
 #endif
+    rs_commit_group *group = NULL;
+    rs_commit_result *results = NULL;
+    if (depth) {
+        OK(rs_commit_group_create(store, depth, &group));
+        results = calloc(depth, sizeof *results);
+        assert(results);
+    }
+    uint64_t previous = 0;
+    unsigned pending = 0;
     pthread_mutex_lock(&gate);
     waiting++;
     pthread_cond_broadcast(&ready);
@@ -219,13 +228,37 @@ static void *run(void *arg) {
         }
         uint64_t end = NS();
         w->put_ns += end - t;
-        OK(rs_commit(b, NULL));
-        uint64_t done = NS();
-        w->latency[r] = done - start;
-        w->commit[r] = done - end;
+        if (group) {
+            OK(rs_commit_async(b, group));
+            w->latency[r] = start;
+            w->commit[r] = end;
+            if (++pending < depth && r + 1 < rounds)
+                continue;
+            size_t n;
+            OK(rs_commit_wait(group, results, depth, &n));
+            uint64_t done = NS();
+            assert(n == pending);
+            for (unsigned i = 0; i < pending; i++) {
+                assert(results[i].result == RS_OK && results[i].commit_seq > previous);
+                previous = results[i].commit_seq;
+                unsigned k = r + 1 - pending + i;
+                w->latency[k] = done - w->latency[k];
+                w->commit[k] = done - w->commit[k];
+            }
+            pending = 0;
+        } else {
+            OK(rs_commit(b, NULL));
+            uint64_t done = NS();
+            w->latency[r] = done - start;
+            w->commit[r] = done - end;
+        }
         if (mixed)
             for (unsigned i = 0; i < batch; i++)
                 check(w, base + i);
+    }
+    if (group) {
+        OK(rs_commit_group_destroy(group));
+        free(results);
     }
     return NULL;
 }
@@ -241,7 +274,7 @@ static void percentiles(uint64_t *v, size_t n) {
         printf(",%.2f", v[(n * pct[i] + 999) / 1000 - 1] / 1000.);
 }
 int main(int argc, char **argv) {
-    assert(argc == 8 || argc == 9);
+    assert(argc >= 8 && argc <= 10);
     insert = !strcmp(argv[2], "insert");
     mixed = !strcmp(argv[2], "mixed");
     bool striped = !strcmp(argv[2], "striped");
@@ -264,7 +297,9 @@ int main(int argc, char **argv) {
     keys = groups * batch;
     rs_options o = rs_defaults();
     o.maintenance_ms = 0;
-    if (argc == 9)
+    depth = argc == 10 ? (unsigned)atoi(argv[9]) : 0;
+    assert(depth <= RIDSTORE_MAX_BATCHES / threads && (!mixed || depth <= 1));
+    if (argc >= 9)
         o.mapping_cache_bytes = strtoull(argv[8], NULL, 10);
     if (atoi(argv[7]))
         o.queue_bytes = (size_t)atoi(argv[7]);
@@ -378,7 +413,7 @@ int main(int argc, char **argv) {
     printf(",%zu,%llu,%llu", o.mapping_cache_bytes,
            (unsigned long long)(after.mapping_hits - before.mapping_hits),
            (unsigned long long)(after.mapping_misses - before.mapping_misses));
-    putchar('\n');
+    printf(",%u\n", depth);
     free(workers);
     free(commit);
     free(latency);

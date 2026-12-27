@@ -9,6 +9,7 @@
  * release advances head, so a Producer cannot reuse in-flight bytes. */
 rs_result rsi_channel_init(rs_store *s) {
     atomic_init(&s->writer.blocked, 0);
+    atomic_init(&s->writer.commit_groups, 0);
     s->writer.ring = rsi_alloc(&s->budget, 1, s->options.queue_bytes);
     return s->writer.ring ? RS_OK : RS_NOMEM;
 }
@@ -128,16 +129,17 @@ rs_result rsi_channel_send(rs_store *s, request req, const void *payload) {
             pthread_cond_signal(&w->ready);
     }
     pthread_mutex_unlock(&s->control);
-    reply *ack = req.ack;
-    if (!ack)
-        return RS_OK;
+    return RS_OK;
+}
+
+void rsi_channel_wait(reply_gate *gate, size_t count) {
     rs_test_point("reply-before-wait");
-    /* The notifier may already have completed before this lock. */
-    pthread_mutex_lock(&ack->mutex);
-    while (!ack->done)
-        pthread_cond_wait(&ack->ready, &ack->mutex);
-    pthread_mutex_unlock(&ack->mutex);
-    return ack->rc;
+    pthread_mutex_lock(&gate->mutex);
+    gate->target = count;
+    while (gate->completed < count)
+        pthread_cond_wait(&gate->ready, &gate->mutex);
+    gate->completed = gate->target = 0;
+    pthread_mutex_unlock(&gate->mutex);
 }
 
 /* Walk the frozen extent without reading a moving producer tail. */
@@ -154,18 +156,19 @@ const request *rsi_channel_next(channel_view *v) {
     return j;
 }
 
-/* A reply lives on its caller's stack. Read next before handing it
- * back. After unlock even the storage for the mutex may be gone. */
+/* Detach before unlocking. The owner may immediately recycle the entire
+ * group, or return and discard a stack reply. Never touch either again. */
 void rsi_channel_notify(reply *acks) {
     while (acks) {
-        reply *ack = acks;
-        acks = ack->next;
-        pthread_mutex_lock(&ack->mutex);
-        ack->done = true;
-        rs_test_point("reply-signal-start");
-        pthread_cond_signal(&ack->ready);
-        rs_test_point("reply-signal-end");
-        pthread_mutex_unlock(&ack->mutex);
+        reply_gate *gate = acks->gate;
+        acks = acks->next;
+        pthread_mutex_lock(&gate->mutex);
+        if (++gate->completed == gate->target) {
+            rs_test_point("reply-signal-start");
+            pthread_cond_signal(&gate->ready);
+            rs_test_point("reply-signal-end");
+        }
+        pthread_mutex_unlock(&gate->mutex);
         rs_test_point("reply-released");
     }
 }
@@ -259,11 +262,16 @@ void rsi_channel_release(rs_store *s, channel_view *view) {
  * No pointer into a caller's stack is retained by an asynchronous request. */
 rs_result rsi_channel_call(rs_store *s, request req, const void *data, rs_batch **out,
                            uint64_t *value) {
-    reply ack = REPLY_INIT;
+    reply_gate gate = REPLY_GATE_INIT;
+    reply ack = {.gate = &gate};
     req.ack = &ack;
     rs_result e = rsi_channel_send(s, req, data);
-    pthread_cond_destroy(&ack.ready);
-    pthread_mutex_destroy(&ack.mutex);
+    if (!e) {
+        rsi_channel_wait(&gate, 1);
+        e = ack.rc;
+    }
+    pthread_cond_destroy(&gate.ready);
+    pthread_mutex_destroy(&gate.mutex);
     if (out)
         *out = ack.batch;
     if (!e && value)

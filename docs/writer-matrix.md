@@ -229,3 +229,9 @@ make -s writer-profile WRITER_ARGS="--bytes 64 --threads 1 8 32 --batch 1 10 100
 - round_end_pct 统计每轮消费完毕后的提交刷盘请求或维护屏障，包含写出尾部数据。Flusher 独立执行的同步可以与这段时间重叠。
 - busy_notify_pct 统计 Writer 收到持久化结果、还有请求或缓冲数据时直接通知上一组提交者的时间。排除空闲发布、返回休眠前的应答和屏障内的通知。
 - busy_signal_coverage_pct 是该路径调用 pthread_cond_signal 的次数占全部成功提交的百分比。busy_signal_ns 是这些调用的平均耗时，包含探针成本，已经计入 busy_notify_pct。覆盖率为零时均值列填零，不能推断其他路径没有通知成本。
+
+## 提交深度
+
+`--depth 0` 使用同步提交，正数指定每个生产者连续提交多少个独立 Batch 后统一等待。末组可不足指定数量。每个 Batch 的延迟截至整组等待返回，包含等待后续请求的时间。异步模式的 busy_signal_coverage_pct 仍以提交数为分母，多条应答共享一次唤醒，因此不再代表经过该路径的提交比例。
+
+为避免基准自身耗尽 Batch 句柄，脚本限制深度乘线程数不超过默认 256。mixed 每次提交后立即读回，只支持深度 0 或 1。详见[语义和实测](async-commit.md)。

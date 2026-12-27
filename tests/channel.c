@@ -15,7 +15,7 @@
 
 static _Thread_local unsigned copy_id;
 static atomic_bool test_replies;
-static atomic_uint before_wait, released, returned;
+static atomic_uint before_wait, released, returned, signals;
 static atomic_bool copying[10], hold_copy[10];
 static _Thread_local bool cold_reader, writer_thread;
 static atomic_bool pause_lookup, in_lookup, fail_lookup, stop_build, frozen;
@@ -33,6 +33,8 @@ static void tick(void) {
     nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
 }
 void rs_test_point(const char *where) {
+    if (!strcmp(where, "reply-signal-start"))
+        signals++;
     if (test_replies && !strcmp(where, "reply-before-wait")) {
         unsigned turn = ++before_wait;
         while (released < turn)
@@ -1280,18 +1282,19 @@ static void retire_wrapped(rs_store *s, bool cross) {
     for (unsigned i = 7; i <= 9; i++)
         send_large(s, i);
     assert(rsi_channel_advance(s, &v, NULL));
-    reply ack = REPLY_INIT;
+    reply_gate latch = REPLY_GATE_INIT;
+    reply ack = {.gate = &latch};
     v.acks = &ack;
     check_large(&v, 4);
     rsi_channel_reclaim(s, &v);
-    assert(v.wrap && !ack.done);
+    assert(v.wrap && !latch.completed);
     send_large(s, 10);
     check_large(&v, 5);
     check_large(&v, 6);
     if (cross)
         check_large(&v, 7);
     rsi_channel_reclaim(s, &v);
-    assert(!v.wrap && v.cursor == (cross ? slot : 0) && !ack.done);
+    assert(!v.wrap && v.cursor == (cross ? slot : 0) && !latch.completed);
     send_large(s, 11);
     send_large(s, 12);
     if (!cross) {
@@ -1299,13 +1302,13 @@ static void retire_wrapped(rs_store *s, bool cross) {
         rsi_channel_reclaim(s, &v);
     }
     send_large(s, 13);
-    assert(s->writer.wrap && !ack.done);
+    assert(s->writer.wrap && !latch.completed);
     check_large(&v, 8);
     check_large(&v, 9);
     assert(!rsi_channel_next(&v));
     assert(rsi_channel_advance(s, &v, NULL));
-    assert(ack.done && !v.acks && !pthread_cond_destroy(&ack.ready));
-    assert(!pthread_mutex_destroy(&ack.mutex));
+    assert(latch.completed && !v.acks && !pthread_cond_destroy(&latch.ready));
+    assert(!pthread_mutex_destroy(&latch.mutex));
     for (unsigned i = 10; i <= 13; i++)
         check_large(&v, i);
     rsi_channel_release(s, &v);
@@ -1350,6 +1353,41 @@ static void early_replies(rs_store *s) {
 
 /* Drive the single consumer manually. Hold a view while producers append
  * to force wrap and exact fits without depending on thread scheduling. */
+static void *wait_three(void *arg) {
+    rsi_channel_wait(arg, 3);
+    return NULL;
+}
+
+static void grouped_replies(void) {
+    reply_gate latch = {.mutex = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
+    reply a = {.gate = &latch}, b = {.gate = &latch}, c = {.gate = &latch, .next = &b};
+    signals = 0;
+    rsi_channel_notify(&a);
+    rsi_channel_notify(&c);
+    rsi_channel_wait(&latch, 3);
+    assert(!signals && !latch.completed && !latch.target);
+
+    rsi_channel_notify(&a);
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, wait_three, &latch));
+    for (;;) {
+        pthread_mutex_lock(&latch.mutex);
+        bool armed = latch.target == 3;
+        pthread_mutex_unlock(&latch.mutex);
+        if (armed)
+            break;
+        tick();
+    }
+    rsi_channel_notify(&b);
+    assert(!signals);
+    c.next = NULL;
+    rsi_channel_notify(&c);
+    assert(!pthread_join(thread, NULL));
+    assert(signals == 1 && !latch.completed && !latch.target);
+    assert(!pthread_cond_destroy(&latch.ready));
+    assert(!pthread_mutex_destroy(&latch.mutex));
+}
+
 static void ring_test(void) {
     rs_store s = {0};
     s.budget.limit = 32u << 20;
@@ -1372,16 +1410,17 @@ static void ring_test(void) {
     s.flusher.completion = true;
     assert(rsi_channel_advance(&s, &v, NULL));
     assert(!v.available && v.completion && v.result.durable == 10 && !s.flusher.completion);
-    reply ack = REPLY_INIT;
+    reply_gate latch = REPLY_GATE_INIT;
+    reply ack = {.gate = &latch};
     v.acks = &ack;
     s.flusher.durable = 20;
     s.flusher.completion = true;
     for (unsigned i = 1; i <= 3; i++)
         assert(!rsi_channel_send(&s, (request){.id = i, .op = WRITE, .len = 1}, "x"));
     assert(rsi_channel_advance(&s, &v, NULL));
-    assert(ack.done && !v.acks && v.completion && v.result.durable == 20);
-    assert(!pthread_cond_destroy(&ack.ready));
-    assert(!pthread_mutex_destroy(&ack.mutex));
+    assert(latch.completed && !v.acks && v.completion && v.result.durable == 20);
+    assert(!pthread_cond_destroy(&latch.ready));
+    assert(!pthread_mutex_destroy(&latch.mutex));
     assert(!rsi_channel_send(&s, (request){.id = 4, .op = WRITE, .len = 1}, "y"));
     assert(s.writer.queued_bytes == slot * 4);
     for (unsigned i = 1; i <= 3; i++) {
@@ -1475,9 +1514,105 @@ static void ring_test(void) {
     pthread_mutex_destroy(&s.control);
 }
 
+static void async_results(rs_store *s, uint64_t id) {
+    rs_commit_group *g;
+    rs_commit_result results[4];
+    size_t n;
+    assert(rs_commit_group_create(s, 0, &g) == RS_INVALID && !g);
+    assert(rs_commit_group_create(s, SIZE_MAX, &g) == RS_LIMIT && !g);
+    assert(!rs_commit_group_create(s, 4, &g));
+    assert(rs_close(s) == RS_BUSY);
+    assert(!rs_commit_wait(g, NULL, 0, &n) && !n);
+    rs_token token;
+    uint64_t old = read_id(s, id, &token), ids[4], seq = stats(s).commit_seq;
+    rs_batch *guard = freeze(s);
+    for (unsigned i = 0; i < 4; i++) {
+        rs_batch *b;
+        uint64_t v = old + i + 1;
+        assert(!rs_begin(s, &b));
+        ids[i] = rs_batch_id(b);
+        if (i == 1)
+            assert(!rs_expect(b, id, &token));
+        assert(!rs_put(b, i == 2 ? UINT64_MAX : id, &v, sizeof v));
+        assert(!rs_commit_async(b, g));
+    }
+    assert(rs_commit_async(guard, g) == RS_BUSY);
+    assert(rs_commit_group_destroy(g) == RS_BUSY);
+    assert(rs_commit_wait(g, results, 3, &n) == RS_SMALL && n == 4);
+    assert(rs_commit_wait(g, NULL, 4, &n) == RS_INVALID);
+    hold = false;
+    assert(!rs_abort(guard));
+    assert(!rs_commit_wait(g, results, 4, &n) && n == 4);
+    rs_result expected[] = {RS_OK, RS_CONFLICT, RS_NOT_FOUND, RS_OK};
+    for (size_t i = 0; i < n; i++) {
+        assert(results[i].batch_id == ids[i] && results[i].result == expected[i]);
+        assert(results[i].commit_seq == (expected[i] ? 0 : ++seq));
+    }
+    assert(read_id(s, id, NULL) == old + 4);
+    /* A single wait can cover more submissions than the publication window. */
+    assert(!rs_commit_group_destroy(g));
+    enum { N = COMMIT_GROUP_LIMIT + 1 };
+    rs_commit_result many[N];
+    assert(!rs_commit_group_create(s, N, &g));
+    for (unsigned i = 0; i < N; i++) {
+        rs_batch *b;
+        assert(!rs_begin(s, &b));
+        assert(!rs_put(b, id, &old, sizeof old));
+        assert(!rs_commit_async(b, g));
+    }
+    assert(!rs_commit_wait(g, many, N, &n) && n == N);
+    for (size_t i = 0; i < n; i++)
+        assert(!many[i].result && many[i].commit_seq == ++seq);
+    rs_batch *b;
+    assert(!rs_begin(s, &b));
+    assert(!rs_commit_async(b, g));
+    assert(!rs_commit_wait(g, many, N, &n) && n == 1);
+    assert(many[0].result == RS_INVALID && !many[0].commit_seq);
+    assert(!rs_commit_group_destroy(g));
+}
+
+/* One wait covers two durable prefixes. Only the second sync fails. */
+static void async_failure(const char *path, rs_options o, uint64_t id) {
+    rs_store *s;
+    assert(!rs_open_ex(path, &o, &s));
+    rs_commit_group *g;
+    rs_commit_result results[2];
+    assert(!rs_commit_group_create(s, 2, &g));
+    rs_batch *a, *b;
+    assert(!rs_begin(s, &a) && !rs_begin(s, &b));
+    uint64_t old = read_id(s, id, NULL), v = old + 1, seq = stats(s).commit_seq;
+    syncs = writes = permit = 0;
+    gate = true;
+    assert(!rs_put(a, id, &v, sizeof v));
+    assert(!rs_commit_async(a, g));
+    while (!syncs)
+        tick();
+    v++;
+    assert(!rs_put(b, id, &v, sizeof v));
+    assert(!rs_commit_async(b, g));
+    while (writes < 2 || stats(s).queued_bytes)
+        tick();
+    assert(read_id(s, id, NULL) == old);
+    permit = 1;
+    while (syncs < 2 || stats(s).commit_seq != seq + 1)
+        tick();
+    fail_sync = true;
+    gate = false;
+    size_t n;
+    assert(!rs_commit_wait(g, results, 2, &n) && n == 2);
+    assert(!results[0].result && results[0].commit_seq == seq + 1);
+    assert(results[1].result == RS_UNKNOWN && !results[1].commit_seq);
+    assert(!rs_commit_group_destroy(g));
+    assert(rs_close(s) == RS_IO);
+    assert(!rs_open_ex(path, &o, &s));
+    assert(read_id(s, id, NULL) == v);
+    assert(!rs_close(s));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     alarm(30);
+    grouped_replies();
     ring_test();
     rs_store *s;
     rs_options o = rs_defaults();
@@ -1509,6 +1644,7 @@ int main(int argc, char **argv) {
     blind_writes(s);
     writer_during_build(s);
     backlog(s);
+    async_results(s, id);
     uint64_t reverse = sorted_batch(s, 128, 0);
     uint64_t partial = sorted_batch(s, 127, 96);
     uint64_t large = sorted_batch(s, 129, 0);
@@ -1550,6 +1686,7 @@ int main(int argc, char **argv) {
     assert(!rs_close(s));
     pipeline(argv[1], o, id, false);
     pipeline(argv[1], o, id, true);
+    async_failure(argv[1], o, id);
     early_reuse(argv[1], o);
     last_window(argv[1], &o);
     assert(!rs_verify(argv[1]));
