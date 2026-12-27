@@ -6,6 +6,8 @@
 #endif
 #include <assert.h>
 #include <stdio.h>
+#include <pthread.h>
+#include <time.h>
 
 #ifdef NDEBUG
 #error "Fault tests require assertions"
@@ -186,9 +188,11 @@ static void terminal_rotation(bool commit) {
     close_store(RS_OK);
 }
 
-/* Only the second Commit needs a new segment. Its allocation failure
- * must not force the already staged first Commit to return UNKNOWN. */
-static void grouped_rotation(void) {
+/* A ends exactly at the old segment boundary. B needs a successor.
+ * Sync order: new header, directory, old seal, new Commit.
+ * Write order: old tail, new header, old seal, new tail. */
+enum rotation_fault { DENY_GROWTH, FAIL_SEAL_SYNC, FAIL_NEW_WRITE, FAIL_NEW_SYNC };
+static void grouped_rotation(enum rotation_fault fault) {
     fixture();
     rs_batch *a = begin(), *b = begin();
     uint64_t first = rs_batch_id(a), second = rs_batch_id(b);
@@ -197,6 +201,7 @@ static void grouped_rotation(void) {
     char pad[80] = {0};
     OK(rs_delete(a, 1)); /* Allocate both mutation arrays before arming ALLOC. */
     OK(rs_put(b, 1, pad, sizeof pad));
+    OK(rs_put(b, 1, "e", 1));
     OK(rs_batch_wait(b));
     hold_writer(true);
     OK(rs_put(a, 1, "d", 1));
@@ -204,27 +209,95 @@ static void grouped_rotation(void) {
     /* Both commits will be in the next drain. */
     OK(rs_commit_async(a, g));
     OK(rs_commit_async(b, g));
-    arm(ALLOC, 1);
+    switch (fault) {
+    case DENY_GROWTH: arm(ALLOC, 1); break;
+    case FAIL_SEAL_SYNC: arm(SYNC, 3); break;
+    case FAIL_NEW_WRITE: arm(WRITE, 4); break;
+    case FAIL_NEW_SYNC: arm(SYNC, 4); break;
+    }
     hold_writer(false);
     rs_commit_result results[2];
     size_t n;
     OK(rs_commit_wait(g, results, 2, &n));
     assert(disarm() && n == 2);
     injections++;
-    assert(results[0].batch_id == first && results[0].result == RS_OK &&
-           results[0].commit_seq == 3);
-    assert(results[1].batch_id == second && results[1].result == RS_NOMEM &&
+    bool sealed = fault == FAIL_NEW_WRITE || fault == FAIL_NEW_SYNC;
+    bool proven = sealed || fault == DENY_GROWTH;
+    rs_result rejected = fault == DENY_GROWTH ? RS_NOMEM : RS_IO;
+    assert(results[0].batch_id == first && results[0].result == (proven ? RS_OK : RS_UNKNOWN) &&
+           results[0].commit_seq == (proven ? 3u : 0u));
+    assert(results[1].batch_id == second && results[1].result == (sealed ? RS_UNKNOWN : rejected) &&
            !results[1].commit_seq);
     OK(rs_commit_group_destroy(g));
-    audit('d', false, 3);
-    close_store(RS_OK);
+    if (fault == DENY_GROWTH) {
+        audit('d', false, 3);
+        close_store(RS_OK);
+    } else {
+        rs_stats st;
+        assert(rs_status(s, &st) == RS_IO && st.failure == RS_IO);
+        assert(st.commit_seq == (proven ? 3u : 2u) && !st.open_batches && !st.pinned_segments);
+        stopped();
+    }
     reopen();
     rs_batch_info info;
     OK(rs_batch_status(s, first, &info));
     assert(info.state == RS_BATCH_COMMITTED && info.commit_seq == 3);
     OK(rs_batch_status(s, second, &info));
-    assert(info.state == RS_BATCH_EXPIRED && !info.commit_seq);
-    resume_store('d', false, 3);
+    /* A failed sync leaves a complete new Commit in the OS cache. */
+    bool replayed = fault == FAIL_NEW_SYNC;
+    assert(info.state == (replayed ? RS_BATCH_COMMITTED : RS_BATCH_EXPIRED));
+    assert(info.commit_seq == (replayed ? 4u : 0u));
+    resume_store(replayed ? 'e' : 'd', false, replayed ? 4 : 3);
+}
+
+static void *reserve_id(void *batch) {
+    uint64_t id;
+    OK(rs_allocate(batch, &id));
+    assert(id > 2);
+    return NULL;
+}
+
+/* Reopen exhausts the old RID window. Queue A, RESERVE, B in one drain.
+ * The successful RESERVE sync proves only A if the later group sync fails. */
+static void grouped_reservation(void) {
+    fixture();
+    close_store(RS_OK);
+    reopen();
+    rs_batch *a = begin(), *b = begin(), *c = begin();
+    rs_commit_group *g;
+    OK(rs_commit_group_create(s, 2, &g));
+    OK(rs_delete(b, 2));
+    OK(rs_batch_wait(b));
+    hold_writer(true);
+    OK(rs_put(a, 1, "d", 1));
+    wait_writer();
+    OK(rs_commit_async(a, g));
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, reserve_id, c));
+    rs_stats st;
+    do {
+        OK(rs_status(s, &st));
+        if (st.queued_requests == 3)
+            break;
+        nanosleep(&(struct timespec){.tv_nsec = 100000}, NULL);
+    } while (true);
+    OK(rs_commit_async(b, g));
+    arm(SYNC, 2);
+    hold_writer(false);
+    assert(!pthread_join(thread, NULL));
+    rs_commit_result results[2];
+    size_t n;
+    OK(rs_commit_wait(g, results, 2, &n));
+    assert(disarm() && n == 2);
+    injections++;
+    assert(results[0].result == RS_OK && results[0].commit_seq == 3);
+    assert(results[1].result == RS_UNKNOWN && !results[1].commit_seq);
+    OK(rs_commit_group_destroy(g));
+    assert(rs_status(s, &st) == RS_IO && st.commit_seq == 3 && st.active_segment == 2);
+    assert(rs_abort(c) == RS_IO);
+    stopped();
+    reopen();
+    resume_store('d', true, 4);
 }
 
 static bool compact(enum fault kind, unsigned nth, bool empty) {
@@ -405,7 +478,11 @@ int main(int argc, char **argv) {
     options.flush_ms = 60000;
     options.buffer_bytes = 4096;
     options.max_open_segments = 1;
-    grouped_rotation();
+    grouped_reservation();
+    grouped_rotation(DENY_GROWTH);
+    grouped_rotation(FAIL_SEAL_SYNC);
+    grouped_rotation(FAIL_NEW_WRITE);
+    grouped_rotation(FAIL_NEW_SYNC);
     terminal_rotation(true);
     terminal_rotation(false);
     metadata_pressure();

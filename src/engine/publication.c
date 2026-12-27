@@ -34,9 +34,10 @@ reply *rsi_publication_collect(rs_store *s, flush_result f) {
     p->sync_max_ns = f.max_ns;
     if (f.failed)
         rsi_fail(s, RS_IO);
-    /* A completion can contain both a successful watermark and a later
-     * failure. Publishing the reserved prefix needs no I/O or allocation.
-     * The terminal error affects only the still-unproven suffix. */
+    /* A seal or ID reservation may have synced commits Flusher has never
+     * seen. Compare both log ends before resolving a failed suffix. */
+    if (s->log.synced_end > f.durable)
+        f.durable = s->log.synced_end;
     unsigned n = rsi_commit_count(s), durable = 0;
     while (durable < n && p->entries[durable].end <= f.durable)
         durable++;

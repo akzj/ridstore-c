@@ -8,11 +8,25 @@
 2. [Publication](../src/engine/publication.c) 按相同顺序保存 Commit 末尾位置和调用者的应答指针。调用者持有应答直到收到通知。Batch 可回池，已消费的 Channel 字节可在[轮内归还](channel.md#生产者等待空间时)。依赖暂存结果的提交冲突也等前序提交得到处理。
 3. [Log](../src/storage/log.c) 写出尾部。只有 pwrite 完成后才能提高 requested，它是最后一条新 Commit 结束处的段号和偏移。普通路径上 Writer 立即继续下一轮。
 4. [Flusher](../src/storage/flusher.c) 在 control 锁内取得描述符和 requested，解锁执行 fsync。成功只把 durable 推进到调用前取到的位置。同步期间的请求只更新同一个最高位置。存储层 Flusher 只返回同步结果。引擎层根据 Writer 的状态选择发布线程。
-5. Publication 在状态写锁内发布末尾位置不超过 durable 的连续前缀，更新 Mapping、CommitSeq 和 History，归还对应的段引用，再应答。剩余编码和旧段号一起前移，后续提交保留原序号。发布阶段无需分配或 I/O。
+5. Publication 在状态写锁内取 Flusher 的 durable 与日志同步位置 synced_end 的较大值，发布末尾位置不超过该值的连续前缀，更新 Mapping、CommitSeq 和 History，归还对应的段引用，再应答。剩余编码和旧段号一起前移，后续提交保留原序号。发布阶段无需分配或 I/O。
 
 例如 A 已开始同步，B 和 C 分两轮完成写入。A 同步结束时只确认 A。下一次同步取 C 的末尾，一起覆盖 B 和 C。如果第二次同步失败，A 返回 RS_OK 和提交序号，B 和 C 返回 RS_UNKNOWN。即使 Writer 此时才第一次领取同步结果，处理方式也相同。重开时仍可能重放出 B 和 C 的完整 Commit。
 
-Flusher 的 durable 和 failed 可以同时有效。durable 决定哪些提交已经持久化，failed 使实例停止正常读写。Publication 先发布已持久化的前缀，再释放其余引用。挂在应答链上的条件冲突保留 RS_CONFLICT。故障后 rs_status 返回 RS_IO，填入的 commit_seq 和 synced_batches 包含此次发布的前缀。
+Flusher 的 durable 和 failed 可以同时有效。failed 使实例停止正常读写。Publication 先发布已持久化的前缀，再释放其余引用。挂在应答链上的条件冲突保留 RS_CONFLICT。故障后 rs_status 返回 RS_IO，填入的 commit_seq 和 synced_batches 包含此次发布的前缀。
+
+## Writer 同步过的日志前缀
+
+同一轮请求内，Writer 可能先暂存 A，再为 B 换段或扩展发号范围。这些操作会同步日志，A 此时可能还没有提交给 Flusher。日志模块在成功同步后记录段号和末尾偏移。封段取旧段最后一条记录的末尾，不含封口。创建新段、同步新段头或同步目录都不能证明旧段的 Commit 已持久化。
+
+[故障注入](../tests/faults/driver.c)让 A 的 Commit 恰好填满旧段，B 的 Commit 必须换段。下表假设没有其他错误。
+
+| 故障点 | A 的结果 | B 的结果 | 实例 |
+| --- | --- | --- | --- |
+| 新段目录扩容失败 | RS_OK | RS_NOMEM | 继续服务 |
+| 旧段封口同步失败 | RS_UNKNOWN | RS_IO，尚未追加 Commit | 停止服务 |
+| 旧段同步成功，新段 Commit 写出或同步失败 | RS_OK | RS_UNKNOWN | 停止服务 |
+
+同段内按 A、RESERVE、B 的顺序追加时，RESERVE 同步成功也能确认 A。后续组同步失败只让 B 的结果未知。此次调整沿用原有同步调用和发布时机，未增加刷盘操作。sync_groups 仍仅统计 Flusher 成功的同步组，synced_batches 包含通过日志同步位置确认并发布的批次。
 
 ## 空闲时由刷盘线程发布
 

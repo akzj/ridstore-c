@@ -15,6 +15,7 @@ typedef struct {
     size_t buffered, buffer_size;
     struct timespec deadline;
     uint64_t writes;
+    uint64_t synced_end; /* Log prefix confirmed by synchronous drains or seals. */
 } log_state;
 typedef struct {
     pthread_t thread;

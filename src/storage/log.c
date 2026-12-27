@@ -54,6 +54,8 @@ rs_result rsi_rotate(rs_store *s) {
                 rs_test_point("after-seal");
         }
         rsi_writer_io_end(s);
+        if (!e)
+            s->log.synced_end = rsi_address(s->log.seg, s->log.end);
         if (rsi_failed(s))
             e = RS_IO;
         /* The successor name or a partial seal may now be on disk. */
@@ -103,7 +105,10 @@ rs_result rsi_drain(rs_store *s, bool sync) {
         return RS_IO;
     if (sync && rsi_flusher_wait(s))
         return rsi_log_complete(s, RS_IO);
-    return rsi_log_complete(s, rsi_log_transfer(&s->log, sync));
+    rs_result e = rsi_log_transfer(&s->log, sync);
+    if (!e && sync)
+        s->log.synced_end = rsi_address(s->log.seg, s->log.end);
+    return rsi_log_complete(s, e);
 }
 
 rs_result rsi_write_tail(rs_store *s) {
